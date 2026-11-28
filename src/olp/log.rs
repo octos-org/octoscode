@@ -52,6 +52,9 @@ pub struct Event {
     /// so nothing in it can be mistaken for a machine-read line.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub data: serde_json::Value,
+    /// A person, an agent or a tool (`who.rs`); absent when it cannot be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<super::who::Who>,
 }
 
 /// An event before the log gives it a sequence number and a time.
@@ -489,6 +492,8 @@ impl Log {
         // The log is read before the lock is taken; under the lock only
         // what was appended meanwhile is read. However long the log, the
         // lock is held for the new lines, the decision and the write.
+        // Looked up before the lock: it may ask the process table.
+        super::who::here();
         let mut existing = Vec::new();
         let mut mark = Mark::default();
         self.read_on(&mut existing, &mut mark)
@@ -563,6 +568,7 @@ impl Log {
         }
         let path = self.dir.join(segment_name(index));
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let who = super::who::here();
         let mut out = Vec::new();
         let mut buffer = Vec::new();
         for (seq, draft) in (mark.head + 1..).zip(drafts) {
@@ -575,6 +581,7 @@ impl Log {
                 unit: draft.unit,
                 key: draft.key,
                 data: draft.data,
+                who: who.clone(),
             };
             serde_json::to_writer(&mut buffer, &event)
                 .map_err(|e| LogError::Io(std::io::Error::other(e)))?;

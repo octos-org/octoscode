@@ -101,6 +101,23 @@ struct Reply {
 
 /// One request to the hub side. `None`: the hub was not reached.
 fn send(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
+    let writes = matches!(
+        request.first().map(String::as_str),
+        Some("ack" | "progress" | "question" | "alert")
+    );
+    if let Some(who) = super::who::word().filter(|_| writes) {
+        let mut said = vec![who];
+        said.extend(request.iter().cloned());
+        let reply = send_words(link, &said, stdin)?;
+        // A hub of an older version refuses the word: say it without.
+        if !(reply.code == 3 && reply.stderr.contains("这个密钥只能用于")) {
+            return Some(reply);
+        }
+    }
+    send_words(link, request, stdin)
+}
+
+fn send_words(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     let words: Vec<&str> = request.iter().map(String::as_str).collect();
     let line = shlex::try_join(words).ok()?;
     let cmd = if link.hub == LOCAL {
@@ -742,6 +759,7 @@ fn now() -> u64 {
 /// stuck, never silently waiting.
 pub fn watch(argv: &[String]) -> i32 {
     let prog = "olp remote watch";
+    super::who::speak_as_tool();
     let (mut once, mut interval, mut renudge, mut idle_wait) = (false, 15u64, 900u64, 5u64);
     let (mut retry, mut follow_up) = (120u64, 900u64);
     let mut follow_up_given = false;

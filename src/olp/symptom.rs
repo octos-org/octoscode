@@ -356,6 +356,7 @@ mod tests {
             undelivered: 0,
             first_pass: returns == 0,
             reversed: false,
+            verdicts: Default::default(),
         }
     }
 

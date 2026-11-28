@@ -159,6 +159,7 @@ fn stall_alerts(log: &str, quiet: u64) -> Vec<(u64, u64)> {
 /// `argv` is what follows `olp outer watch`.
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp outer watch";
+    super::who::speak_as_tool();
     let (mut once, mut interval, mut quiet, mut idle_wait) = (false, 30u64, 600u64, 5u64);
     let (mut pane, mut session, mut rest) = (None, None, Vec::new());
     let mut label: Option<String> = None;

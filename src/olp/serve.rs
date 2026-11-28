@@ -147,7 +147,7 @@ pub fn run(argv: &[String]) -> i32 {
             "--log" => dir = words.next().cloned(),
             "-h" | "--help" => {
                 println!(
-                    "用法(ssh 强制命令): octoscode olp remote serve-log --unit <单元号> --log <日志目录>\n\n单元的请求来自 SSH_ORIGINAL_COMMAND:ack <N> <结果>、progress <N> <节点> [轮次]、question <ask|answer|timeout> <提问id>、alert <键> <任务标签>、inbox [窗格]、events [序号]。"
+                    "用法(ssh 强制命令): octoscode olp remote serve-log --unit <单元号> --log <日志目录>\n\n单元的请求来自 SSH_ORIGINAL_COMMAND:ack <N> <结果>、progress <N> <节点> [轮次]、question <ask|answer|timeout> <提问id>、alert <键> <任务标签>、inbox [窗格]、events [序号]。\n写入的请求前面可以有一个词 who=<human|agent|tool>[,<agent>[,<模型>]],说明事件是谁写的。"
                 );
                 return 0;
             }
@@ -173,7 +173,16 @@ pub fn run(argv: &[String]) -> i32 {
     let Some(request) = shlex::split(&original) else {
         return refuse("请求无法解析");
     };
-    let request: Vec<&str> = request.iter().map(String::as_str).collect();
+    let mut request: Vec<&str> = request.iter().map(String::as_str).collect();
+    // The unit says who wrote; this side's own processes say nothing about it.
+    let claimed = request
+        .first()
+        .copied()
+        .filter(|word| super::who::is_word(word));
+    super::who::speak_for(claimed.and_then(super::who::from_word));
+    if claimed.is_some() {
+        request.remove(0);
+    }
     let log = Log::at(&dir);
     let card = |word: &str| word.parse::<u64>().ok().filter(|n| *n > 0);
     match request.as_slice() {

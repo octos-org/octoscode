@@ -626,6 +626,7 @@ fn deliver_prompt(c: &Common, pane: &str) {
 }
 
 fn supervise(mut c: Common) -> Result<i32, Fail> {
+    super::who::speak_as_tool();
     if c.command.is_empty() {
         return fail(2, "缺少外环命令(写在 -- 之后)");
     }

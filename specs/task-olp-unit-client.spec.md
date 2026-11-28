@@ -86,3 +86,15 @@ Scenario: 连上以后卡住的 ssh 到时限就结束,算没有连上
   Given 一个连上后长时间不返回的 ssh,OLP_SSH_TIMEOUT=1
   When 执行 remote ack 与 remote mirror
   Then 两条命令都在时限到时结束,退出码 75 并提示没有连上 hub;日志里没有新事件
+
+Scenario: 单元的事件带上是谁写的;hub 不替单元猜,伪造的不记
+  Test: a_units_event_says_who_wrote_it
+  Given 单元上分别由 kimi、说不清的写入者、人执行进度与回执;另有一条直接发给 hub、以 `who=root` 开头的请求
+  When 这些请求到达 hub
+  Then 日志里依次是 agent/kimi、没有 who、没有 who、human(`specs/task-olp-log-who.spec.md`)
+
+Scenario: 旧版本的 hub 不认识这个词时,单元照旧写入
+  Test: an_older_hub_still_takes_a_units_write
+  Given 一个拒收以 `who=` 开头的请求的 hub
+  When 单元执行 `remote progress 1 claimed`
+  Then 单元不带这个词重发,进度记入日志,退出码 0

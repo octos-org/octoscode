@@ -128,6 +128,82 @@ impl Site {
     }
 }
 
+impl Site {
+    /// An `ssh` to a hub of an older version: it refuses a request that
+    /// starts with a word it does not know.
+    fn old_hub_ssh(&self) -> PathBuf {
+        let path = self.dir.path().join("old-ssh");
+        let script = format!(
+            "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nshift\ncase \"$1\" in who=*|\\'who=*) echo \"$1\" >> '{0}/refused'; echo 'olp-hub: 拒收:这个密钥只能用于 ack、progress、question、alert、events 与 inbox' >&2; exit 3;; esac\nSSH_ORIGINAL_COMMAND=\"$*\" exec '{BIN}' olp remote serve-log --unit m07 --log '{1}'\n",
+            self.dir.path().display(),
+            self.log()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Scenario: 单元的事件带上是谁写的;hub 不替单元猜,伪造的不记
+#[test]
+fn a_units_event_says_who_wrote_it() {
+    let site = Site::new(LOCAL);
+    let kimi = [("OLP_ACTOR_KIND", "agent"), ("OLP_ACTOR_AGENT", "kimi")];
+    let out = site.unit_env(&["progress", "1", "claimed"], &kimi);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        site.events().last().unwrap()["who"],
+        serde_json::json!({"kind": "agent", "agent": "kimi"})
+    );
+    let out = site.unit_env(
+        &["progress", "1", "review", "1"],
+        &[("OLP_ACTOR_KIND", "none")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(site.events().last().unwrap().get("who").is_none());
+    // Straight to the hub's handler, with a word it must not believe.
+    let mut cmd = Command::new(BIN);
+    cmd.args(["olp", "remote", "serve-log", "--unit", "m07", "--log"])
+        .arg(site.log())
+        .env("SSH_ORIGINAL_COMMAND", "who=root progress 1 rework 1")
+        .env("OLP_ACTOR_KIND", "human");
+    let out = site.run(cmd, "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let last = site.events().pop().unwrap();
+    assert_eq!(last["data"]["node"], "rework");
+    assert!(last.get("who").is_none(), "{last}");
+    let out = site.unit_env(
+        &["ack", "1", "done", "证据"],
+        &[("OLP_ACTOR_KIND", "human")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        site.events().last().unwrap()["who"],
+        serde_json::json!({"kind": "human"})
+    );
+}
+
+/// Scenario: 旧版本的 hub 不认识这个词时,单元照旧写入
+#[test]
+fn an_older_hub_still_takes_a_units_write() {
+    let site = Site::new(OVER_SSH);
+    let ssh = site.old_hub_ssh();
+    let out = site.unit_env(
+        &["progress", "1", "claimed"],
+        &[
+            ("OLP_SSH", ssh.to_str().unwrap()),
+            ("OLP_ACTOR_KIND", "agent"),
+            ("OLP_ACTOR_AGENT", "codex"),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let refused = std::fs::read_to_string(site.dir.path().join("refused")).unwrap();
+    assert!(refused.contains("who=agent,codex"), "{refused}");
+    let last = site.events().pop().unwrap();
+    assert_eq!(last["data"]["node"], "claimed");
+    assert!(last.get("who").is_none(), "{last}");
+}
+
 const LOCAL: &str = "hub = local\nunit = m07\nstore = log\nlog = {log}\nmirror = {mirror}\n";
 const OVER_SSH: &str = "hub = hub-01\nunit = m07\nstore = log\nmirror = {mirror}\n";
 

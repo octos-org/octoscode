@@ -128,6 +128,7 @@ fn events_of(record: &Value) -> Vec<(String, String, String)> {
 /// `argv` is what follows `olp guard forward`.
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp-alert-forward";
+    super::who::speak_as_tool();
     let (mut hub, mut unit, mut only) = (None, None, None);
     let mut include: Vec<String> = Vec::new();
     let mut words = argv.iter();

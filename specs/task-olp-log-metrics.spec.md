@@ -45,7 +45,7 @@ estimate: 1d
 
 ## Out of Scope
 
-- 人工介入量:日志没有记一步是 agent 做的还是人代做的,要先给事件加"谁做的"。
+- 人工介入量已另做:外环裁决按人 / agent 分开数,见 `specs/task-olp-log-who.spec.md`。
 - 产能(单元在手时间、失联时长):心跳不在日志里,要先把单元状态的变化记成事件。
 - 成本(token、费用):要单元在回执里自报。
 - 偏离基线自动生成症状卡(接 `olp evo harvest`)。

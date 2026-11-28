@@ -31,4 +31,8 @@ extern "C" fn drop_inherited_olp_env() {
         // before any thread exists.
         unsafe { std::env::remove_var(name) }
     }
+    // What runs the tests is not who writes the events (`src/olp/who.rs`):
+    // without this an event would say `agent` when an agent runs the suite.
+    // SAFETY: as above.
+    unsafe { std::env::set_var("OLP_ACTOR_KIND", "none") }
 }

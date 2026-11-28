@@ -116,7 +116,11 @@
 
 `log metrics`(`specs/task-olp-log-metrics.spec.md`)从完整历史算交付指标:每张卡一行(`--cards`),
 时间按事件切成等认领、单元在做、等外环裁决三段,另数打回、阻塞、告警与单元提问;时长给中位数
-与 90 分位。只读,是诊断不是考核;日志还没有记一步是 agent 还是人做的,所以没有人工介入量。
+与 90 分位。只读,是诊断不是考核。外环的裁决(采认、打回、作废、搁置)按写事件的是人、agent
+还是工具分开数:事件的 `who` 字段(`specs/task-olp-log-who.spec.md`)由命令上面的进程判断(claude、
+codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是人),也可以用 `OLP_ACTOR_KIND`
+(`human` / `agent` / `tool` / `none`)、`OLP_ACTOR_AGENT`、`OLP_ACTOR_MODEL` 明说;模型只在明说时记,
+说不清的不记。它是自报的记录,不是权限。
 
 `log symptoms` 与 `tune`(`specs/task-olp-log-evolve.spec.md`)把指标接成闭环:一个指标连续两个
 窗口都比基线差、且有足够的卡,才是症状,带着说明它的卡;`--record` 记进日志(外环值守每天自己

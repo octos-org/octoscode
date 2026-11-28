@@ -75,6 +75,49 @@ pub struct Row {
     pub undelivered: u64,
     pub first_pass: bool,
     pub reversed: bool,
+    pub verdicts: Verdicts,
+}
+
+/// The outer loop's decisions on cards (accept, return, void, snooze), by
+/// who made them. All of them are interventions; `human` is the part a
+/// person still had to do. `unmarked`: the event does not say (`who.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Verdicts {
+    pub human: u64,
+    pub agent: u64,
+    pub tool: u64,
+    pub unmarked: u64,
+    /// The agent's share, by agent.
+    pub agents: BTreeMap<String, u64>,
+}
+
+impl Verdicts {
+    pub fn all(&self) -> u64 {
+        self.human + self.agent + self.tool + self.unmarked
+    }
+
+    fn count(&mut self, event: &Event) {
+        match event.who.as_ref().map(|who| (who.kind.as_str(), who)) {
+            Some(("human", _)) => self.human += 1,
+            Some(("agent", who)) => {
+                self.agent += 1;
+                let name = who.agent.clone().unwrap_or_else(|| "?".to_string());
+                *self.agents.entry(name).or_default() += 1;
+            }
+            Some(("tool", _)) => self.tool += 1,
+            _ => self.unmarked += 1,
+        }
+    }
+
+    fn add(&mut self, other: &Verdicts) {
+        self.human += other.human;
+        self.agent += other.agent;
+        self.tool += other.tool;
+        self.unmarked += other.unmarked;
+        for (name, n) in &other.agents {
+            *self.agents.entry(name.clone()).or_default() += n;
+        }
+    }
 }
 
 fn at(event: &Event) -> Option<DateTime<Utc>> {
@@ -133,6 +176,7 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
             undelivered: 0,
             first_pass: false,
             reversed: false,
+            verdicts: Verdicts::default(),
         };
         let start = at(first);
         let (mut stage, mut mark, mut accepted) = (Stage::Waiting, start, false);
@@ -212,6 +256,14 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
                 _ => {}
             }
         }
+        for event in &about {
+            if matches!(
+                event.kind.as_str(),
+                "accepted" | "returned" | "voided" | "snoozed"
+            ) {
+                row.verdicts.count(event);
+            }
+        }
         row.first_pass = row.outcome == Outcome::Accepted && row.returns == 0 && !row.reversed;
         out.push(row);
     }
@@ -260,6 +312,7 @@ pub struct Summary {
     pub to_claim: Spread,
     pub work: Spread,
     pub outer_wait: Spread,
+    pub verdicts: Verdicts,
 }
 
 pub fn summarize(rows: &[&Row]) -> Summary {
@@ -290,6 +343,10 @@ pub fn summarize(rows: &[&Row]) -> Summary {
         to_claim: times(|r| r.to_claim),
         work: times(|r| r.work),
         outer_wait: times(|r| r.outer_wait),
+        verdicts: rows.iter().fold(Verdicts::default(), |mut all, r| {
+            all.add(&r.verdicts);
+            all
+        }),
     }
 }
 
@@ -363,6 +420,27 @@ fn print_summary(label: &str, s: &Summary) {
         "  打回 {} 次;阻塞回执 {};守护告警 {};搁置 {};送达失败 {}",
         s.returns, s.blocked, s.alerts, s.snoozes, s.undelivered
     );
+    let v = &s.verdicts;
+    if v.all() > 0 {
+        let agents: Vec<String> = v
+            .agents
+            .iter()
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect();
+        let named = if agents.is_empty() {
+            String::new()
+        } else {
+            format!("({})", agents.join("、"))
+        };
+        println!(
+            "  外环裁决 {} 次:人 {},agent {}{named},工具 {},未标明 {}",
+            v.all(),
+            v.human,
+            v.agent,
+            v.tool,
+            v.unmarked
+        );
+    }
     println!("  派出→采认   {}", shown(&s.total));
     println!("  等认领      {}", shown(&s.to_claim));
     println!("  单元在做    {}", shown(&s.work));
@@ -539,6 +617,7 @@ mod tests {
             unit: Some("m07".to_string()),
             key: None,
             data,
+            who: None,
         }
     }
 

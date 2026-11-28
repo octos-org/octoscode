@@ -119,6 +119,8 @@ const USAGE: &str = "用法: octoscode olp board import <黑板.md> --to <日志
 /// (or would be); 1 the target log already holds events, or cannot be
 /// written; 2 usage; 6 the outer-duty lease is no longer valid.
 pub fn run(argv: &[String]) -> i32 {
+    // Events of a board written long ago: nobody here wrote them.
+    super::who::speak_for(None);
     let (mut board_path, mut to, mut dry_run) = (None, None, false);
     let mut words = argv.iter();
     while let Some(word) = words.next() {
