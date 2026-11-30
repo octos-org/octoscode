@@ -228,6 +228,7 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
             "next": {
                 "claim": "octoscode olp remote progress 1 claimed",
                 "ack": "octoscode olp remote ack 1 done|wontdo|blocked <说明>",
+                "usage": "octoscode olp remote usage 1 --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)",
                 "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 $(cat ~/.octos/outer/octoscode-home)/skills/octoloop/AGENTS.md 的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoscode olp repo push 1 --verified-by <单元号>-<复验方>+<复验方>,再回执"
             }
         })

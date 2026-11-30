@@ -104,7 +104,7 @@ struct Reply {
 fn send(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     let writes = matches!(
         request.first().map(String::as_str),
-        Some("ack" | "progress" | "question" | "alert")
+        Some("ack" | "progress" | "usage" | "question" | "alert")
     );
     if let Some(who) = super::who::word().filter(|_| writes) {
         let mut said = vec![who];
@@ -323,6 +323,59 @@ pub fn progress(argv: &[String]) -> i32 {
     let mut full = vec!["progress".to_string()];
     full.extend(request);
     deliver(prog, &link, &full, &text)
+}
+
+const USAGE_USAGE: &str = "用法: octoscode olp remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>]\n      办一张卡用了多少,由办卡的一方自报;至少给一个数。同一张卡可以报多次,hub 的指标把它们加起来。知道才报,不要估。";
+
+/// `olp remote usage`: what the work on one of this unit's cards cost.
+pub fn usage(argv: &[String]) -> i32 {
+    let prog = "olp remote usage";
+    if !needs_log(prog) {
+        return 2;
+    }
+    let (mut hub, mut unit, mut number) = (None, None, None);
+    let mut pairs = Vec::new();
+    let mut it = argv.iter();
+    while let Some(word) = it.next() {
+        let name = match word.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE_USAGE}");
+                return 0;
+            }
+            "--hub" | "--unit" | "--in" | "--out" | "--cost" | "--seconds" | "--model" => {
+                &word[2..]
+            }
+            other if !other.starts_with("--") && number.is_none() => {
+                number = Some(other.to_string());
+                continue;
+            }
+            _ => {
+                eprintln!("{prog}: 参数不对: {word}\n{USAGE_USAGE}");
+                return 2;
+            }
+        };
+        let Some(value) = it.next().filter(|v| !v.contains(char::is_whitespace)) else {
+            eprintln!("{prog}: {word} 要一个值\n{USAGE_USAGE}");
+            return 2;
+        };
+        match name {
+            "hub" => hub = Some(value.clone()),
+            "unit" => unit = Some(value.clone()),
+            _ => pairs.push(format!("{name}={value}")),
+        }
+    }
+    let (Some(n), false) = (number, pairs.is_empty()) else {
+        eprintln!("{USAGE_USAGE}");
+        return 2;
+    };
+    let link = match link(hub.as_ref(), unit.as_ref()) {
+        Ok(link) => link,
+        Err(why) => {
+            eprintln!("{prog}: {why}");
+            return 2;
+        }
+    };
+    deliver(prog, &link, &["usage".to_string(), n], &pairs.join(" "))
 }
 
 const QUESTION_USAGE: &str = "用法: octoscode olp remote question ask <提问id> <问题…> | answer <提问id> | timeout <提问id>\n      (内环用 ask_outer 提问时由提问服务自动上报,一般不用手工发)";
@@ -744,6 +797,8 @@ fn with_next_steps(report: &mut serde_json::Value) {
         let mut next = serde_json::json!({
             "claim": format!("octoscode olp remote progress {n} claimed"),
             "ack": format!("octoscode olp remote ack {n} done|wontdo|blocked <说明>"),
+            // Optional, and only what the agent knows: never an estimate.
+            "usage": format!("octoscode olp remote usage {n} --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)"),
         });
         if item.get("body").is_none() {
             next["read"] = serde_json::json!("octoscode olp remote mirror");

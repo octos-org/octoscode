@@ -457,6 +457,12 @@ const COMMANDS: &[Entry] = &[
     },
     Entry {
         group: "remote",
+        action: Some("usage"),
+        target: Target::Rust(crate::olp::client::usage),
+        help: "事件日志:单元自报办一张卡的用量(token、费用、时长)",
+    },
+    Entry {
+        group: "remote",
         action: Some("question"),
         target: Target::Rust(crate::olp::client::question),
         help: "事件日志:把内环的提问及其结局记进 hub 的日志(提问服务自动调用)",
@@ -728,7 +734,9 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("repo", Some("connect-local" | "push")) => meta_of(Unit, yes, no),
         ("repo", Some("serve" | "hook" | "local-pack")) => meta_of(Internal, None, no),
         ("remote", Some("serve-log")) => meta_of(Internal, None, no),
-        ("remote", Some("ack" | "progress" | "question" | "mirror")) => meta_of(Unit, yes, no),
+        ("remote", Some("ack" | "progress" | "usage" | "question" | "mirror")) => {
+            meta_of(Unit, yes, no)
+        }
         ("remote", Some("inbox" | "watch")) => meta_of(Unit, no, no),
         ("ask", Some("mcp")) | ("guard", Some("watch")) => meta_of(Unit, no, no),
         ("guard", Some("forward")) => meta_of(Unit, yes, no),
@@ -958,7 +966,27 @@ fn run_script(file: &str, fixed: &[&str], args: &[String], cwd: Option<&Path>) -
 }
 
 /// `argv` is everything after `olp`. Returns the process exit code.
+/// A reader that stops early (`… | head`) closes the pipe; `println!` then
+/// panics. That is the reader's choice, not a fault: end quietly, with the
+/// status a shell gives a program stopped by SIGPIPE.
+fn quiet_on_closed_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let said = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if said.contains("failed printing to stdout") && said.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+
 pub fn run(argv: &[String]) -> i32 {
+    quiet_on_closed_pipe();
     let mut words: Vec<String> = argv.to_vec();
     if words.is_empty() || matches!(words[0].as_str(), "-h" | "--help" | "help") {
         print!("{}", usage());

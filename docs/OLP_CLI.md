@@ -59,6 +59,8 @@
 (`progress`),只能读到自己的卡的事件(`events`)。单元上的命令(`specs/task-olp-unit-client.spec.md`):
 `unit.conf` 里写了 `store = log` 时,`remote ack`、`remote mirror` 走这条通道,另有
 `remote progress <N> claimed | review <轮次> | rework <轮次>`;没写时一切照旧。
+办卡的一方还可以用 `remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>]`
+自报这张卡的用量(`specs/task-olp-log-usage.spec.md`):知道才报,不要估;同一张卡可报多次,指标相加。
 回执的键在一轮之内去重:外环打回之后,同样的结果、同样的说明是新的一次回执,不当成重发。
 一个键只代表一件事:已用于别的卡或别的种类的键被拒收,不会悄悄当成"已记录"。
 到 hub 的每个 ssh 请求有总时限(`OLP_SSH_TIMEOUT` 秒,默认 60):连上以后卡住的,到时限算没有连上,
@@ -103,6 +105,7 @@
 | `olp board stall <日志目录> [--quiet 秒] [--policy 命令 \| --policy-crate 目录] [--json]` | Rust(`src/olp/stall.rs`) | hub |
 | `olp log compact <日志目录> [--keep-days 14] [--keep 10] [--if-over MiB] [--dry-run] [--json]` | Rust(`src/olp/compact.rs`) | hub |
 | `olp log history <日志目录> [--card N] [--json]` | Rust(`src/olp/compact.rs`) | hub |
+| `olp remote usage <N> [--in N] [--out N] [--cost 美元] [--seconds 秒] [--model M]` | Rust(`src/olp/client.rs`) | 单元 |
 | `olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit\|impl\|week] [--cards] [--json]` | Rust(`src/olp/metrics.rs`) | hub |
 | `olp log symptoms <日志目录> [--window 7] [--min-cards 5] [--now 时刻] [--record] [--json]` | Rust(`src/olp/symptom.rs`) | hub |
 | `olp tune list\|set\|revert\|replay\|auto <日志目录> …` | Rust(`src/olp/tune.rs`) | hub |
@@ -114,6 +117,9 @@
 先核对留下的事件与完整日志读起来一致,不一致不写(退出码 5)。外环值守(`outer watch`)在
 在用的日志超过 `OLP_LOG_COMPACT_MIB`(默认 32,0 为关)时自己压缩。
 
+单元自报的用量(`usage` 事件)和外环值守记下的单元状态变化(`unit_state` 事件)也进指标:汇总里有
+自报用量一行(几张卡报了、token、费用、耗时),每台单元有一行可派时间(处在正常状态的时间占比)。
+命令的输出被读的一方提前关掉(如 `… | head`)时安静结束,退出码 141。
 `log metrics`(`specs/task-olp-log-metrics.spec.md`)从完整历史算交付指标:每张卡一行(`--cards`),
 时间按事件切成等认领、单元在做、等外环裁决三段,另数打回、阻塞、告警与单元提问;时长给中位数
 与 90 分位。只读,是诊断不是考核。外环的裁决(采认、打回、作废、搁置)按写事件的是人、agent

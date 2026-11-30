@@ -99,3 +99,9 @@ Scenario: Rust 实现的命令直接调用;保活按平台选工具
   Given 一个空的沙箱
   When guard watch --help;duty check;向 ask mcp 发 initialize;keepalive render 一个定时任务
   Then 分别得到运行时守护的帮助、VACANT、MCP 服务名;macOS 上是 plist,Linux 上是 systemd 定时器
+
+Scenario: 输出被读的一方提前关掉时安静结束,不报 panic
+  Test: a_reader_that_stops_early_does_not_make_a_command_panic
+  Given 一条输出较长的命令(commands --json),它的标准输出在它写之前就被关掉
+  When 运行五次
+  Then 标准错误里没有 panic,退出码是 0 或 141(与被 SIGPIPE 结束的程序相同)

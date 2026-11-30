@@ -359,3 +359,50 @@ fn a_stall_wakes_the_outer_loop_and_is_not_repeated() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
 }
+
+/// Scenario: 单元的健康状态变了,值守在日志里记一条,不重复记
+#[test]
+fn a_units_state_change_is_written_once() {
+    let hub = Hub::new();
+    hub.card("一张卡");
+    let states = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(format!("{}/events-000001.jsonl", hub.log()))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|e| e["kind"] == "unit_state")
+            .collect()
+    };
+    // No unit registered: nothing is written.
+    hub.watch("99999");
+    assert!(states().is_empty());
+    hub.ok(
+        &[
+            "unit",
+            "register",
+            "m07",
+            "--hostname",
+            "box",
+            "--mac",
+            "aa:bb:cc:dd:ee:01",
+        ],
+        "",
+    );
+    let said = hub.watch("99999");
+    assert!(said.contains("单元 m07"), "{said}");
+    hub.watch("99999");
+    let seen = states();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["unit"], "m07");
+    assert_eq!(seen[0]["data"]["state"], "stale");
+    assert_eq!(seen[0]["who"]["kind"], "tool");
+    hub.ok(&["unit", "set-state", "m07", "offline"], "");
+    hub.watch("99999");
+    let seen = states();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1]["data"]["state"], "offline");
+    assert_eq!(seen[1]["data"]["previous"], "stale");
+    // The metrics read them.
+    let report = hub.ok(&["log", "metrics", &hub.log()], "");
+    assert!(report.contains("单元 m07:"), "{report}");
+}

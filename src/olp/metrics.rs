@@ -76,6 +76,42 @@ pub struct Row {
     pub first_pass: bool,
     pub reversed: bool,
     pub verdicts: Verdicts,
+    pub usage: Usage,
+}
+
+/// What the work cost, as the units reported it (`olp remote usage`).
+/// Told by whoever did the work, never measured here; cards without a
+/// report are simply not in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Usage {
+    pub reports: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub seconds: u64,
+}
+
+impl Usage {
+    fn count(&mut self, event: &Event) {
+        let number = |field: &str| event.data.get(field).and_then(|v| v.as_u64()).unwrap_or(0);
+        self.reports += 1;
+        self.input_tokens += number("input_tokens");
+        self.output_tokens += number("output_tokens");
+        self.seconds += number("seconds");
+        self.cost_usd += event
+            .data
+            .get("cost_usd")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+    }
+
+    fn add(&mut self, other: &Usage) {
+        self.reports += other.reports;
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.seconds += other.seconds;
+        self.cost_usd += other.cost_usd;
+    }
 }
 
 /// The outer loop's decisions on cards (accept, return, void, snooze), by
@@ -177,6 +213,7 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
             first_pass: false,
             reversed: false,
             verdicts: Verdicts::default(),
+            usage: Usage::default(),
         };
         let start = at(first);
         let (mut stage, mut mark, mut accepted) = (Stage::Waiting, start, false);
@@ -253,6 +290,7 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
                 }
                 "snoozed" => row.snoozes += 1,
                 "alert" => row.alerts += 1,
+                "usage" => row.usage.count(event),
                 _ => {}
             }
         }
@@ -313,6 +351,9 @@ pub struct Summary {
     pub work: Spread,
     pub outer_wait: Spread,
     pub verdicts: Verdicts,
+    /// Summed over the cards that reported any.
+    pub usage: Usage,
+    pub usage_cards: usize,
 }
 
 pub fn summarize(rows: &[&Row]) -> Summary {
@@ -347,7 +388,67 @@ pub fn summarize(rows: &[&Row]) -> Summary {
             all.add(&r.verdicts);
             all
         }),
+        usage: rows.iter().fold(Usage::default(), |mut all, r| {
+            all.add(&r.usage);
+            all
+        }),
+        usage_cards: rows.iter().filter(|r| r.usage.reports > 0).count(),
     }
+}
+
+/// How much of the observed time a unit could take a card: from its first
+/// `unit_state` event (or the start of the span) to the end of the span,
+/// the share spent `healthy`. `changes` counts its state changes in the span.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Availability {
+    pub observed_seconds: i64,
+    pub healthy_seconds: i64,
+    pub changes: u64,
+    pub state: String,
+}
+
+pub fn availability(
+    events: &[Event],
+    from: Option<DateTime<Utc>>,
+    to: DateTime<Utc>,
+) -> BTreeMap<String, Availability> {
+    let mut out: BTreeMap<String, Availability> = BTreeMap::new();
+    // Per unit: the state it is in and since when (clipped to the span).
+    let mut current: BTreeMap<String, (String, DateTime<Utc>)> = BTreeMap::new();
+    let close = |out: &mut BTreeMap<String, Availability>,
+                 unit: &str,
+                 state: &str,
+                 since: DateTime<Utc>,
+                 until: DateTime<Utc>| {
+        let seconds = (until - since).num_seconds().max(0);
+        let entry = out.entry(unit.to_string()).or_default();
+        entry.observed_seconds += seconds;
+        if state == "healthy" {
+            entry.healthy_seconds += seconds;
+        }
+    };
+    for event in events.iter().filter(|e| e.kind == "unit_state") {
+        let (Some(unit), Some(when)) = (event.unit.as_deref(), at(event)) else {
+            continue;
+        };
+        if when >= to {
+            break;
+        }
+        let state = word(event, "state").to_string();
+        let start = from.map_or(when, |from| when.max(from));
+        if let Some((old, since)) = current.insert(unit.to_string(), (state.clone(), start)) {
+            close(&mut out, unit, &old, since, start);
+        }
+        let entry = out.entry(unit.to_string()).or_default();
+        if from.is_none_or(|from| when >= from) {
+            entry.changes += 1;
+        }
+        entry.state = state;
+    }
+    for (unit, (state, since)) in current {
+        close(&mut out, &unit, &state, since, to);
+    }
+    out
 }
 
 /// Questions from the units (`ask_outer`) in a span of time: asked, and of
@@ -441,6 +542,18 @@ fn print_summary(label: &str, s: &Summary) {
             v.unmarked
         );
     }
+    if s.usage_cards > 0 {
+        let u = &s.usage;
+        println!(
+            "  用量(单元自报,{}/{} 张卡报了):输入 {} token,输出 {} token,费用 ${:.2},耗时 {}",
+            s.usage_cards,
+            s.cards,
+            u.input_tokens,
+            u.output_tokens,
+            u.cost_usd,
+            human(i64::try_from(u.seconds).unwrap_or(i64::MAX))
+        );
+    }
     println!("  派出→采认   {}", shown(&s.total));
     println!("  等认领      {}", shown(&s.to_claim));
     println!("  单元在做    {}", shown(&s.work));
@@ -526,6 +639,16 @@ pub fn run(argv: &[String]) -> i32 {
     let all = rows(&events);
     let wanted: Vec<&Row> = all.iter().filter(|r| inside(&r.dispatched)).collect();
     let asked = questions(&events, inside);
+    let parsed = |text: &Option<String>| {
+        text.as_deref()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc))
+    };
+    let units = availability(
+        &events,
+        parsed(&since),
+        parsed(&until).unwrap_or_else(Utc::now),
+    );
     let key = |row: &Row| -> String {
         match by.as_deref() {
             Some("unit") => row.unit.clone().unwrap_or_else(|| "-".to_string()),
@@ -555,6 +678,7 @@ pub fn run(argv: &[String]) -> i32 {
             "events": events.len(),
             "summary": whole,
             "questions": asked,
+            "units": units,
         });
         if let Some(by) = &by {
             report["by"] = json!(by);
@@ -573,6 +697,19 @@ pub fn run(argv: &[String]) -> i32 {
     );
     for (name, members) in &groups {
         print_summary(name, &summarize(members));
+    }
+    for (unit, a) in &units {
+        let state = super::unit::state_zh(&a.state);
+        if a.observed_seconds > 0 {
+            println!(
+                "单元 {unit}:可派 {}%(观察 {},状态变化 {} 次,现在 {state})",
+                a.healthy_seconds * 100 / a.observed_seconds,
+                human(a.observed_seconds),
+                a.changes
+            );
+        } else {
+            println!("单元 {unit}:刚开始记录(现在 {state})");
+        }
     }
     if list {
         println!("卡号  结果      派出→采认  等认领  在做    等裁决  打回  单元  标题");
@@ -619,6 +756,77 @@ mod tests {
             data,
             who: None,
         }
+    }
+
+    #[test]
+    fn usage_reports_on_a_card_add_up() {
+        let events = vec![
+            event(1, 0, "dispatched", 1, json!({"title": "a"})),
+            event(
+                2,
+                1,
+                "usage",
+                1,
+                json!({"input_tokens": 100, "output_tokens": 20, "cost_usd": 0.5}),
+            ),
+            event(
+                3,
+                2,
+                "usage",
+                1,
+                json!({"input_tokens": 50, "seconds": 30, "model": "k3"}),
+            ),
+            event(4, 3, "dispatched", 2, json!({"title": "b"})),
+        ];
+        let all = rows(&events);
+        let want = Usage {
+            reports: 2,
+            input_tokens: 150,
+            output_tokens: 20,
+            cost_usd: 0.5,
+            seconds: 30,
+        };
+        assert_eq!(all[0].usage, want);
+        assert_eq!(all[1].usage, Usage::default());
+        let summary = summarize(&all.iter().collect::<Vec<_>>());
+        assert_eq!((summary.usage_cards, summary.usage), (1, want));
+    }
+
+    #[test]
+    fn a_units_available_time_is_its_healthy_share() {
+        let state = |seq, minute, state: &str| {
+            let mut e = event(seq, minute, "unit_state", 0, json!({"state": state}));
+            e.card = None;
+            e
+        };
+        let events = vec![
+            state(1, 0, "healthy"),
+            state(2, 30, "stale"),
+            state(3, 40, "healthy"),
+        ];
+        let minute = |m: i64| {
+            DateTime::parse_from_rfc3339("2026-11-02T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+                + chrono::Duration::minutes(m)
+        };
+        let whole = availability(&events, None, minute(60));
+        assert_eq!(
+            whole["m07"],
+            Availability {
+                observed_seconds: 3600,
+                healthy_seconds: 3000,
+                changes: 3,
+                state: "healthy".to_string(),
+            }
+        );
+        // A span that starts inside a state counts that state from its start.
+        let late = availability(&events, Some(minute(35)), minute(60));
+        assert_eq!(
+            (late["m07"].observed_seconds, late["m07"].healthy_seconds),
+            (1500, 1200)
+        );
+        assert_eq!(late["m07"].changes, 1);
     }
 
     #[test]

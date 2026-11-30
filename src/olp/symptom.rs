@@ -357,6 +357,7 @@ mod tests {
             first_pass: returns == 0,
             reversed: false,
             verdicts: Default::default(),
+            usage: Default::default(),
         }
     }
 

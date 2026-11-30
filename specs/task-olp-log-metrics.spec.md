@@ -46,8 +46,7 @@ estimate: 1d
 ## Out of Scope
 
 - 人工介入量已另做:外环裁决按人 / agent 分开数,见 `specs/task-olp-log-who.spec.md`。
-- 产能(单元在手时间、失联时长):心跳不在日志里,要先把单元状态的变化记成事件。
-- 成本(token、费用):要单元在回执里自报。
+- 成本与单元可派时间已另做:单元自报用量、值守把单元状态变化记成事件,见 `specs/task-olp-log-usage.spec.md`。
 - 偏离基线自动生成症状卡(接 `olp evo harvest`)。
 - 每次都重读整个归档;归档很大时把每张卡的一行存进归档摘要另做。
 

@@ -101,6 +101,50 @@ fn evolve(prog: &str, log: &str) {
 }
 
 /// Does this event wait for the outer loop?
+/// A unit whose health changed since the log last said so gets one
+/// `unit_state` event (healthy, degraded, stale, offline): the times a unit
+/// could take a card are then in the log, for the metrics. Nothing is
+/// written while no unit is registered.
+fn note_unit_states(prog: &str, log: &str, events: &[Event]) {
+    for record in super::unit::report(UNIT_STALE_AFTER) {
+        let (Some(unit), Some(state)) = (record["unit"].as_str(), record["state"].as_str()) else {
+            continue;
+        };
+        let previous = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "unit_state" && e.unit.as_deref() == Some(unit))
+            .and_then(|e| e.data.get("state").and_then(|v| v.as_str()));
+        if previous == Some(state) {
+            continue;
+        }
+        let draft = super::log::Draft {
+            kind: "unit_state".to_string(),
+            card: None,
+            actor: "外环值守".to_string(),
+            unit: Some(unit.to_string()),
+            key: None,
+            data: serde_json::json!({
+                "state": state,
+                "previous": previous,
+                "reasons": record["reasons"],
+            }),
+        };
+        match Log::at(log).append(draft) {
+            Ok(_) => println!(
+                "单元 {unit}:{} → {}",
+                previous.map_or("未记录", super::unit::state_zh),
+                super::unit::state_zh(state)
+            ),
+            Err(e) => eprintln!("{prog}: 单元 {unit} 的状态没有记下: {e}"),
+        }
+    }
+}
+
+/// A heartbeat older than this many seconds makes a unit stale, as in
+/// `olp card dispatch`.
+const UNIT_STALE_AFTER: u64 = 180;
+
 fn for_outer(event: &Event) -> bool {
     match event.kind.as_str() {
         "ack" | "pushed" | "asked" => true,
@@ -299,6 +343,7 @@ pub fn run(argv: &[String]) -> i32 {
                 return 4;
             }
         };
+        note_unit_states(prog, log, &events);
         let mut cursor = read_cursor();
         let head = events.last().map(|e| e.seq).unwrap_or(0);
         // What is already over does not wait for anyone: a watcher that

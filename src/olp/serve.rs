@@ -30,6 +30,7 @@
 use std::io::Read;
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::cards;
 use super::log::{AppendError, Draft, Event, Log};
@@ -56,6 +57,54 @@ fn one_line() -> Result<String, String> {
         return Err("说明必须是单行".to_string());
     }
     Ok(text.to_string())
+}
+
+/// A usage report: `in=<tokens> out=<tokens> cost=<USD> seconds=<n>
+/// model=<name>`, any order, at least one number.
+fn usage_of(text: &str) -> Result<serde_json::Value, String> {
+    const FORM: &str = "用量写成 in=<输入 token> out=<输出 token> cost=<美元> seconds=<秒> model=<模型>,至少给一个数";
+    let mut data = serde_json::Map::new();
+    for pair in text.split_whitespace() {
+        let (name, value) = pair.split_once('=').ok_or(FORM)?;
+        let field = match name {
+            "in" => "input_tokens",
+            "out" => "output_tokens",
+            "seconds" => "seconds",
+            "cost" => "cost_usd",
+            "model" => "model",
+            _ => return Err(FORM.to_string()),
+        };
+        if data.contains_key(field) {
+            return Err(format!("{name} 重复了"));
+        }
+        let parsed = match field {
+            "model" => {
+                let plain = (1..=64).contains(&value.len())
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c));
+                plain.then(|| json!(value))
+            }
+            "cost_usd" => value
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=1_000_000.0).contains(v))
+                .map(|v| json!(v)),
+            _ => value
+                .parse::<u64>()
+                .ok()
+                .filter(|v| *v <= 1_000_000_000_000)
+                .map(|v| json!(v)),
+        };
+        data.insert(
+            field.to_string(),
+            parsed.ok_or(format!("{name} 的值不合法"))?,
+        );
+    }
+    if !data.keys().any(|k| k != "model") {
+        return Err(FORM.to_string());
+    }
+    Ok(serde_json::Value::Object(data))
 }
 
 /// `Err` unless card `n` exists, is not voided and is this unit's.
@@ -257,6 +306,33 @@ pub fn run(argv: &[String]) -> i32 {
             };
             write(&log, &unit, n, draft, false)
         }
+        ["usage", n] => {
+            // What the work on a card cost, as the unit says it: tokens,
+            // money, time. Told, never checked; reports on a card add up.
+            let Some(n) = card(n) else {
+                return refuse("卡号不合法");
+            };
+            let text = match one_line() {
+                Ok(text) => text,
+                Err(why) => return refuse(&why),
+            };
+            let data = match usage_of(&text) {
+                Ok(data) => data,
+                Err(why) => return refuse(&why),
+            };
+            let digest = Sha256::digest(text.as_bytes());
+            let mark: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+            let draft = Draft {
+                kind: "usage".to_string(),
+                card: Some(n),
+                actor: format!("单元({unit})"),
+                unit: Some(unit.clone()),
+                // The same report sent twice (a retry) counts once.
+                key: Some(format!("{unit}:usage:{n}:{mark}")),
+                data,
+            };
+            write(&log, &unit, n, draft, false)
+        }
         ["alert", key, label] => {
             // What the unit's runtime guard saw (`olp guard forward`). It
             // is the unit's own word about itself; a card it names is
@@ -439,6 +515,6 @@ pub fn run(argv: &[String]) -> i32 {
             );
             0
         }
-        _ => refuse("这个密钥只能用于 ack、progress、question、alert、events 与 inbox"),
+        _ => refuse("这个密钥只能用于 ack、progress、usage、question、alert、events 与 inbox"),
     }
 }

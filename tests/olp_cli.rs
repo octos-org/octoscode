@@ -1006,3 +1006,27 @@ fn olp_doctor_flags_old_format_heartbeats() {
     );
     assert_eq!(of("m08")["status"], "ok", "{report}");
 }
+
+/// Scenario: 输出被读的一方提前关掉时安静结束,不报 panic
+#[test]
+fn a_reader_that_stops_early_does_not_make_a_command_panic() {
+    use std::process::{Command, Stdio};
+    for _ in 0..5 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_octoscode"))
+            .args(["olp", "commands", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The reader goes away before the command has written anything.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!said.contains("panicked"), "{said}");
+        assert!(
+            matches!(out.status.code(), Some(0 | 141)),
+            "{:?} {said}",
+            out.status
+        );
+    }
+}

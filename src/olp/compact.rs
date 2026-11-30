@@ -127,8 +127,9 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
                     .get("id")
                     .and_then(|v| v.as_str())
                     .is_some_and(|id| open_questions.contains(id));
-            // A knob's value is its last change, however old.
-            asks_open || event.kind == "tuned" || !old(event)
+            // A knob's value is its last change, however old; so is a
+            // unit's state.
+            asks_open || matches!(event.kind.as_str(), "tuned" | "unit_state") || !old(event)
         }
     };
     let gone = going

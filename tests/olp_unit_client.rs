@@ -183,6 +183,58 @@ fn a_units_event_says_who_wrote_it() {
     );
 }
 
+/// Scenario: 单元自报一张卡的用量,hub 的指标把它们加起来
+#[test]
+fn a_unit_reports_what_a_card_cost() {
+    let site = Site::new(LOCAL);
+    let out = site.unit(&[
+        "usage", "1", "--in", "1200", "--out", "300", "--cost", "0.05", "--model", "k3",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let last = site.events().pop().unwrap();
+    assert_eq!(last["kind"], "usage");
+    assert_eq!(
+        last["data"],
+        serde_json::json!({"input_tokens": 1200, "output_tokens": 300, "cost_usd": 0.05, "model": "k3"})
+    );
+    // The same report again is a retry; a different one adds up.
+    let before = site.events().len();
+    let out = site.unit(&[
+        "usage", "1", "--in", "1200", "--out", "300", "--cost", "0.05", "--model", "k3",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(site.events().len(), before);
+    assert!(
+        site.unit(&["usage", "1", "--seconds", "90"])
+            .status
+            .success()
+    );
+    // Not a number, nothing to report, not this unit's card: nothing is written.
+    let before = site.events().len();
+    assert_eq!(
+        site.unit(&["usage", "1", "--in", "many"]).status.code(),
+        Some(3)
+    );
+    assert_eq!(
+        site.unit(&["usage", "1", "--model", "k3"]).status.code(),
+        Some(3)
+    );
+    assert_eq!(site.unit(&["usage", "1"]).status.code(), Some(2));
+    assert_eq!(
+        site.unit(&["usage", "99", "--in", "1"]).status.code(),
+        Some(3)
+    );
+    assert_eq!(site.events().len(), before);
+    let mut cmd = Command::new(BIN);
+    cmd.args(["olp", "log", "metrics"]).arg(site.log());
+    let seen = stdout(&site.run(cmd, ""));
+    assert!(
+        seen.contains("用量(单元自报,1/")
+            && seen.contains("输入 1200 token,输出 300 token,费用 $0.05,耗时 1m30s"),
+        "{seen}"
+    );
+}
+
 /// Scenario: 旧版本的 hub 不认识这个词时,单元照旧写入
 #[test]
 fn an_older_hub_still_takes_a_units_write() {
