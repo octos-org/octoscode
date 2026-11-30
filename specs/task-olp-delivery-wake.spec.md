@@ -30,7 +30,7 @@ agent 不轮询。
   hub 较旧、不返回 `body` 时,`next.read` 指向 `remote mirror`。
 - `olp remote --help` 先列出本程序自己的动作(ack、mirror、progress、inbox、watch、serve-log),
   再给出仍由脚本处理的动作的帮助。
-- 单元值守 `remote watch <窗格> [--once] [--interval 15] [--renudge 900] [--retry 120] [--follow-up 900] [--idle-wait 5]`:每轮
+- 单元值守 `remote watch <窗格> [--once] [--interval 15] [--renudge 900] [--retry 120] [--follow-up 900] [--idle-wait 5] [--typed]`:每轮
   向 hub 问该窗格的收件箱;有还没提醒过(或距上次提醒已过 `--renudge` 秒)的卡时,先
   `herdr agent wait <窗格> --until idle --until done --timeout <毫秒>`,agent 空闲才
   `herdr agent prompt <窗格> "有新派卡,请执行:octoscode olp remote inbox <窗格>,再按输出里的 next 领取、办理、回执" --wait --until working --until blocked --timeout 10000`。
@@ -48,6 +48,15 @@ agent 不轮询。
   - 等空闲没等到时,用 `herdr agent get <窗格>` 问 agent 的状态:`working` 是在忙,下一轮再看;
     其余(`blocked`——被对话框或审批挡住,`unknown`——窗格里没有 agent 或 herdr 没在跑)是
     接不了卡,**不往里打字**。
+  - **herdr 跟不上的 agent(`--typed`)**:Kimi Code 一开始工作就把进程标题改成 `kimi-co`,herdr 0.9.5
+    随即报 `agent_not_ready`(不再是前台进程),之后报 `agent_not_found`(2026-11-30 在 Linux 单元上
+    复现)。带 `--typed` 时,herdr 不肯发话(等空闲失败或发话被拒)而 `agent get` 的状态是
+    `unknown`/`idle`/`done`(不是 `blocked`)的,值守自己敲:先隔 `OLP_WATCH_TYPE_MS`(默认 1500)读两次
+    屏幕,不一样就是在忙,这一轮不敲;`herdr pane send-text` 敲入短句后,屏幕上要出现一行此前
+    没有、含短句开头的内容才按回车(对话框不回显,所以不会替人确认对话框),否则按"没接住"
+    处理;回车后那一行从屏幕上消失才算提醒过。带 `--typed` 时 `unknown` 不算接不了卡,
+    跟进短句(领了没办完)也走同一条路。不带 `--typed` 时行为不变。只对确实放着 agent 的窗格用:
+    值守分不清改了名的 agent 和一个空 shell。
   - **送达失败要让 hub 知道**:窗格持续 `--retry` 秒接不了卡(上面两种情况,或发话没人接),
     值守对每张在等的卡上报一次 `progress <N> undelivered`(说明里带窗格与原因)。hub 的收件箱
     把这样的卡从"进行中"提到"收件箱",理由是"送达失败:单元报告窗格没有接住提醒,请看一下
@@ -126,6 +135,13 @@ Scenario: 发了话而 agent 没有开始工作的,不算提醒过
   Given 一张待领取的卡,herdr 报 agent 空闲、收下了话,但 agent 没有开始工作
   When 跑一轮;紧接着再跑一轮;--retry 0 再跑两轮;对话框消失后 --renudge 0 跑一轮,再 --retry 0 跑一轮
   Then 第一轮发话并说明没有开始工作;未到重试时间不再发;到了再发一次并提示找人看窗格;连续两次未接住后不再按重试时间追发;到 --renudge 时被接住的那次算数,此后不再发
+
+Scenario: herdr 跟不上的 agent,值守带 --typed 时把短句敲进窗格并确认(critical)
+  Tags: critical
+  Test: an_agent_herdr_cannot_follow_is_typed_to_and_checked
+  Given 一张待领取的卡;假 herdr 对这个窗格的 agent 一律报找不到,窗格有一块可读的屏幕
+  When 不带 --typed 跑一轮;带 --typed 而屏幕不回显(对话框)跑一轮;回显正常后 --retry 0 跑一轮;再跑一轮
+  Then 不带时不打字并说明接不了提醒;不回显时敲了字但不按回车,记为没接住;回显正常时按回车、那一行离开输入框后记为已提醒,屏幕上只有固定短句;此后不再敲,也不向 hub 报送达失败
 
 Scenario: 已领取而停在半路的卡,值守请主持接着办,最多两次(critical)
   Tags: critical

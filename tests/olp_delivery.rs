@@ -45,6 +45,22 @@ impl Site {
         // starts working unless the file `stuck` exists.
         let herdr = r#"#!/bin/sh
 echo "$*" >> 'DIR/herdr.log'
+# A pane whose agent herdr cannot follow (file `lost`): it has a screen.
+if [ "$1 $2" = 'pane read' ]; then cat 'DIR/screen' 2>/dev/null; exit 0; fi
+if [ "$1 $2" = 'pane send-text' ]; then
+  [ -e 'DIR/dialog' ] || echo "| > $4" >> 'DIR/screen'
+  exit 0
+fi
+if [ "$1 $2" = 'pane send-keys' ]; then
+  [ -e 'DIR/deaf' ] || { sed 's/^| > /* /' 'DIR/screen' > 'DIR/screen.new'; mv 'DIR/screen.new' 'DIR/screen'; }
+  exit 0
+fi
+if [ -e 'DIR/lost' ]; then
+  case "$1 $2" in
+    'agent get'|'agent wait') echo '{"error":{"code":"agent_not_found"}}' >&2; exit 1;;
+    'agent prompt') echo '{"error":{"code":"agent_not_ready"}}' >&2; exit 1;;
+  esac
+fi
 if [ "$1 $2" = 'agent get' ]; then
   s=idle
   [ -e 'DIR/busy' ] && s=working
@@ -445,6 +461,79 @@ fn a_pane_that_cannot_take_a_card_is_reported_to_the_hub() {
     let seen = hub_inbox(&site.log());
     assert!(!seen.contains("送达失败"), "{seen}");
     assert!(seen.contains("已派出,等内环 ACK"), "{seen}");
+}
+
+/// Scenario: herdr 跟不上的 agent,值守带 --typed 时把短句敲进窗格并确认(critical)
+#[test]
+fn an_agent_herdr_cannot_follow_is_typed_to_and_checked() {
+    let site = Site::new();
+    let file = |name: &str| site.dir.path().join(name);
+    let typed = |extra: &[&str]| {
+        let mut args = vec!["watch", "w1:p1", "--once"];
+        args.extend_from_slice(extra);
+        let mut cmd = Command::new(BIN);
+        cmd.args(["olp", "remote"])
+            .args(&args)
+            .env("OLP_UNIT_CONF", file("unit.conf"))
+            .env("OLP_HERDR", site.herdr())
+            .env("OLP_WATCH_STATE", file("watch.json"))
+            .env("OLP_WATCH_TYPE_MS", "20");
+        site.run(cmd, "")
+    };
+    let sent = |what: &str| {
+        site.herdr_calls()
+            .iter()
+            .filter(|call| call.starts_with(what))
+            .count()
+    };
+    assert!(
+        site.open(
+            "派给 herdr 跟不上的窗格",
+            &["--unit", "m07", "--pane", "w1:p1"]
+        )
+        .status
+        .success()
+    );
+    std::fs::write(file("lost"), "").unwrap();
+    std::fs::write(file("screen"), "Kimi is ready\n").unwrap();
+
+    // Without --typed nothing is typed: the pane cannot take the nudge.
+    let out = typed(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(sent("pane send-text"), 0);
+    assert!(stdout(&out).contains("接不了提醒"), "{}", stdout(&out));
+    std::fs::remove_file(file("watch.json")).unwrap();
+
+    // A dialog does not echo what is typed: Enter is not pressed.
+    std::fs::write(file("dialog"), "").unwrap();
+    let out = typed(&["--typed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(sent("pane send-text"), 1);
+    assert_eq!(sent("pane send-keys"), 0, "never Enter into a dialog");
+    assert!(stdout(&out).contains("没有开始工作"), "{}", stdout(&out));
+    std::fs::remove_file(file("dialog")).unwrap();
+
+    // Echoed, Enter pressed, the line left the input: nudged.
+    let out = typed(&["--typed", "--retry", "0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(sent("pane send-keys"), 1);
+    assert!(
+        stdout(&out).contains("已提醒窗格 w1:p1"),
+        "{}",
+        stdout(&out)
+    );
+    let screen = std::fs::read_to_string(file("screen")).unwrap();
+    assert!(screen.contains("* 有新派卡"), "{screen}");
+    assert!(
+        !screen.contains("octoscode olp remote ack"),
+        "only the fixed sentence"
+    );
+    // Nudged once: the next round types nothing, and the pane is not called stuck.
+    let out = typed(&["--typed"]);
+    assert_eq!(sent("pane send-text"), 2);
+    assert!(!stdout(&out).contains("接不了提醒"), "{}", stdout(&out));
+    let events = std::fs::read_to_string(format!("{}/events-000001.jsonl", site.log())).unwrap();
+    assert!(!events.contains("undelivered"), "{events}");
 }
 
 /// Scenario: agent 每次都开始工作、卡却一直没领取的,也让 hub 知道

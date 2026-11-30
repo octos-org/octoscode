@@ -67,7 +67,7 @@
 就是送达;单元用 `remote inbox [<窗格>]` 看还没领取的卡(`body` 是卡的全文,`next` 是接下来的
 领取与回执命令),用 `remote progress <N> claimed` 领取。`remote watch <窗格>` 是单元上的值守(不是 agent):有新卡且 agent 空闲时往窗格发一句
 固定短句"有新派卡,请执行:octoscode olp remote inbox <窗格>,再按输出里的 next 领取、办理、回执",
-不带卡的内容。发话后 agent 开始工作才算提醒过;没接住的隔 `--retry` 秒再发一次,连续两次没接住就
+不带卡的内容。窗格里是 herdr 跟不上的 agent(如 Kimi Code:一开始工作就改掉进程标题)时加 `--typed`:herdr 不肯发话而窗格没被挡住时,值守自己把短句敲进去,看到屏幕回显才按回车,那一行离开输入框才算送达。发话后 agent 开始工作才算提醒过;没接住的隔 `--retry` 秒再发一次,连续两次没接住就
 不再追发。窗格被对话框或审批挡住(herdr 报 `blocked`)时不往里打字;持续接不了卡就向 hub
 上报 `progress <N> undelivered`,外环的 `olp inbox` 会把这张卡列出来并写明"送达失败"。
 已领取的卡 `--follow-up` 秒(默认 900)没有新事件、窗格又空闲时,说明主持停在了半路:值守发一句

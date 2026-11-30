@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -524,6 +525,8 @@ enum Prompted {
     Stalled,
     /// herdr did not type it (the agent is blocked or gone, no server).
     Refused,
+    /// The pane's screen was still changing: whatever runs there is busy.
+    Busy,
 }
 
 /// Types the wake sentence and waits, as herdr does it, for the agent to
@@ -560,6 +563,81 @@ fn prompt(pane: &str, sentence: &str) -> Prompted {
     }
 }
 
+/// What the pane shows now, as plain text.
+fn screen(pane: &str) -> Option<String> {
+    let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
+    let out = Command::new(exe.as_deref().unwrap_or("herdr"))
+        .args(["pane", "read", pane])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Types a sentence into a pane whose agent herdr cannot follow (Kimi Code
+/// renames its process once it works, and herdr then knows no agent there).
+/// Nothing is submitted blind: the pane must be at rest, the sentence must
+/// show up where it was typed — a dialog does not echo — and only then is
+/// Enter pressed; it counts once that line has left the input.
+fn type_in(pane: &str, sentence: &str) -> Prompted {
+    let pause = std::env::var("OLP_WATCH_TYPE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_millis(1500), Duration::from_millis);
+    let Some(before) = screen(pane) else {
+        return Prompted::Refused;
+    };
+    std::thread::sleep(pause);
+    if screen(pane).as_ref() != Some(&before) {
+        return Prompted::Busy;
+    }
+    if !herdr(&["pane", "send-text", pane, sentence]) {
+        return Prompted::Refused;
+    }
+    std::thread::sleep(pause);
+    let end = sentence
+        .char_indices()
+        .nth(12)
+        .map_or(sentence.len(), |(at, _)| at);
+    let head = &sentence[..end];
+    let echo = screen(pane).and_then(|now| {
+        now.lines()
+            .rev()
+            .find(|line| line.contains(head))
+            .map(|line| line.trim().to_string())
+    });
+    let Some(echo) = echo.filter(|echo| !before.lines().any(|line| line.trim() == echo)) else {
+        return Prompted::Stalled;
+    };
+    if !herdr(&["pane", "send-keys", pane, "Enter"]) {
+        return Prompted::Stalled;
+    }
+    for _ in 0..10 {
+        std::thread::sleep(pause.min(Duration::from_secs(1)));
+        if screen(pane).is_some_and(|now| !now.lines().any(|line| line.trim() == echo)) {
+            return Prompted::Started;
+        }
+    }
+    Prompted::Stalled
+}
+
+/// Says a sentence to the pane: by herdr when it follows the agent there;
+/// with `--typed`, typed in when herdr refuses and the pane is not blocked.
+fn say(pane: &str, sentence: &str, typed: bool, ready: bool) -> Option<Prompted> {
+    let first = ready.then(|| prompt(pane, sentence));
+    match first {
+        Some(Prompted::Refused) | None
+            if typed && matches!(agent_status(pane).as_str(), "unknown" | "idle" | "done") =>
+        {
+            Some(type_in(pane, sentence))
+        }
+        other => other,
+    }
+}
+
 /// herdr's word for the agent in a pane: `idle`, `working`, `blocked`, …;
 /// `unknown` when herdr cannot say (no agent there, no server).
 fn agent_status(pane: &str) -> String {
@@ -579,7 +657,7 @@ fn agent_status(pane: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 const INBOX_USAGE: &str = "用法: octoscode olp remote inbox [<窗格>]";
-const WATCH_USAGE: &str = "用法: octoscode olp remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒]";
+const WATCH_USAGE: &str = "用法: octoscode olp remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒] [--typed]";
 
 fn needs_log(prog: &str) -> bool {
     if log_mode() {
@@ -763,6 +841,7 @@ pub fn watch(argv: &[String]) -> i32 {
     let (mut once, mut interval, mut renudge, mut idle_wait) = (false, 15u64, 900u64, 5u64);
     let (mut retry, mut follow_up) = (120u64, 900u64);
     let mut follow_up_given = false;
+    let mut typed = false;
     let mut rest = Vec::new();
     let mut it = argv.iter();
     while let Some(word) = it.next() {
@@ -776,7 +855,7 @@ pub fn watch(argv: &[String]) -> i32 {
         let ok = match word.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "{WATCH_USAGE}\n\n单元值守:有新派卡且窗格里的 agent 空闲时,往窗格发一句固定短句。不读卡的内容。\n发话后 agent 没有开始工作(例如有对话框挡着)的,--retry 秒后再发一次;连续两次都没接住就不再追着发,\n改按 --renudge 的间隔。\n窗格持续 --retry 秒接不了卡(被对话框或审批挡住、里面没有 agent、发话没人接)时向 hub 报告送达失败,外环的收件箱里会看到。已开始工作而卡仍未领取的,--renudge 秒后再发。\n已领取的卡 --follow-up 秒没有新事件、窗格又空闲(主持停在半路)时,发一句请它接着办并回执;同一张卡在没有新事件期间最多发两次,\n之后由 hub 的停滞判定接手。"
+                    "{WATCH_USAGE}\n\n单元值守:有新派卡且窗格里的 agent 空闲时,往窗格发一句固定短句。不读卡的内容。\n发话后 agent 没有开始工作(例如有对话框挡着)的,--retry 秒后再发一次;连续两次都没接住就不再追着发,\n改按 --renudge 的间隔。\n窗格持续 --retry 秒接不了卡(被对话框或审批挡住、里面没有 agent、发话没人接)时向 hub 报告送达失败,外环的收件箱里会看到。已开始工作而卡仍未领取的,--renudge 秒后再发。\n已领取的卡 --follow-up 秒没有新事件、窗格又空闲(主持停在半路)时,发一句请它接着办并回执;同一张卡在没有新事件期间最多发两次,\n之后由 hub 的停滞判定接手。\n--typed:窗格里是 herdr 跟不上的 agent(如 Kimi Code,一开始工作 herdr 就认不出它)时用。herdr 不肯发话而窗格没被挡住时,\n值守直接把短句敲进去:先等屏幕静止,敲入后要在屏幕上看到这句话才按回车,那一行离开输入框才算送达。只对确实放着 agent 的窗格用。"
                 );
                 return 0;
             }
@@ -792,6 +871,10 @@ pub fn watch(argv: &[String]) -> i32 {
                 seconds(&mut follow_up)
             }
             "--idle-wait" => seconds(&mut idle_wait),
+            "--typed" => {
+                typed = true;
+                true
+            }
             other if other.starts_with("--") => false,
             other => {
                 rest.push(other.to_string());
@@ -927,7 +1010,7 @@ pub fn watch(argv: &[String]) -> i32 {
                         "--timeout",
                         &timeout,
                     ]);
-                    match idle.then(|| prompt(pane, &wake_sentence(pane))) {
+                    match say(pane, &wake_sentence(pane), typed, idle) {
                         Some(Prompted::Started) => {
                             let at = i64::try_from(now()).unwrap_or(i64::MAX);
                             // One sentence covers everything that waits.
@@ -958,6 +1041,8 @@ pub fn watch(argv: &[String]) -> i32 {
                                 );
                             }
                         }
+                        // Busy: left alone until the next round.
+                        Some(Prompted::Busy) => {}
                         Some(Prompted::Refused) | None => not_ready(&mut st),
                     }
                 } else if !waiting.is_empty() {
@@ -965,7 +1050,10 @@ pub fn watch(argv: &[String]) -> i32 {
                     // (an approval, a dialog, the agent gone) is still the
                     // hub's to know about.
                     let status = agent_status(pane);
-                    if matches!(status.as_str(), "idle" | "done" | "working") {
+                    // With `--typed`, herdr not knowing the agent is expected.
+                    if matches!(status.as_str(), "idle" | "done" | "working")
+                        || (typed && status == "unknown")
+                    {
                         if st.misses == 0 {
                             st.stuck = None;
                         }
@@ -1045,13 +1133,14 @@ pub fn watch(argv: &[String]) -> i32 {
                     .collect();
                 if waiting.is_empty()
                     && !behind.is_empty()
-                    && matches!(agent_status(pane).as_str(), "idle" | "done")
+                    && (matches!(agent_status(pane).as_str(), "idle" | "done")
+                        || (typed && agent_status(pane) == "unknown"))
                 {
                     let numbers: Vec<String> =
                         behind.iter().map(|(card, _)| card.clone()).collect();
-                    if !matches!(
-                        prompt(pane, &follow_up_sentence(pane, &numbers)),
-                        Prompted::Refused
+                    if matches!(
+                        say(pane, &follow_up_sentence(pane, &numbers), typed, true),
+                        Some(Prompted::Started | Prompted::Stalled)
                     ) {
                         for (card, seq) in behind {
                             let times = st.followed.get(&card).map_or(0, |(_, times, _)| *times);
