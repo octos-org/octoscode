@@ -195,6 +195,78 @@ fn a_stall_names_each_card_its_cause_and_who_can_move_it() {
     assert_eq!(seen["stalled"], true);
 }
 
+/// Scenario: 单元有自己的静默上限时,它手里的卡按自己的静默时间单独判定(critical)
+#[test]
+fn a_unit_with_its_own_limit_is_judged_by_its_own_silence() {
+    let hub = Hub::new();
+    let log = hub.log();
+    std::fs::create_dir_all(&log).unwrap();
+    // Two cards dispatched two hours ago: one to another cluster, one to m07.
+    let then = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let lines: Vec<String> = [(1, "city-b"), (2, "m07")]
+        .iter()
+        .map(|(n, unit)| {
+            serde_json::json!({
+                "seq": n, "ts": then, "kind": "dispatched", "card": n, "unit": unit,
+                "actor": "测试", "data": {"title": format!("给 {unit} 的卡"), "body": "正文"},
+            })
+            .to_string()
+        })
+        .collect();
+    std::fs::write(
+        format!("{log}/events-000001.jsonl"),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    hub.beat("m07", "idle");
+    let numbers = |seen: &serde_json::Value| -> Vec<u64> {
+        seen["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["number"].as_u64().unwrap())
+            .collect()
+    };
+    let set = |value: &str| {
+        hub.ok(
+            &[
+                "tune",
+                "set",
+                &log,
+                "stall_quiet",
+                value,
+                "--unit",
+                "city-b",
+                "--reason",
+                "对方是一个集群,节奏慢",
+            ],
+            "",
+        );
+    };
+    // Its limit is four hours: after two it is not reported, the other is.
+    set("14400");
+    let seen = hub.stall(&["--quiet", "0", "--state", "/dev/null"]);
+    assert_eq!(numbers(&seen), [2], "{seen}");
+    // One hour: reported, though the log just had a new event and the
+    // general limit (ten minutes, no --quiet) is far from reached.
+    set("3600");
+    let seen = hub.stall(&["--state", "/dev/null"]);
+    assert_eq!(seen["stalled"], true, "{seen}");
+    assert_eq!(numbers(&seen), [1], "{seen}");
+    // ...and though another unit is at work.
+    hub.beat("m07", "working");
+    let seen = hub.stall(&["--quiet", "0", "--state", "/dev/null"]);
+    assert_eq!(numbers(&seen), [1], "{seen}");
+    // Its own limit taken back, it follows the general rule again.
+    hub.beat("m07", "idle");
+    set("none");
+    set("none");
+    let seen = hub.stall(&["--quiet", "0", "--state", "/dev/null"]);
+    assert_eq!(numbers(&seen), [1, 2], "{seen}");
+    assert_eq!(hub.stall(&["--state", "/dev/null"])["stalled"], false);
+}
+
 /// Scenario: 同一段沉默不连着报,变了才再报,最多三次
 #[test]
 fn the_same_silence_is_not_reported_over_and_over() {

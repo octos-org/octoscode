@@ -17,8 +17,11 @@ agent 不轮询。
 
 - 送达即日志:`card open --unit U --pane <窗格>` 把窗格记在派卡事件里(`data.pane`)。`--pane`
   必须与 `--unit` 同给;窗格标识为字母或数字开头,字母、数字、`_ . : -`,最长 128。
-- 单元的收件箱(`cards::pending_for`):派给该单元、带窗格、未作废、还没有 `claimed` 进度节点
-  的卡,按卡号排列。**领取就是上报 `claimed`**(`remote progress <N> claimed`,幂等),不另设
+- 单元的收件箱(`cards::pending_for`):派给该单元、未作废、还没有 `claimed` 进度节点
+  的卡,按卡号排列。查询带窗格时只给派到这个窗格的卡;不带窗格时给本单元全部的卡,包括派卡时
+  没有指定窗格的(2026-12-04 两级试跑:主持是人、没有窗格时收件箱里看不到卡)。没有窗格的卡
+  `pane` 为空串,没有值守为它往窗格发话;没人等它的领取,所以单元不领取直接回执后它也离开收件箱
+  (有窗格的卡仍只由领取或作废关闭)。**领取就是上报 `claimed`**(`remote progress <N> claimed`,幂等),不另设
   领取动作。
 - hub 一侧 `remote serve-log` 增加请求 `inbox [<窗格>]`,输出
   `{"unit": …, "items": [{number, title, pane, impl, review, body}]}`。只有本单元的卡;
@@ -70,7 +73,21 @@ agent 不轮询。
     发两次,间隔不小于 `--follow-up`;有了新事件重新计数。两次之后不再发,由 hub 的停滞判定接手。
     起因是真实运行里主持的一轮被 agent 自己的防空转中止,卡已领取,没有任何东西再唤醒它
     (2026-11-25,mini,#13)。
-  - 状态文件现在是 `{nudged, misses, stuck, reported, picked, followed}`;旧格式读不出时从空开始。
+  - **打回的卡立刻说**:`held` 里也包括回执过、被外环打回的卡(不要求先领取过)。打回是这张卡
+    最后一条事件时,该卡带 `returned`(`seq`、`text` 打回的说明);单元再写任何事件后不再带。
+    `remote inbox` 给 `held` 的每张卡加 `next.ack`,被打回的另有 `next.rework`。值守看到带
+    `returned` 的卡,不等 `--follow-up`,窗格一空闲(且没有待领取的卡)就发一句固定短句(只带
+    编号,说明在收件箱里读)请它返工;计数与"领了没办完"共用:同一条打回最多说两次,第二次
+    隔 `--follow-up`。一轮只发一句,打回的优先。起因是 2026-12-04 三机测试与两级试跑里,打回
+    之后都要人去窗格里发话。
+  - **通知(`--notify <命令>`)**:有新派卡、卡被打回、已领取的卡静默达到 `--follow-up` 时,各执行
+    一次这条命令(`sh -c`,限 30 秒):固定短句从 stdin 给它,`OLP_NOTIFY_KIND` 为
+    `new`/`returned`/`quiet`,`OLP_NOTIFY_CARDS` 为逗号分隔的卡号,`OLP_NOTIFY_UNIT` 为单元号。
+    通知用什么由命令决定;短句只带卡号。同一件事(新卡;某条打回;某段静默)只通知一次,记在
+    状态文件的 `notified` 里;命令退出码非 0 或超时不算通知过,下一轮再试。带 `--notify` 时可以
+    不给窗格:只通知,不调用 herdr(主持是人),状态文件默认 `~/.octos/outer/watch/<单元>-notify.json`。
+    既没有窗格也没有 `--notify` 是用法错误。上级对提问的答复不在通知范围内(答复不经过收件箱)。
+  - 状态文件现在是 `{nudged, misses, stuck, reported, picked, followed, notified}`;旧格式读不出时从空开始。
   - agent 每次都开始工作、卡却一直没领取的情况见 `specs/task-olp-stall.spec.md`:两次之后上报。
   - 已提醒的卡记在状态文件(`OLP_WATCH_STATE`,默认
     `~/.octos/outer/watch/<单元>-<窗格>.json`),重启不重复提醒;卡被领取或作废后从中去掉。
@@ -102,7 +119,7 @@ Scenario: 派出的卡在单元的收件箱里等到被领取(critical)
   Test: a_dispatched_card_waits_in_the_units_inbox_until_claimed
   Given 四张卡:两张给 m07 的不同窗格,一张给 m08,一张给 m07 但没有窗格
   When 各单元查收件箱(带与不带窗格),m07 领取一张两次,外环作废另一张
-  Then m07 只看到自己带窗格的两张、按窗格可筛选,m08 只看到自己的,没有卡的单元为空;每张卡带全文 body 与 next(领取、回执命令;带分工的卡另有 host,见 task-olp-dispatch-log),有卡时带 how,空收件箱不带;领取后该卡离开收件箱,作废的也离开;没有单元的 --pane 与非法窗格被拒
+  Then m07 不带窗格看到自己的三张(含没有窗格的那张),带窗格只看到那个窗格的;m08 只看到自己的,没有卡的单元为空;每张卡带全文 body 与 next(领取、回执命令;带分工的卡另有 host,见 task-olp-dispatch-log),有卡时带 how,空收件箱不带;领取后该卡离开收件箱,作废的也离开;没有窗格的卡领取后出现在不带窗格的 held 里,不出现在按窗格查的 held 里;没有窗格的卡不领取直接回执后也离开收件箱;没有单元的 --pane 与非法窗格被拒
 
 Scenario: 值守在 agent 空闲时发一句固定短句,不带卡的内容,不重复提醒(critical)
   Tags: critical
@@ -123,6 +140,20 @@ Scenario: 窗格接不了卡时不打字,并让 hub 知道(critical)
   Given 一张派给窗格的卡,herdr 报该窗格的 agent 为 blocked
   When 跑一轮;--retry 0 再跑两轮;解除阻塞后再跑一轮,单元领取
   Then 始终没有往被挡住的窗格打字;第一轮只说明接不了;过了重试时间向 hub 上报一次 undelivered,hub 收件箱把该卡列入"收件箱"并写明送达失败,日志渲染出的 Markdown 读出来一样;解除后被唤醒,领取后提示消失
+
+Scenario: 被外环打回的卡,值守立刻请窗格返工,不等静默期(critical)
+  Tags: critical
+  Test: a_returned_card_is_said_to_its_pane_at_once
+  Given 一张派给窗格的卡,单元领取后回执了 done
+  When 外环打回并写了说明;agent 忙时跑一轮,空闲后连跑两轮;--follow-up 0 跑三轮;单元上报进度后再跑;再次回执、再次打回后跑一轮
+  Then 回执后该卡不在 held 里;打回后它在 held 里,带 returned.text 与 next.rework、next.ack;忙时不发,空闲后立刻发一句只带编号的固定短句(不含打回说明);同一条打回最多说两次;单元有了新事件后不再带 returned、不再发;新的打回再说一次
+
+Scenario: 带 --notify 的值守把新卡、打回、静默各通知一次;不给窗格时只通知不发话(critical)
+  Tags: critical
+  Test: the_watcher_runs_a_command_to_notify_a_host_without_a_pane
+  Given 一条把 stdin 与 OLP_NOTIFY_* 记到文件的通知命令,两张没有窗格的卡
+  When 无卡时跑一轮;命令失败时跑一轮,恢复后跑两轮;领取一张后带 --follow-up 0 跑两轮;回执后被打回再跑两轮;另派一张带窗格的卡,带窗格和 --notify 跑一轮;不给窗格也不给命令、或命令为空
+  Then 无卡不通知;失败的那次不算,恢复后两张卡合成一次 new 通知且不重复;静默通知一次 quiet;打回通知一次 returned;短句只带卡号、不含卡和打回说明的内容;不给窗格时没有调用 herdr;带窗格时既发话也通知,短句里的命令带窗格;最后两种退出码 2
 
 Scenario: `olp remote --help` 列出本程序自己的动作
   Test: remote_help_lists_the_actions_this_binary_has

@@ -158,9 +158,11 @@ pub struct Pending {
     pub avoid: Vec<String>,
 }
 
-/// The unit's delivery inbox: its cards that name a pane, are not voided
-/// and have no `claimed` progress node yet, in number order. The log is the
-/// delivery — a card is in the inbox from the moment it is written.
+/// The unit's delivery inbox: its cards that are not voided and not
+/// claimed (no `claimed` progress node) yet, in number order. The
+/// log is the delivery — a card is in the inbox from the moment it is
+/// written. A card dispatched without a pane has an empty `pane`: no
+/// watcher wakes anyone for it, a host who asks for the whole unit sees it.
 pub fn pending_for(events: &[Event], unit: &str) -> Vec<Pending> {
     let scan = scan(events);
     let mut out = Vec::new();
@@ -175,7 +177,10 @@ pub fn pending_for(events: &[Event], unit: &str) -> Vec<Pending> {
             .unwrap_or_default();
         let closed = about()
             .any(|e| e.kind == "voided" || (e.kind == "progress" && text(e, "node") == "claimed"));
-        if pane.is_empty() || closed {
+        // No watcher speaks for a card without a pane, so nobody is waiting
+        // on its claim: once the unit answered it, it is out of the inbox.
+        let answered = pane.is_empty() && about().any(|e| e.kind == "ack");
+        if closed || answered {
             continue;
         }
         out.push(Pending {
@@ -212,6 +217,17 @@ pub struct Held {
     /// The last event about the card, and how long ago it was written.
     pub last_seq: u64,
     pub quiet_seconds: i64,
+    /// The outer loop sent the card back and the unit has said nothing
+    /// since: what it has to rework, in the outer loop's words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned: Option<Returned>,
+}
+
+/// A return the unit has not acted on yet.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Returned {
+    pub seq: u64,
+    pub text: String,
 }
 
 /// Cards that are over: accepted, voided, or otherwise settled.
@@ -224,8 +240,10 @@ pub fn settled(events: &[Event], today: chrono::NaiveDate) -> std::collections::
         .collect()
 }
 
-/// The cards `unit` claimed and has not answered, in number order. The
-/// unit's watcher reads this to follow up on a host that stopped half-way.
+/// The cards `unit` took (claimed, or answered and got back) and still
+/// owes a receipt for, in number order. The unit's watcher reads this to
+/// follow up on a host that stopped half-way, and to say at once that a
+/// card came back.
 pub fn held_by(events: &[Event], unit: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<Held> {
     let mut scan = scan(events);
     // A snooze runs to a local date, here as in the inbox.
@@ -235,20 +253,26 @@ pub fn held_by(events: &[Event], unit: &str, now: chrono::DateTime<chrono::Utc>)
         .filter(|item| matches!(item.partition, super::inbox::Partition::Working))
         .filter_map(|item| {
             let about = || events.iter().filter(|e| e.card == Some(item.number));
-            about().find(|e| e.kind == "progress" && text(e, "node") == "claimed")?;
+            about().find(|e| {
+                e.kind == "ack" || (e.kind == "progress" && text(e, "node") == "claimed")
+            })?;
             let dispatched = about().find(|e| e.kind == "dispatched")?;
-            let pane = text(dispatched, "pane").to_string();
             let last = about().next_back()?;
             let quiet = chrono::DateTime::parse_from_rfc3339(&last.ts)
                 .map(|at| (now - at.with_timezone(&chrono::Utc)).num_seconds())
                 .unwrap_or(0);
-            (!pane.is_empty()).then_some(Held {
+            Some(Held {
                 number: item.number,
                 title: item.title.clone(),
-                pane,
+                pane: text(dispatched, "pane").to_string(),
                 body: text(dispatched, "body").trim().to_string(),
                 last_seq: last.seq,
                 quiet_seconds: quiet,
+                // Still the last word on the card: nothing was done about it.
+                returned: (last.kind == "returned").then(|| Returned {
+                    seq: last.seq,
+                    text: text(last, "text").to_string(),
+                }),
             })
         })
         .collect()

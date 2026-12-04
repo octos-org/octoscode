@@ -27,7 +27,7 @@ use super::{policy, unit};
 const USAGE: &str = "用法: octoscode olp board stall <日志目录> [--quiet 秒] [--stale-after 秒] [--state 文件] [--policy 命令 | --policy-crate 目录] [--samples 文件] [--json] [--peek]
       octoscode olp board stall --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]
 
-集群是否整体静默:有未了结的卡、占着卡的单元上没有内环在工作、日志已 --quiet 秒(默认 600)
+集群是否整体静默:有未了结的卡、占着卡的单元上没有内环在工作、日志已 --quiet 秒(默认取 olp tune 的 stall_quiet,即 600)
 没有新事件时,逐张卡说明在等什么、从哪条事件起、谁能推动。有人在工作就不算。
 --policy:把事实(JSON)从 stdin 交给这条命令,由它判定是否静默、每张卡在等谁(stdout 一行 JSON);
 命令失败、超时或输出不合规时改用内置规则并在 stderr 说明。也可用环境变量 OLP_STALL_POLICY。
@@ -131,6 +131,10 @@ struct CardFact {
     /// What herdr last saw each inner loop on the card's unit doing
     /// (`working`, `idle`, `blocked`, `done`); empty when the unit is unknown.
     agents: Vec<String>,
+    /// The card's unit has its own limit (`olp tune set stall_quiet … --unit`):
+    /// the card is judged by its own silence against this, apart from the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quiet: Option<u64>,
 }
 
 /// Everything the decision may depend on. A policy sees exactly this.
@@ -331,12 +335,20 @@ fn replay(prog: &str, file: &str, source: Option<&policy::Source>, as_json: bool
 
 /// The rule this tool ships with.
 fn builtin(facts: &Facts) -> Decision {
-    let stalled = !facts.cards.is_empty()
+    let all_quiet = !facts.cards.is_empty()
         && facts.working_units.is_empty()
         && facts.silent_seconds >= facts.quiet as i64;
-    let alerts = facts
+    let alerts: Vec<Verdict> = facts
         .cards
         .iter()
+        // A unit with its own limit — another cluster, a person — is not
+        // measured by the pace of the rest, nor the rest by its pace.
+        .filter(|c| match c.quiet {
+            Some(limit) => {
+                c.silent_seconds >= limit as i64 && !facts.working_units.contains(&c.unit)
+            }
+            None => all_quiet,
+        })
         .map(|c| {
             let (waits_on, cause) = match c.partition.as_str() {
                 "inbox" => ("outer", format!("等外环:{}", c.reason)),
@@ -356,7 +368,10 @@ fn builtin(facts: &Facts) -> Decision {
             }
         })
         .collect();
-    Decision { stalled, alerts }
+    Decision {
+        stalled: !alerts.is_empty(),
+        alerts,
+    }
 }
 
 /// Asks an external policy. It may only choose among the open cards, name
@@ -405,6 +420,7 @@ fn last_about(events: &[Event], card: u64) -> Option<&Event> {
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp board stall";
     let (mut quiet, mut stale_after, mut as_json) = (600u64, unit::DEFAULT_STALE, false);
+    let mut quiet_given = false;
     let mut peek = false;
     let mut state_file: Option<PathBuf> = None;
     let mut source = std::env::var("OLP_STALL_POLICY")
@@ -439,7 +455,10 @@ pub fn run(argv: &[String]) -> i32 {
                 peek = true;
                 true
             }
-            "--quiet" => number(&mut quiet),
+            "--quiet" => {
+                quiet_given = true;
+                number(&mut quiet)
+            }
             "--stale-after" => number(&mut stale_after) && stale_after > 0,
             "--state" => match words.next() {
                 Some(path) => {
@@ -513,6 +532,10 @@ pub fn run(argv: &[String]) -> i32 {
             return 4;
         }
     };
+    // The log's own setting, unless this run was told another.
+    if !quiet_given {
+        quiet = super::tune::value(&events, "stall_quiet");
+    }
     let state_file = state_file.unwrap_or_else(|| PathBuf::from(dir).join("stall-state.json"));
     let mut st: StallState = std::fs::read_to_string(&state_file)
         .ok()
@@ -567,6 +590,10 @@ pub fn run(argv: &[String]) -> i32 {
                         .as_deref()
                         .map(|name| agent_statuses(name, stale_after))
                         .unwrap_or_default(),
+                    quiet: item
+                        .unit
+                        .as_deref()
+                        .and_then(|name| super::tune::own_value(&events, "stall_quiet", name)),
                 })
             })
             .collect(),
@@ -698,8 +725,15 @@ pub fn run(argv: &[String]) -> i32 {
             names.join("、")
         );
     } else if silent_for >= quiet as i64 {
+        // Either a policy said so, or every open card sits with a unit that
+        // has its own, longer limit.
+        let why = if facts.cards.iter().any(|c| c.quiet.is_some()) {
+            "卡所在的单元有自己的静默上限,还没到"
+        } else {
+            "策略判定不算静默"
+        };
         println!(
-            "没有静默:{} 张卡未了结,策略判定不算静默(日志已 {silent_for} 秒没有新事件)",
+            "没有静默:{} 张卡未了结,{why}(日志已 {silent_for} 秒没有新事件)",
             open.len()
         );
     } else {

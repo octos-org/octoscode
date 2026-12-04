@@ -507,7 +507,7 @@ pub fn run(argv: &[String]) -> i32 {
                 .collect();
             // The thresholds the unit's watcher works by are the hub's to set.
             let tuning = json!({
-                "follow_up_after": super::tune::value(&events, "follow_up_after"),
+                "follow_up_after": super::tune::value_for(&events, "follow_up_after", &unit),
             });
             println!(
                 "{}",

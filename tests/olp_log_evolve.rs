@@ -324,6 +324,141 @@ fn a_knob_is_set_with_a_reason_within_bounds_and_reverted() {
     assert_eq!(inbox["tuning"]["follow_up_after"], 240);
 }
 
+/// Scenario: 阈值可以只给一台单元设,可查可撤,别的单元不受影响(critical)
+#[test]
+fn a_knob_can_be_set_for_one_unit_alone() {
+    let hub = Hub::new();
+    let dir = hub.dir();
+    let follow_up = |unit: &str| -> Value {
+        let out = Command::new(BIN)
+            .args(["olp", "remote", "serve-log", "--unit", unit, "--log", &dir])
+            .env("SSH_ORIGINAL_COMMAND", "inbox")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let inbox: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", said(&out)));
+        inbox["tuning"]["follow_up_after"].clone()
+    };
+    let set = |value: &str| {
+        hub.run(&[
+            "tune",
+            "set",
+            &dir,
+            "follow_up_after",
+            value,
+            "--unit",
+            "city-b",
+            "--reason",
+            "对方由人主持",
+        ])
+    };
+    let out = set("7200");
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(said(&out).contains("单元 city-b 的 follow_up_after = 7200"));
+    // Its own value; the general one and every other unit are as before.
+    assert_eq!(follow_up("city-b"), 7200);
+    assert_eq!(follow_up("m07"), 900);
+    let knob = hub.knob("follow_up_after");
+    assert_eq!(knob["value"], 900);
+    assert_eq!(knob["changed"], Value::Null);
+    assert_eq!(knob["units"]["city-b"]["value"], 7200);
+    assert_eq!(knob["units"]["city-b"]["reason"], "对方由人主持");
+    let text = said(&hub.run(&["tune", "list", &dir]));
+    assert!(text.contains("单元 city-b = 7200"), "{text}");
+    // The same value again writes nothing; a general change leaves it alone.
+    assert!(set("7200").status.success());
+    assert_eq!(hub.kinds("tuned").len(), 1);
+    hub.run(&[
+        "tune",
+        "set",
+        &dir,
+        "follow_up_after",
+        "600",
+        "--reason",
+        "试",
+    ]);
+    assert_eq!(
+        (follow_up("city-b"), follow_up("m07")),
+        (json!(7200), json!(600))
+    );
+
+    assert!(set("3600").status.success());
+    assert_eq!(follow_up("city-b"), 3600);
+    // Taken back one step at a time, to no value of its own.
+    let revert = || {
+        hub.run(&[
+            "tune",
+            "revert",
+            &dir,
+            "follow_up_after",
+            "--unit",
+            "city-b",
+        ])
+    };
+    assert!(revert().status.success());
+    assert_eq!(follow_up("city-b"), 7200);
+    // `none`: no value of its own, the general one again.
+    let out = set("none");
+    assert!(said(&out).contains("跟随通用值"), "{}", said(&out));
+    assert_eq!(follow_up("city-b"), 600);
+    assert_eq!(hub.knob("follow_up_after")["units"], json!({}));
+    let before = hub.kinds("tuned").len();
+    for (args, code) in [
+        (
+            vec![
+                "tune",
+                "set",
+                &dir,
+                "review_backlog_max",
+                "3",
+                "--unit",
+                "city-b",
+                "--reason",
+                "x",
+            ],
+            1,
+        ),
+        (
+            vec![
+                "tune",
+                "set",
+                &dir,
+                "follow_up_after",
+                "5",
+                "--unit",
+                "city-b",
+                "--reason",
+                "x",
+            ],
+            1,
+        ),
+        (
+            vec![
+                "tune",
+                "set",
+                &dir,
+                "follow_up_after",
+                "300",
+                "--unit",
+                "Bad Name",
+                "--reason",
+                "x",
+            ],
+            1,
+        ),
+        (
+            vec!["tune", "revert", &dir, "follow_up_after", "--unit", "m09"],
+            1,
+        ),
+        (vec!["tune", "list", &dir, "--unit", "city-b"], 2),
+    ] {
+        let out = hub.run(&args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", said(&out));
+    }
+    assert_eq!(hub.kinds("tuned").len(), before, "a refusal writes nothing");
+}
+
 /// Scenario: 等外环裁决的卡到了上限就不再派新卡(critical)
 #[test]
 fn dispatch_stops_at_the_backlog_limit() {

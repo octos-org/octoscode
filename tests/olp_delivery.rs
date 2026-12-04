@@ -210,7 +210,10 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
             .success()
     );
 
-    assert_eq!(site.waiting("m07", &[]), [1, 2]);
+    // Without a pane: everything of the unit's, the card that names no
+    // pane too. With one: that pane's cards only.
+    assert_eq!(site.waiting("m07", &[]), [1, 2, 4]);
+    assert_eq!(site.waiting("m07", &["w1:p1"]), [1]);
     assert_eq!(site.waiting("m07", &["w1:p2"]), [2]);
     assert_eq!(site.waiting("m08", &[]), [3]);
     assert!(site.waiting("m09", &[]).is_empty());
@@ -244,9 +247,40 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
     for _ in 0..2 {
         assert!(site.unit(&["progress", "1", "claimed"]).status.success());
     }
-    assert_eq!(site.waiting("m07", &[]), [2]);
+    assert_eq!(site.waiting("m07", &[]), [2, 4]);
     // A voided card stops waiting.
     assert!(site.outer(&["void", "2"]).status.success());
+    assert_eq!(site.waiting("m07", &[]), [4]);
+    // The card without a pane is claimed and answered like any other, and
+    // while in hand it is in `held` for the whole unit only.
+    assert!(site.unit(&["progress", "4", "claimed"]).status.success());
+    assert!(site.waiting("m07", &[]).is_empty());
+    let held = |pane: &[&str]| -> Vec<u64> {
+        let mut args = vec!["inbox"];
+        args.extend_from_slice(pane);
+        let report: serde_json::Value = serde_json::from_str(&stdout(&site.unit(&args))).unwrap();
+        report["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["number"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(held(&[]), [1, 4]);
+    assert_eq!(held(&["w1:p1"]), [1]);
+    // Nobody waits on the claim of a card without a pane: answered
+    // unclaimed, it is out of the inbox all the same.
+    assert!(
+        site.open("没有窗格、直接回执的卡", &["--unit", "m07"])
+            .status
+            .success()
+    );
+    assert_eq!(site.waiting("m07", &[]), [5]);
+    assert!(
+        site.unit(&["ack", "5", "done", "直接做完"])
+            .status
+            .success()
+    );
     assert!(site.waiting("m07", &[]).is_empty());
 
     assert_eq!(
@@ -651,6 +685,200 @@ fn a_claimed_card_left_idle_is_followed_up_twice_at_most() {
     assert!(held(&[])["held"].as_array().unwrap().is_empty());
     round(&["--follow-up", "0"]);
     assert_eq!(site.prompts().len(), 3);
+}
+
+/// Scenario: 被外环打回的卡,值守立刻请窗格返工,不等静默期(critical)
+#[test]
+fn a_returned_card_is_said_to_its_pane_at_once() {
+    let site = Site::new();
+    assert!(
+        site.open("要返工的卡", &["--unit", "m07", "--pane", "w1:p1"])
+            .status
+            .success()
+    );
+    let ack = |text: &str| {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["olp", "remote", "ack", "1", "done", text])
+            .env("OLP_UNIT_CONF", site.dir.path().join("unit.conf"))
+            .env("OLP_UNIT_ID", "m07")
+            .env("HOME", site.dir.path());
+        let out = site.run(cmd, "");
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    let inbox = || -> serde_json::Value {
+        serde_json::from_str(&stdout(&site.unit(&["inbox", "w1:p1"]))).unwrap()
+    };
+    let round = |extra: &[&str]| {
+        let mut args = vec!["watch", "w1:p1", "--once"];
+        args.extend_from_slice(extra);
+        let out = site.unit(&args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    // Claimed and answered: nothing is in hand while the outer loop decides.
+    assert!(site.unit(&["progress", "1", "claimed"]).status.success());
+    ack("第一版");
+    assert!(inbox()["items"].as_array().unwrap().is_empty());
+    assert!(inbox()["held"].as_array().unwrap().is_empty());
+    round(&[]);
+    assert!(site.prompts().is_empty(), "{:?}", site.herdr_calls());
+
+    assert!(
+        site.outer(&["return", "1", "边界没测:机密的打回细节"])
+            .status
+            .success()
+    );
+    let report = inbox();
+    assert!(report["items"].as_array().unwrap().is_empty());
+    let card = &report["held"][0];
+    assert_eq!(card["number"], 1);
+    assert_eq!(card["returned"]["text"], "边界没测:机密的打回细节");
+    assert!(card["next"]["rework"].as_str().unwrap().contains("打回"));
+    assert!(card["next"]["ack"].as_str().unwrap().contains("ack 1"));
+
+    // A working host is not interrupted; idle, it is told at once — the
+    // default follow-up time is far away.
+    std::fs::write(site.dir.path().join("busy"), "").unwrap();
+    round(&[]);
+    assert!(site.prompts().is_empty(), "{:?}", site.herdr_calls());
+    std::fs::remove_file(site.dir.path().join("busy")).unwrap();
+    let said = round(&[]);
+    assert!(said.contains("卡 #1 被外环打回"), "{said}");
+    let prompts = site.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("卡 #1 被外环打回"), "{prompts:?}");
+    assert!(prompts[0].contains("returned.text"), "{prompts:?}");
+    assert!(!prompts[0].contains("机密"), "{prompts:?}");
+    // Said once; a second time only after the follow-up time, and no third.
+    round(&[]);
+    assert_eq!(site.prompts().len(), 1);
+    for _ in 0..3 {
+        round(&["--follow-up", "0"]);
+    }
+    assert_eq!(site.prompts().len(), 2, "{:?}", site.herdr_calls());
+    // The unit moved: the return is no longer the last word.
+    assert!(
+        site.unit(&["progress", "1", "review", "2"])
+            .status
+            .success()
+    );
+    assert!(inbox()["held"][0].get("returned").is_none());
+    round(&[]);
+    assert_eq!(site.prompts().len(), 2);
+    // Answered again and returned again: a new return is said again.
+    ack("第二版");
+    assert!(site.outer(&["return", "1", "还差一处"]).status.success());
+    let said = round(&[]);
+    assert!(said.contains("被外环打回"), "{said}");
+    assert_eq!(site.prompts().len(), 3);
+}
+
+/// Scenario: 带 --notify 的值守把新卡、打回、静默各通知一次;不给窗格时只通知不发话(critical)
+#[test]
+fn the_watcher_runs_a_command_to_notify_a_host_without_a_pane() {
+    let site = Site::new();
+    let told = site.dir.path().join("told");
+    // The command: what it was given, one line a call.
+    let command = format!(
+        "[ ! -e '{0}/mute' ] || exit 7; echo \"$OLP_NOTIFY_KIND|$OLP_NOTIFY_CARDS|$OLP_NOTIFY_UNIT|$(cat)\" >> '{1}'",
+        site.dir.path().display(),
+        told.display()
+    );
+    let lines = || -> Vec<String> {
+        std::fs::read_to_string(&told)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let round = |extra: &[&str]| {
+        let mut args = vec!["watch", "--once", "--notify", &command];
+        args.extend_from_slice(extra);
+        let out = site.unit(&args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        (stdout(&out), stderr(&out))
+    };
+    // Nothing waits: nothing is said.
+    round(&[]);
+    assert!(lines().is_empty());
+    // Two cards, neither names a pane: one notice for both, said once.
+    for title in ["人办的卡", "又一张"] {
+        assert!(site.open(title, &["--unit", "m07"]).status.success());
+    }
+    // A command that fails is tried again the next round.
+    std::fs::write(site.dir.path().join("mute"), "").unwrap();
+    let (_, err) = round(&[]);
+    assert!(err.contains("通知命令没有成功"), "{err}");
+    std::fs::remove_file(site.dir.path().join("mute")).unwrap();
+    for _ in 0..2 {
+        round(&[]);
+    }
+    let said = lines();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("new|1,2|m07|有新派卡 #1、#2"),
+        "{said:?}"
+    );
+    assert!(
+        said[0].contains("octoscode olp remote inbox 查看"),
+        "{said:?}"
+    );
+    assert!(!said[0].contains("机密细节"), "{said:?}");
+    // No pane was given: nothing is typed anywhere.
+    assert!(site.herdr_calls().is_empty(), "{:?}", site.herdr_calls());
+
+    // Claimed and long silent: said once per silence.
+    assert!(site.unit(&["progress", "1", "claimed"]).status.success());
+    round(&[]);
+    assert_eq!(lines().len(), 1);
+    for _ in 0..2 {
+        round(&["--follow-up", "0"]);
+    }
+    assert!(lines()[1].starts_with("quiet|1|m07|已领取的卡 #1 还没有回执"));
+    assert_eq!(lines().len(), 2);
+
+    // Answered, then sent back: said at once, with the number only.
+    let mut cmd = Command::new(BIN);
+    cmd.args(["olp", "remote", "ack", "1", "done", "做完了"])
+        .env("OLP_UNIT_CONF", site.dir.path().join("unit.conf"))
+        .env("OLP_UNIT_ID", "m07")
+        .env("HOME", site.dir.path());
+    assert!(site.run(cmd, "").status.success());
+    assert!(
+        site.outer(&["return", "1", "机密的打回细节"])
+            .status
+            .success()
+    );
+    for _ in 0..2 {
+        round(&[]);
+    }
+    let said = lines();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(
+        said[2].starts_with("returned|1|m07|卡 #1 被外环打回"),
+        "{said:?}"
+    );
+    assert!(!said[2].contains("机密"), "{said:?}");
+
+    // With a pane as well: the pane is spoken to and the command is run.
+    assert!(
+        site.open("给窗格的卡", &["--unit", "m07", "--pane", "w1:p1"])
+            .status
+            .success()
+    );
+    let out = site.unit(&["watch", "w1:p1", "--once", "--notify", &command]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(site.prompts().len(), 1);
+    assert!(lines()[3].starts_with("new|3|m07|"), "{:?}", lines());
+    assert!(lines()[3].contains("remote inbox w1:p1"), "{:?}", lines());
+    // Neither a pane nor a command, or a command with nothing in it: usage.
+    assert_eq!(site.unit(&["watch", "--once"]).status.code(), Some(2));
+    assert_eq!(
+        site.unit(&["watch", "--once", "--notify", " "])
+            .status
+            .code(),
+        Some(2)
+    );
 }
 
 /// Scenario: `olp remote --help` 列出本程序自己的动作

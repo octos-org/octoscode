@@ -567,6 +567,9 @@ struct WatchState {
     /// Follow-ups on claimed cards without a receipt: the card's last event
     /// when it was followed up, how many times since, and when.
     followed: BTreeMap<String, (u64, u32, u64)>,
+    /// What `--notify` already said: `new:<N>`, `returned:<N>:<seq>`,
+    /// `quiet:<N>:<seq>`. Each is said once.
+    notified: std::collections::BTreeSet<String>,
 }
 
 /// What became of the wake sentence.
@@ -710,7 +713,7 @@ fn agent_status(pane: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 const INBOX_USAGE: &str = "用法: octoscode olp remote inbox [<窗格>]";
-const WATCH_USAGE: &str = "用法: octoscode olp remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒] [--typed]";
+const WATCH_USAGE: &str = "用法: octoscode olp remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒] [--typed] [--notify 命令]\n      octoscode olp remote watch --notify <命令> [--once] [--interval 秒] [--follow-up 秒]";
 
 fn needs_log(prog: &str) -> bool {
     if log_mode() {
@@ -738,7 +741,7 @@ pub fn inbox(argv: &[String]) -> i32 {
     let w = match words(argv) {
         Ok(w) if w.help => {
             println!(
-                "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON):body 是卡的全文,next 是接下来的命令(领取、回执)"
+                "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON,items):body 是卡的全文,next 是接下来的命令(领取、回执)。\nheld 是已在手、还欠回执的卡;被外环打回的带 returned(打回的说明)。\n带窗格:只看派给这个窗格的卡。不带:本单元全部的卡,包括派卡时没有指定窗格的(主持是人时用这个)"
             );
             return 0;
         }
@@ -783,6 +786,26 @@ pub fn inbox(argv: &[String]) -> i32 {
 /// what `body` says, then ACK. A hub too old to send the body is read
 /// through the mirror instead.
 fn with_next_steps(report: &mut serde_json::Value) {
+    // A card in hand still owes a receipt; one that came back says so.
+    for card in report
+        .get_mut("held")
+        .and_then(|v| v.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        let Some(n) = card.get("number").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let mut next = serde_json::json!({
+            "ack": format!("octoscode olp remote ack {n} done|wontdo|blocked <说明>"),
+        });
+        if card.get("returned").is_some() {
+            next["rework"] = serde_json::json!(
+                "这张卡被外环打回:按 returned.text 返工,在同一分支上继续,做完重新推送并回执"
+            );
+        }
+        card["next"] = next;
+    }
     let Some(items) = report.get_mut("items").and_then(|v| v.as_array_mut()) else {
         return;
     };
@@ -858,6 +881,61 @@ pub fn follow_up_sentence(pane: &str, cards: &[String]) -> String {
     )
 }
 
+/// What the watcher types when the outer loop sent cards back. Fixed but
+/// for the numbers: the reason is in the inbox, not here.
+pub fn returned_sentence(pane: &str, cards: &[String]) -> String {
+    format!(
+        "卡 #{} 被外环打回:请执行 octoscode olp remote inbox {pane},打回的说明在输出的 held 里该卡的 returned.text;按说明返工后重新回执(octoscode olp remote ack <N> done|blocked <说明>)",
+        cards.join("、#")
+    )
+}
+
+/// What `--notify` says, by kind. Fixed but for the numbers.
+fn notice(kind: &str, cards: &[String], pane: Option<&str>) -> String {
+    let numbers = cards.join("、#");
+    let inbox = match pane {
+        Some(pane) => format!("octoscode olp remote inbox {pane}"),
+        None => "octoscode olp remote inbox".to_string(),
+    };
+    match kind {
+        "new" => format!("有新派卡 #{numbers}:执行 {inbox} 查看(items),按 next 领取、办理、回执"),
+        "returned" => format!(
+            "卡 #{numbers} 被外环打回:执行 {inbox},打回的说明在 held 里该卡的 returned.text"
+        ),
+        _ => {
+            format!("已领取的卡 #{numbers} 还没有回执:执行 {inbox} 查看(held),办完或办不了都要回执")
+        }
+    }
+}
+
+/// Hands one notice to the command the operator chose: the sentence on
+/// stdin, what it is about in `OLP_NOTIFY_*`. What it does with it — a
+/// desktop alert, a mail, a chat message — is its own business. It gets 30
+/// seconds; a failure is said and the notice is tried again next round.
+fn notify(command: &str, unit: &str, kind: &str, cards: &[String], sentence: &str) -> bool {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command])
+        .env("OLP_NOTIFY_KIND", kind)
+        .env("OLP_NOTIFY_CARDS", cards.join(","))
+        .env("OLP_NOTIFY_UNIT", unit);
+    let line = format!("{sentence}\n");
+    match super::proc::run(cmd, Some(line.as_bytes()), Duration::from_secs(30)) {
+        Ok(ran) if ran.code == Some(0) => true,
+        Ok(ran) => {
+            eprintln!(
+                "olp remote watch: 通知命令没有成功(退出码 {:?}):{}",
+                ran.code,
+                ran.stderr_text().trim()
+            );
+            false
+        }
+        Err(_) => {
+            eprintln!("olp remote watch: 通知命令没有跑起来或超过 30 秒");
+            false
+        }
+    }
+}
+
 fn herdr(args: &[&str]) -> bool {
     let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
     Command::new(exe.as_deref().unwrap_or("herdr"))
@@ -897,6 +975,7 @@ pub fn watch(argv: &[String]) -> i32 {
     let (mut retry, mut follow_up) = (120u64, 900u64);
     let mut follow_up_given = false;
     let mut typed = false;
+    let mut notify_with: Option<String> = None;
     let mut rest = Vec::new();
     let mut it = argv.iter();
     while let Some(word) = it.next() {
@@ -910,7 +989,7 @@ pub fn watch(argv: &[String]) -> i32 {
         let ok = match word.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "{WATCH_USAGE}\n\n单元值守:有新派卡且窗格里的 agent 空闲时,往窗格发一句固定短句。不读卡的内容。\n发话后 agent 没有开始工作(例如有对话框挡着)的,--retry 秒后再发一次;连续两次都没接住就不再追着发,\n改按 --renudge 的间隔。\n窗格持续 --retry 秒接不了卡(被对话框或审批挡住、里面没有 agent、发话没人接)时向 hub 报告送达失败,外环的收件箱里会看到。已开始工作而卡仍未领取的,--renudge 秒后再发。\n已领取的卡 --follow-up 秒没有新事件、窗格又空闲(主持停在半路)时,发一句请它接着办并回执;同一张卡在没有新事件期间最多发两次,\n之后由 hub 的停滞判定接手。\n--typed:窗格里是 herdr 跟不上的 agent(如 Kimi Code,一开始工作 herdr 就认不出它)时用。herdr 不肯发话而窗格没被挡住时,\n值守直接把短句敲进去:先等屏幕静止,敲入后要在屏幕上看到这句话才按回车,那一行离开输入框才算送达。只对确实放着 agent 的窗格用。"
+                    "{WATCH_USAGE}\n\n单元值守:有新派卡且窗格里的 agent 空闲时,往窗格发一句固定短句。不读卡的内容。\n发话后 agent 没有开始工作(例如有对话框挡着)的,--retry 秒后再发一次;连续两次都没接住就不再追着发,\n改按 --renudge 的间隔。\n窗格持续 --retry 秒接不了卡(被对话框或审批挡住、里面没有 agent、发话没人接)时向 hub 报告送达失败,外环的收件箱里会看到。已开始工作而卡仍未领取的,--renudge 秒后再发。\n已领取的卡 --follow-up 秒没有新事件、窗格又空闲(主持停在半路)时,发一句请它接着办并回执;同一张卡在没有新事件期间最多发两次,\n之后由 hub 的停滞判定接手。卡被外环打回时不等这段时间,窗格一空闲就请它返工。\n--notify <命令>:有新派卡、卡被打回、已领取的卡静默过久时,各执行一次这条命令(sh -c),短句从 stdin 给它,\n环境变量 OLP_NOTIFY_KIND(new/returned/quiet)、OLP_NOTIFY_CARDS(卡号,逗号分隔)、OLP_NOTIFY_UNIT。用什么通知由命令决定;\n短句只带卡号。命令失败的下一轮再试。带 --notify 时可以不给窗格:主持是人,只通知、不往任何窗格发话。\n--typed:窗格里是 herdr 跟不上的 agent(如 Kimi Code,一开始工作 herdr 就认不出它)时用。herdr 不肯发话而窗格没被挡住时,\n值守直接把短句敲进去:先等屏幕静止,敲入后要在屏幕上看到这句话才按回车,那一行离开输入框才算送达。只对确实放着 agent 的窗格用。"
                 );
                 return 0;
             }
@@ -930,6 +1009,10 @@ pub fn watch(argv: &[String]) -> i32 {
                 typed = true;
                 true
             }
+            "--notify" => {
+                notify_with = it.next().filter(|c| !c.trim().is_empty()).cloned();
+                notify_with.is_some()
+            }
             other if other.starts_with("--") => false,
             other => {
                 rest.push(other.to_string());
@@ -941,11 +1024,16 @@ pub fn watch(argv: &[String]) -> i32 {
             return 2;
         }
     }
-    let [pane] = rest.as_slice() else {
-        eprintln!("{WATCH_USAGE}");
-        return 2;
+    // With `--notify` the watcher can serve a host without a pane: a person.
+    let pane: Option<&String> = match rest.as_slice() {
+        [pane] => Some(pane),
+        [] if notify_with.is_some() => None,
+        _ => {
+            eprintln!("{WATCH_USAGE}");
+            return 2;
+        }
     };
-    if !super::card::is_pane(pane) || !needs_log(prog) {
+    if pane.is_some_and(|p| !super::card::is_pane(p)) || !needs_log(prog) {
         eprintln!("{WATCH_USAGE}");
         return 2;
     }
@@ -963,7 +1051,7 @@ pub fn watch(argv: &[String]) -> i32 {
                 Path::new(&home).join(format!(
                     ".octos/outer/watch/{}-{}.json",
                     link.unit,
-                    pane.replace(':', "_")
+                    pane.map_or("notify".to_string(), |p| p.replace(':', "_"))
                 ))
             })
         });
@@ -976,9 +1064,76 @@ pub fn watch(argv: &[String]) -> i32 {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
-        match pending(&link, Some(pane)) {
+        match pending(&link, pane.map(String::as_str)) {
             Err((_, why)) => eprintln!("{prog}: {why}(下一轮再试)"),
-            Ok(report) => {
+            Ok(report) => 'round: {
+                // The hub's setting, unless this watcher was told its own.
+                let follow_up = if follow_up_given {
+                    follow_up
+                } else {
+                    report["tuning"]["follow_up_after"]
+                        .as_u64()
+                        .unwrap_or(follow_up)
+                };
+                if let Some(command) = &notify_with {
+                    // What there is to say now, by kind; each said once.
+                    let mut now_due: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+                    for item in report["items"].as_array().into_iter().flatten() {
+                        if let Some(n) = item["number"].as_u64() {
+                            now_due
+                                .entry("new")
+                                .or_default()
+                                .push((format!("new:{n}"), n.to_string()));
+                        }
+                    }
+                    for card in report["held"].as_array().into_iter().flatten() {
+                        let (Some(n), Some(seq)) =
+                            (card["number"].as_u64(), card["last_seq"].as_u64())
+                        else {
+                            continue;
+                        };
+                        if card["returned"]["seq"].as_u64().is_some() {
+                            now_due
+                                .entry("returned")
+                                .or_default()
+                                .push((format!("returned:{n}:{seq}"), n.to_string()));
+                        } else if card["quiet_seconds"].as_i64().unwrap_or(0)
+                            >= i64::try_from(follow_up).unwrap_or(i64::MAX)
+                        {
+                            now_due
+                                .entry("quiet")
+                                .or_default()
+                                .push((format!("quiet:{n}:{seq}"), n.to_string()));
+                        }
+                    }
+                    st.notified
+                        .retain(|key| now_due.values().flatten().any(|(k, _)| k == key));
+                    for kind in ["new", "returned", "quiet"] {
+                        let fresh: Vec<&(String, String)> = now_due
+                            .get(kind)
+                            .into_iter()
+                            .flatten()
+                            .filter(|(key, _)| !st.notified.contains(key))
+                            .collect();
+                        if fresh.is_empty() {
+                            continue;
+                        }
+                        let cards: Vec<String> = fresh.iter().map(|(_, n)| n.clone()).collect();
+                        let sentence = notice(kind, &cards, pane.map(String::as_str));
+                        if notify(command, &link.unit, kind, &cards, &sentence) {
+                            println!("已通知:{sentence}");
+                            st.notified
+                                .extend(fresh.into_iter().map(|(key, _)| key.clone()));
+                        }
+                    }
+                }
+                let Some(pane) = pane else {
+                    let text = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
+                    if let Err(e) = replace(&state_path, &text) {
+                        eprintln!("{prog}: 记不下已通知的卡 {}: {e}", state_path.display());
+                    }
+                    break 'round;
+                };
                 let waiting: Vec<String> = report["items"]
                     .as_array()
                     .map(|items| {
@@ -1147,25 +1302,24 @@ pub fn watch(argv: &[String]) -> i32 {
                 // Claimed, no receipt, nothing new for `--follow-up` seconds
                 // and the pane idle: the host stopped half-way. Asked to go
                 // on, at most twice while the card stays silent.
-                // The hub's setting, unless this watcher was told its own.
-                let follow_up = if follow_up_given {
-                    follow_up
-                } else {
-                    report["tuning"]["follow_up_after"]
-                        .as_u64()
-                        .unwrap_or(follow_up)
-                };
-                let held: Vec<(String, u64)> = report["held"]
+                // A card the outer loop sent back is said at once: nothing
+                // else wakes the host for it, and waiting out the silence
+                // first only delays the rework.
+                let held: Vec<(String, u64, bool)> = report["held"]
                     .as_array()
                     .map(|cards| {
                         cards
                             .iter()
-                            .filter(|c| {
-                                c["quiet_seconds"].as_i64().unwrap_or(0)
-                                    >= i64::try_from(follow_up).unwrap_or(i64::MAX)
-                            })
                             .filter_map(|c| {
-                                Some((c["number"].as_u64()?.to_string(), c["last_seq"].as_u64()?))
+                                let back = c["returned"]["seq"].as_u64().is_some();
+                                let quiet = c["quiet_seconds"].as_i64().unwrap_or(0)
+                                    >= i64::try_from(follow_up).unwrap_or(i64::MAX);
+                                (back || quiet).then_some(())?;
+                                Some((
+                                    c["number"].as_u64()?.to_string(),
+                                    c["last_seq"].as_u64()?,
+                                    back,
+                                ))
                             })
                             .collect()
                     })
@@ -1178,33 +1332,48 @@ pub fn watch(argv: &[String]) -> i32 {
                         })
                     })
                 });
-                let behind: Vec<(String, u64)> = held
+                let mut behind: Vec<(String, u64, bool)> = held
                     .into_iter()
-                    .filter(|(card, _)| {
+                    .filter(|(card, _, _)| {
                         st.followed
                             .get(card)
                             .is_none_or(|(_, times, at)| *times < 2 && now() >= at + follow_up)
                     })
                     .collect();
+                // One sentence a round: the returned cards first.
+                let back = behind.iter().any(|(_, _, back)| *back);
+                behind.retain(|(_, _, is_back)| *is_back == back);
                 if waiting.is_empty()
                     && !behind.is_empty()
                     && (matches!(agent_status(pane).as_str(), "idle" | "done")
                         || (typed && agent_status(pane) == "unknown"))
                 {
                     let numbers: Vec<String> =
-                        behind.iter().map(|(card, _)| card.clone()).collect();
+                        behind.iter().map(|(card, _, _)| card.clone()).collect();
+                    let sentence = if back {
+                        returned_sentence(pane, &numbers)
+                    } else {
+                        follow_up_sentence(pane, &numbers)
+                    };
                     if matches!(
-                        say(pane, &follow_up_sentence(pane, &numbers), typed, true),
+                        say(pane, &sentence, typed, true),
                         Some(Prompted::Started | Prompted::Stalled)
                     ) {
-                        for (card, seq) in behind {
+                        for (card, seq, _) in behind {
                             let times = st.followed.get(&card).map_or(0, |(_, times, _)| *times);
                             st.followed.insert(card, (seq, times + 1, now()));
                         }
-                        println!(
-                            "窗格 {pane} 空闲,已领取的卡 #{} 还没有回执:已请它接着办",
-                            numbers.join("、#")
-                        );
+                        if back {
+                            println!(
+                                "卡 #{} 被外环打回:已请窗格 {pane} 返工",
+                                numbers.join("、#")
+                            );
+                        } else {
+                            println!(
+                                "窗格 {pane} 空闲,已领取的卡 #{} 还没有回执:已请它接着办",
+                                numbers.join("、#")
+                            );
+                        }
                     }
                 }
                 let text = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());

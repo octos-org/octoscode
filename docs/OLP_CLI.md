@@ -75,6 +75,12 @@
 已领取的卡 `--follow-up` 秒(默认 900)没有新事件、窗格又空闲时,说明主持停在了半路:值守发一句
 "已领取的卡 #N 还没有回执,而这个窗格已经空闲:请接着办理…",同一张卡在没有新事件期间最多发两次,
 之后由 hub 的停滞判定(`board stall`)接手。`remote inbox` 的输出里 `held` 列出这些已领取未回执的卡。
+`remote inbox` 带窗格时只给派到这个窗格的卡;不带窗格时给本单元全部的卡,包括派卡时没有指定窗格的
+(主持是人时用这个)。被外环打回的卡在 `held` 里带 `returned`(打回的说明);值守看到它,不等
+`--follow-up`,窗格一空闲就发一句只带编号的短句请它返工。
+`remote watch … --notify <命令>`:有新派卡、卡被打回、已领取的卡静默过久时各执行一次这条命令,短句从
+stdin 给它(`OLP_NOTIFY_KIND` 是 `new`/`returned`/`quiet`,`OLP_NOTIFY_CARDS` 是卡号),用什么通知由
+命令决定。带 `--notify` 时可以不给窗格:`remote watch --notify <命令>` 只通知、不往任何窗格发话。
 内环用 `ask_outer` 提问时,提问服务(`olp ask mcp`)在 `store = log` 的单元上自动运行
 `remote question ask|answer|timeout <提问id>`,把提问和它的结局记进 hub 的日志:外环值守看到
 `asked` 事件就叫醒外环,外环用 `olp ask list|show|answer <单元>` 作答。
@@ -108,7 +114,7 @@
 | `olp remote usage <N> [--in N] [--out N] [--cost 美元] [--seconds 秒] [--model M]` | Rust(`src/olp/client.rs`) | 单元 |
 | `olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit\|impl\|week] [--cards] [--json]` | Rust(`src/olp/metrics.rs`) | hub |
 | `olp log symptoms <日志目录> [--window 7] [--min-cards 5] [--now 时刻] [--record] [--json]` | Rust(`src/olp/symptom.rs`) | hub |
-| `olp tune list\|set\|revert\|replay\|auto <日志目录> …` | Rust(`src/olp/tune.rs`) | hub |
+| `olp tune list\|set\|revert\|replay\|auto <日志目录> … [--unit 单元]` | Rust(`src/olp/tune.rs`) | hub |
 
 `log compact`(`specs/task-olp-log-compact.spec.md`)让日常命令不必重读已了结的卡:已了结、
 最后一条事件早于 `--keep-days` 天、不在最近了结的 `--keep` 张之内、单元已领取、也不是某张
@@ -144,6 +150,9 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 心跳是否算数看它的年龄:标记离线的单元留下的旧心跳不算"有人在工作"。判定可以交给外部策略
 (`--policy`,或带 `relax` feature 时的 `--policy-crate`);`--samples` 留下每次的事实与判定,
 `--replay <样本文件>` 在这些样本上比较两个判定。见 `docs/OLP_POLICY.md`。
+`--quiet` 没给时取 `olp tune` 的 `stall_quiet`(默认 600)。`follow_up_after` 与 `stall_quiet` 可以只给
+一台单元设(`olp tune set <日志> stall_quiet 14400 --unit city-b --reason …`;值写 `none` 取消):
+单独设了 `stall_quiet` 的单元,它手里的卡按自己的静默时间单独判定,不看别的单元。
 
 ### 2.3 卡(card)——派发
 

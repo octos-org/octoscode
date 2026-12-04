@@ -40,7 +40,7 @@ stdin(一份 JSON):
 | `silent_seconds` | 日志最后一条事件距今的秒数 |
 | `working_units` | 心跳里有内环处于 `working` 的单元 |
 | `unknown_units` | 看不到的单元(未登记或心跳失联) |
-| `cards[]` | 每张未了结的卡:`number`、`unit`、`partition`(`inbox` 等外环 / `working`)、`reason`、`claimed`、`last_seq`、`last_ts`、`last_kind`、`silent_seconds`、`agents`(该单元各内环的状态:`working`/`idle`/`blocked`/`done`,看不到时为空) |
+| `cards[]` | 每张未了结的卡:`number`、`unit`、`partition`(`inbox` 等外环 / `working`)、`reason`、`claimed`、`last_seq`、`last_ts`、`last_kind`、`silent_seconds`、`agents`(该单元各内环的状态:`working`/`idle`/`blocked`/`done`,看不到时为空)、`quiet`(只在该单元单独设了 `stall_quiet` 时有:这张卡按自己的 `silent_seconds` 对这个上限单独判定) |
 
 stdout:最后一行以 `{` 开头的内容当作回答。
 

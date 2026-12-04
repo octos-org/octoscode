@@ -32,6 +32,16 @@ estimate: 2d
     `card dispatch --log` 拒绝派新卡(退出码 1),`--allow-backlog` 放行。Markdown 板不受影响。
   - `follow_up_after`(默认 900 秒):单元认领后静默多久,值守提醒主持接着办。hub 在单元的
     `inbox` 回复里带上 `tuning.follow_up_after`;`olp remote watch` 没有显式给 `--follow-up` 时用它。
+  - `stall_quiet`(默认 600 秒,60 到 604800):有卡未了结而日志静默多久算停滞。`board stall`
+    没有显式给 `--quiet` 时用它。没有回放(`tune replay stall_quiet` 被拒)。
+  - **按单元设(2026-12-04,`docs/OLP_FEDERATION.md`)**:`follow_up_after` 与 `stall_quiet` 可以只给
+    一台单元设——`tune set <日志> <旋钮> <值> --unit <单元> --reason …`,写一条带 `data.unit` 的
+    `tuned` 事件。下级集群、由人主持的单元节奏和一个窗格不同。值写 `none` 表示不再单独设
+    (`value` 为 null),该单元重新跟随通用值;`tune revert <旋钮> --unit <单元>` 撤回这台单元的
+    上一次改动。单元的值不影响通用值、别的单元,也不算、不结束自动调参的试行。`tune list` 在
+    每个旋钮下列出有单独值的单元(JSON 里是 `units`)。`review_backlog_max` 不能按单元设;
+    `--unit` 只用于 `set` 与 `revert`。hub 给单元的 `inbox` 回复里是这台单元自己的
+    `follow_up_after`;`stall_quiet` 的用法见 `specs/task-olp-stall.spec.md`。
 - `tune set <旋钮> <值> --reason …`(必须写原因,值在界内,同值不写)、`tune revert <旋钮>`
   (回到上一次改动之前的值,记下撤的是哪一条)、`tune list`。写入前查主审权租约。
 - `tune replay <旋钮> <值>`:只读历史,回答"换成这个值会有哪些不同、那些卡后来怎样":
@@ -86,6 +96,13 @@ Scenario: 旋钮的值是日志里最后一次改动,有界、要写原因、可
   Given 一个空日志
   When 设 follow_up_after 为 300;同值再设;越界、不认识的旋钮、不写原因、撤一个没改过的旋钮、不认识的动作;撤回;再设为 240 后单元取收件箱
   Then 值与原因可查;同值不写;拒绝的退出码 1、用法错 2,都不写;撤回后回到 900 并记下撤的是哪一条;收件箱回复里 tuning.follow_up_after 是 240
+
+Scenario: 阈值可以只给一台单元设,可查可撤,别的单元不受影响(critical)
+  Tags: critical
+  Test: a_knob_can_be_set_for_one_unit_alone
+  Given 一个空日志
+  When 给 city-b 设 follow_up_after 为 7200;同值再设;改通用值为 600;给 city-b 改成 3600 后撤回一次;写 none;再试按单元设 review_backlog_max、越界的值、不合法的单元号、撤一台没设过的单元、list 带 --unit
+  Then city-b 的收件箱回复里是 7200,别的单元与通用值不变,list 列出该单元的值与原因;同值不写;通用值改了不影响它;撤回后回到 7200;none 之后跟随通用值、list 里不再有它;拒绝的退出码 1、用法错 2,都不写
 
 Scenario: 等外环裁决的卡到了上限就不再派新卡(critical)
   Tags: critical

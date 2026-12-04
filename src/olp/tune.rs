@@ -10,6 +10,12 @@
 //! |---|---|---|
 //! | `review_backlog_max` | 0 (no limit) | `card dispatch`: no new card while this many wait for the outer loop |
 //! | `follow_up_after` | 900 s | the unit's watcher, through its inbox: how long a claimed card may be silent |
+//! | `stall_quiet` | 600 s | `board stall`: how long the log may be silent with work open |
+//!
+//! `follow_up_after` and `stall_quiet` can also be set for one unit
+//! (`--unit`): a `tuned` event with `data.unit`, whose `value` is a number
+//! or null (the unit follows the general value again). A unit that is a
+//! whole cluster, or a person, works at another pace than a pane.
 //!
 //! - `list`: every knob, its value and its last change.
 //! - `set <knob> <value> --reason …`, `revert <knob>`: a person's change.
@@ -45,13 +51,16 @@ use super::metrics::{rows, spread};
 use super::symptom;
 
 const USAGE: &str = "用法: octoscode olp tune list <日志目录> [--json]\n\
-      octoscode olp tune set <日志目录> <旋钮> <值> --reason <为什么> [--symptom 键] [--by 署名]\n\
-      octoscode olp tune revert <日志目录> <旋钮> [--reason 为什么] [--by 署名]\n\
+      octoscode olp tune set <日志目录> <旋钮> <值> --reason <为什么> [--unit 单元] [--symptom 键] [--by 署名]\n\
+      octoscode olp tune revert <日志目录> <旋钮> [--unit 单元] [--reason 为什么] [--by 署名]\n\
       octoscode olp tune replay <日志目录> <旋钮> <值> [--json]\n\
       octoscode olp tune auto <日志目录> [--apply] [--window 7] [--min-cards 5] [--now 时刻] [--json]\n\n\
 旋钮是随使用调整的阈值,值记在事件日志里(最后一条 tuned 事件;没有就是默认值),改动可查、可撤。\n\
   review_backlog_max  等外环裁决的卡到这么多张就不再派新卡;0 为不限(默认)\n\
   follow_up_after     单元认领后静默多少秒,值守提醒主持接着办(默认 900)\n\
+  stall_quiet         有卡未了结而日志静默多少秒算停滞(默认 600;board stall 没给 --quiet 时用它)\n\
+--unit:只给这一台单元设 follow_up_after 或 stall_quiet(下级集群、由人主持的单元节奏不同);值写 none 表示不再单独设,\n\
+  该单元重新跟随通用值;revert --unit 撤回这台单元的上一次改动。给单元设了 stall_quiet 后,它手里的卡按自己的静默时间单独判定。\n\
 replay:换一个值,历史上会有哪些不同,那些卡后来怎样。\n\
 auto:按症状一次只试一处改动;派出的卡够数后,对冲指标变差就自动撤回,否则保留。不带 --apply 只说会做什么。\n\
 退出码:0;1 被拒绝;2 用法;4 日志读写失败;6 主审权已失效";
@@ -64,7 +73,7 @@ pub struct Knob {
     pub what: &'static str,
 }
 
-pub const KNOBS: [Knob; 2] = [
+pub const KNOBS: [Knob; 3] = [
     Knob {
         name: "review_backlog_max",
         default: 0,
@@ -79,7 +88,17 @@ pub const KNOBS: [Knob; 2] = [
         max: 86_400,
         what: "单元认领后静默多少秒,值守提醒主持接着办",
     },
+    Knob {
+        name: "stall_quiet",
+        default: 600,
+        min: 60,
+        max: 604_800,
+        what: "有卡未了结而日志静默多少秒算停滞",
+    },
 ];
+
+/// The knobs a single unit may have its own value for.
+const PER_UNIT: [&str; 2] = ["follow_up_after", "stall_quiet"];
 
 fn knob(name: &str) -> Option<&'static Knob> {
     KNOBS.iter().find(|k| k.name == name)
@@ -89,12 +108,50 @@ fn word<'a>(event: &'a Event, field: &str) -> &'a str {
     event.data.get(field).and_then(|v| v.as_str()).unwrap_or("")
 }
 
-/// The `tuned` events for a knob, oldest first.
+/// The `tuned` events for a knob's general value, oldest first.
 fn changes<'a>(events: &'a [Event], name: &str) -> Vec<&'a Event> {
     events
         .iter()
-        .filter(|e| e.kind == "tuned" && word(e, "name") == name)
+        .filter(|e| e.kind == "tuned" && word(e, "name") == name && word(e, "unit").is_empty())
         .collect()
+}
+
+/// The `tuned` events for one unit's own value of a knob, oldest first.
+fn unit_changes<'a>(events: &'a [Event], name: &str, unit: &str) -> Vec<&'a Event> {
+    events
+        .iter()
+        .filter(|e| e.kind == "tuned" && word(e, "name") == name && word(e, "unit") == unit)
+        .collect()
+}
+
+/// A unit's own value of a knob, when it has one.
+pub fn own_value(events: &[Event], name: &str, unit: &str) -> Option<u64> {
+    let knob = knob(name)?;
+    unit_changes(events, name, unit)
+        .last()
+        .and_then(|e| e.data.get("value").and_then(Value::as_u64))
+        .map(|v| v.clamp(knob.min, knob.max))
+}
+
+/// The value a unit works by: its own, or the general one.
+pub fn value_for(events: &[Event], name: &str, unit: &str) -> u64 {
+    own_value(events, name, unit).unwrap_or_else(|| value(events, name))
+}
+
+/// The units that have their own value of a knob now.
+fn units_with_own<'a>(events: &'a [Event], name: &str) -> BTreeMap<String, &'a Event> {
+    let mut last: BTreeMap<String, &Event> = BTreeMap::new();
+    for e in events
+        .iter()
+        .filter(|e| e.kind == "tuned" && word(e, "name") == name)
+    {
+        let unit = word(e, "unit");
+        if !unit.is_empty() {
+            last.insert(unit.to_string(), e);
+        }
+    }
+    last.retain(|_, e| e.data.get("value").is_some_and(Value::is_u64));
+    last
 }
 
 /// A knob's value now. An unknown knob is 0; a value out of bounds (a log
@@ -293,7 +350,11 @@ fn next_value(rule: &Rule, events: &[Event], since: &str) -> Option<u64> {
 /// that no later event judges and no later change of the same knob
 /// replaces.
 fn open_trial(events: &[Event]) -> Option<&Event> {
-    let tuned: Vec<&Event> = events.iter().filter(|e| e.kind == "tuned").collect();
+    // One unit's own value is not the knob's: it neither is nor ends a trial.
+    let tuned: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.kind == "tuned" && word(e, "unit").is_empty())
+        .collect();
     tuned.iter().rev().copied().find(|e| {
         e.data.get("trial").and_then(Value::as_bool) == Some(true)
             && !tuned.iter().any(|later| {
@@ -467,7 +528,7 @@ fn parse(argv: &[String]) -> Result<Option<Words>, String> {
             "--json" | "--apply" => {
                 w.on.insert(word.clone());
             }
-            "--reason" | "--symptom" | "--by" | "--window" | "--min-cards" | "--now" => {
+            "--reason" | "--symptom" | "--by" | "--window" | "--min-cards" | "--now" | "--unit" => {
                 let value = words.next().ok_or(format!("{word} 需要一个值"))?;
                 w.flags.insert(word.clone(), value.clone());
             }
@@ -522,12 +583,26 @@ pub fn run(argv: &[String]) -> i32 {
         }
         match append(&log, data, by) {
             Ok(event) => {
-                println!(
-                    "{} = {}(第 {} 条事件)",
-                    word(&event, "name"),
-                    event.data["value"],
-                    event.seq
-                );
+                let unit = word(&event, "unit");
+                let whose = if unit.is_empty() {
+                    String::new()
+                } else {
+                    format!("单元 {unit} 的 ")
+                };
+                if event.data["value"].is_null() {
+                    println!(
+                        "{whose}{} 不再单独设,跟随通用值(第 {} 条事件)",
+                        word(&event, "name"),
+                        event.seq
+                    );
+                } else {
+                    println!(
+                        "{whose}{} = {}(第 {} 条事件)",
+                        word(&event, "name"),
+                        event.data["value"],
+                        event.seq
+                    );
+                }
                 0
             }
             Err(e) => {
@@ -536,6 +611,24 @@ pub fn run(argv: &[String]) -> i32 {
             }
         }
     };
+    // One unit's own value: only where a unit can have its own pace.
+    let unit = w.flags.get("--unit").cloned();
+    if let Some(unit) = &unit {
+        let name = w.rest.get(2).map_or("", String::as_str);
+        if !matches!(action.as_str(), "set" | "revert") {
+            eprintln!("{prog}: --unit 只用于 set 与 revert");
+            return 2;
+        }
+        if !super::unit::is_unit(unit) {
+            return refuse(format!("单元号不合法: {unit}"));
+        }
+        if knob(name).is_some() && !PER_UNIT.contains(&name) {
+            return refuse(format!(
+                "{name} 不能按单元设(可以的是 {})",
+                PER_UNIT.join("、")
+            ));
+        }
+    }
     match (action.as_str(), &w.rest[2..]) {
         ("list", []) => {
             let events = match read() {
@@ -547,7 +640,20 @@ pub fn run(argv: &[String]) -> i32 {
                 .iter()
                 .map(|k| {
                     let last = changes(&events, k.name).last().copied();
+                    let units: BTreeMap<String, Value> = units_with_own(&events, k.name)
+                        .into_iter()
+                        .map(|(unit, e)| {
+                            (
+                                unit,
+                                json!({
+                                    "value": e.data["value"], "seq": e.seq, "ts": e.ts,
+                                    "by": e.actor, "reason": word(e, "reason"),
+                                }),
+                            )
+                        })
+                        .collect();
                     json!({
+                        "units": units,
                         "name": k.name, "value": value(&events, k.name), "default": k.default,
                         "min": k.min, "max": k.max, "what": k.what,
                         "changed": last.map(|e| json!({
@@ -583,6 +689,16 @@ pub fn run(argv: &[String]) -> i32 {
                         c["reason"].as_str().unwrap_or("")
                     );
                 }
+                for (unit, own) in k["units"].as_object().into_iter().flatten() {
+                    println!(
+                        "    单元 {unit} = {}(第 {} 条事件 {} {}:{})",
+                        own["value"],
+                        own["seq"],
+                        own["ts"].as_str().unwrap_or(""),
+                        own["by"].as_str().unwrap_or(""),
+                        own["reason"].as_str().unwrap_or("")
+                    );
+                }
             }
             0
         }
@@ -590,6 +706,25 @@ pub fn run(argv: &[String]) -> i32 {
             let Some(knob) = knob(name) else {
                 return refuse(format!("没有这个旋钮: {name}"));
             };
+            let Some(reason) = w.flags.get("--reason").filter(|r| !r.trim().is_empty()) else {
+                eprintln!("{prog}: 改旋钮要写 --reason");
+                return 2;
+            };
+            // `none` for a unit: no value of its own any more.
+            if let (Some(unit), "none") = (&unit, text.as_str()) {
+                let events = match read() {
+                    Ok(events) => events,
+                    Err(code) => return code,
+                };
+                let Some(own) = own_value(&events, name, unit) else {
+                    println!("单元 {unit} 的 {name} 本来就没有单独设,没有写入");
+                    return 0;
+                };
+                return write(json!({
+                    "name": name, "unit": unit, "value": Value::Null, "previous": own,
+                    "source": "manual", "reason": reason,
+                }));
+            }
             let Some(new) = text
                 .parse::<u64>()
                 .ok()
@@ -597,14 +732,21 @@ pub fn run(argv: &[String]) -> i32 {
             else {
                 return refuse(format!("{name} 的值要在 {} 到 {} 之间", knob.min, knob.max));
             };
-            let Some(reason) = w.flags.get("--reason").filter(|r| !r.trim().is_empty()) else {
-                eprintln!("{prog}: 改旋钮要写 --reason");
-                return 2;
-            };
             let events = match read() {
                 Ok(events) => events,
                 Err(code) => return code,
             };
+            if let Some(unit) = &unit {
+                let own = own_value(&events, name, unit);
+                if own == Some(new) {
+                    println!("单元 {unit} 的 {name} 已经是 {new},没有写入");
+                    return 0;
+                }
+                return write(json!({
+                    "name": name, "unit": unit, "value": new, "previous": own,
+                    "source": "manual", "reason": reason,
+                }));
+            }
             let current = value(&events, name);
             if current == new {
                 println!("{name} 已经是 {new},没有写入");
@@ -627,6 +769,24 @@ pub fn run(argv: &[String]) -> i32 {
                 Ok(events) => events,
                 Err(code) => return code,
             };
+            if let Some(unit) = &unit {
+                let Some(last) = unit_changes(&events, name, unit).last().copied() else {
+                    return refuse(format!("单元 {unit} 的 {name} 没有单独设过"));
+                };
+                let (now, before) = (&last.data["value"], &last.data["previous"]);
+                if now == before {
+                    return refuse(format!("单元 {unit} 的 {name} 上一次改动没有改变它的值"));
+                }
+                let reason = w
+                    .flags
+                    .get("--reason")
+                    .cloned()
+                    .unwrap_or_else(|| format!("撤回第 {} 条事件的改动", last.seq));
+                return write(json!({
+                    "name": name, "unit": unit, "value": before, "previous": now,
+                    "source": "manual", "reason": reason, "reverts": last.seq,
+                }));
+            }
             let Some(last) = changes(&events, name).last().copied() else {
                 return refuse(format!("{name} 没有改动过"));
             };
@@ -653,6 +813,11 @@ pub fn run(argv: &[String]) -> i32 {
             let (Some(_), Ok(proposed)) = (knob(name), text.parse::<u64>()) else {
                 return refuse(format!("没有这个旋钮,或值不是数: {name} {text}"));
             };
+            if name == "stall_quiet" {
+                return refuse(
+                    "stall_quiet 没有回放(用 board stall --replay 对样本重算)".to_string(),
+                );
+            }
             let events = match read() {
                 Ok(events) => events,
                 Err(code) => return code,

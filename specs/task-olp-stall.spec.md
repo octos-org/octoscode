@@ -25,6 +25,13 @@ hub 侧的"超时"原先的设计是按单张卡计时。借鉴 Antigravity Swar
   2. 这些卡所在的单元里,没有一台在最近一次未失联的心跳中报告有内环处于 `working`;
   3. 日志最后一条事件距今不少于 `--quiet` 秒(默认 600)。
 - 看不到的单元(未登记、心跳失联)不当作"在工作",并在输出里单独列出。
+- 静默上限:`--quiet` 没有给时取日志里的 `stall_quiet`(`olp tune`,默认 600)。
+- **单元自己的上限(2026-12-04)**:某台单元单独设了 `stall_quiet`(`olp tune set stall_quiet <秒> --unit <单元>`)
+  时,它手里的卡单独判定——这张卡自己的最后一条事件距今达到该上限、且这台单元上没有内环在
+  工作,就报这张卡;不看日志整体是否静默,也不看别的单元是否在工作。没有单独设的单元照旧按
+  整体规则。有卡被报就是 `stalled`。事实里这样的卡多一项 `quiet`(该单元的上限),策略可以读;
+  旧样本没有这一项,重放不受影响。下级集群的卡在对方手里的时间以小时计,不能用一个窗格的
+  节奏衡量,也不该因为别的单元在忙就一直不报。
 - 静默时每张未了结的卡一条:卡号、单元、原因、该卡最后一条事件的时间与序号、谁能推动。
   - 卡在外环的"收件箱"里(待复验、wontdo、blocked、送达失败):等外环,原因带收件箱给的理由;
   - 未领取:等单元,"派出后没有领取";
@@ -56,7 +63,7 @@ hub 侧的"超时"原先的设计是按单张卡计时。借鉴 Antigravity Swar
 ## Boundaries
 
 ### Allowed Changes
-- src/olp/stall.rs、src/olp/policy.rs、src/olp/client.rs、src/olp/mod.rs、src/cmd/olp.rs、Cargo.toml
+- src/olp/stall.rs、src/olp/policy.rs、src/olp/client.rs、src/olp/tune.rs、src/olp/mod.rs、src/cmd/olp.rs、Cargo.toml
 - tests/olp_stall.rs、tests/olp_delivery.rs
 - docs/OLP_CLI.md、docs/OLP_POLICY.md、docs/ARCHITECTURE.md
 - specs/task-olp-stall.spec.md、specs/task-olp-delivery-wake.spec.md
@@ -87,6 +94,13 @@ Scenario: 整体静默时逐张卡说明原因、起点和谁能推动(critical)
   Given 三张卡:一张没领取,一张领了没回执,一张已 ACK(done) 等外环复验;没有内环在工作
   When 以 --quiet 0 查;再给一台未登记的单元派一张卡后查
   Then 判为静默,三张卡各一条:前两张等单元(没有领取 / 领取后没有回执),第三张等外环(待复验),都带单元、起始时间与事件序号;未登记的单元列在看不到的单元里,不当作在工作
+
+Scenario: 单元有自己的静默上限时,它手里的卡按自己的静默时间单独判定(critical)
+  Tags: critical
+  Test: a_unit_with_its_own_limit_is_judged_by_its_own_silence
+  Given 两小时前派出的两张卡,一张给 city-b,一张给 m07;m07 的内环空闲
+  When 给 city-b 设 stall_quiet 为 14400,带 --quiet 0 判定;改成 3600,不带 --quiet 判定;m07 的内环开始工作后带 --quiet 0 判定;m07 空闲、city-b 写 none 后带 --quiet 0 与不带各判定一次
+  Then 四小时上限时只报 m07 的卡;一小时上限时,日志刚有新事件、通用上限远没到,仍然报 city-b 的卡;别的单元在工作也照报这一张;取消单独的值后两张卡按整体规则一起报,不带 --quiet 时按日志里的通用值不算静默
 
 Scenario: 同一段沉默不连着报,变了才再报,最多三次(critical)
   Tags: critical
