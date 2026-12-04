@@ -212,6 +212,10 @@ const BUNDLE: &[(&str, &[u8])] = &[
         include_bytes!("../../docs/OLP_POLICY.md"),
     ),
     (
+        "docs/OLP_FEDERATION.md",
+        include_bytes!("../../docs/OLP_FEDERATION.md"),
+    ),
+    (
         "docs/OUTER_LOOP_PROTOCOL.md",
         include_bytes!("../../docs/OUTER_LOOP_PROTOCOL.md"),
     ),
