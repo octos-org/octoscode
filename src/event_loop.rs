@@ -3813,6 +3813,9 @@ impl Drop for TerminalGuard {
 mod tests {
     use super::*;
 
+    // Windows never pushes: crossterm's `supports_keyboard_enhancement` is
+    // always false there, and its legacy console API rejects the command.
+    #[cfg(not(windows))]
     #[test]
     fn keyboard_enhancement_pushes_once_and_pops_once() {
         let wanted = AtomicBool::new(true);
@@ -3840,6 +3843,9 @@ mod tests {
         );
     }
 
+    // Windows never pushes: crossterm's `supports_keyboard_enhancement` is
+    // always false there, and its legacy console API rejects the command.
+    #[cfg(not(windows))]
     #[test]
     fn keyboard_enhancement_tracks_independent_screen_stacks() {
         let wanted = AtomicBool::new(true);
