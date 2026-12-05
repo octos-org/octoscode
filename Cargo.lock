@@ -1615,6 +1615,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-client-protocol"
+version = "0.4.0-rc.1"
+dependencies = [
+ "octos-core",
+ "serde",
+]
+
+[[package]]
 name = "octos-core"
 version = "2.1.0"
 source = "git+https://github.com/octos-org/octos?rev=fb963eb7bfa034e13597afb7e399249a859e2188#fb963eb7bfa034e13597afb7e399249a859e2188"
@@ -1667,6 +1675,7 @@ dependencies = [
  "fs2",
  "futures",
  "libc",
+ "octos-client-protocol",
  "octos-core",
  "octos-olp",
  "octos-ui-protocol",

@@ -516,6 +516,7 @@ added without a row here.
 | `src/event_loop.rs` | 7047 | Terminal raw mode, alternate screen, draw loop, keyboard dispatch, backend polling, send-error handling. |
 | `src/model.rs` | 11612 | `AppState`, the TUI view models, `AppUiCommand`, and the mapping from AppUI snapshots/tasks/messages into renderable state. |
 | `src/store.rs` | 37021 | The AppUI reducer: snapshots, RPC results, notifications, local commands, approvals, diffs, task output and queued prompts folded into `AppState`. |
+| `src/store/tests.rs` | ~33500 | Store reducer unit test suites extracted from `src/store.rs`. |
 
 ### Transport and backend
 
@@ -526,6 +527,8 @@ added without a row here.
 | `src/backend_ensure.rs` | 1140 | Auto-provision the `octos` server backend so a fresh octoscode install |
 | `src/profiles.rs` | 544 | Phase 3 startup profile discovery. |
 | `src/transport.rs` | 10721 | `AppUiBackend`, the mock and protocol backends, WebSocket/stdio framing, auth, reconnect status and in-memory cursors. |
+| `src/transport/mock.rs` | ~1400 | Feature-gated (`mock-backend` / `cfg(test)`) `--mode mock` fixture backend. |
+| `src/transport/tests.rs` | ~8500 | Transport protocol, reconnect, and codec unit test suites. |
 
 ### Rendering
 
@@ -555,7 +558,14 @@ added without a row here.
 | `src/menu/mod.rs` | 21 | Menu framework model and generic render surfaces. |
 | `src/menu/multi_select_view.rs` | 501 | Multi-select menu surface. |
 | `src/menu/preview_layout.rs` | 133 | Preview-pane scroll window, row truncation and the range indicator, shared by both menu surfaces. |
-| `src/menu/providers.rs` | 11969 | Local and capability-backed menu providers for the M9.34 framework. |
+| `src/menu/providers/mod.rs` | ~270 | `core_menu_registry()` wiring all interactive slash-command menu providers. |
+| `src/menu/providers/settings.rs` | ~1600 | Settings/help/lang/thinking/theme/status/cost/context/keymap menu providers. |
+| `src/menu/providers/autonomy.rs` | ~400 | `/agents`, `/loops`, loop actions & delete confirmation menu providers. |
+| `src/menu/providers/session.rs` | ~260 | `/resume`, `/rewind`, and `@` file-picker menu providers. |
+| `src/menu/providers/onboarding.rs` | ~2900 | Onboarding wizard, `/profiles`, launch prompt, provider & model config menus. |
+| `src/menu/providers/model.rs` | ~860 | `/models`, `/research` sub-providers, and `/login` auth menu providers. |
+| `src/menu/providers/extensibility.rs` | ~1560 | `/mcp`, `/tools`, `/skills`, and `/permissions` menu providers. |
+| `src/menu/providers/tests.rs` | ~4500 | Unit tests for menu providers. |
 | `src/menu/registry.rs` | 1583 | The canonical slash-command registry: names, aliases and capability gating. |
 | `src/menu/render.rs` | 441 | Generic menu renderer shared by every provider. |
 | `src/menu/selection_view.rs` | 843 | Single-select menu surface. |

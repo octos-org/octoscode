@@ -84,6 +84,7 @@ pub(crate) type SharedWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub(crate) struct VerifiedSharedConnection {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) instance: Instance,
     pub(crate) stream: SharedWsStream,
     /// Any unexpected text frames delivered before the `server/instance.get`

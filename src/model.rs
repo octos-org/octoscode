@@ -4827,6 +4827,12 @@ pub struct AppState {
     /// also drives the `*` current marker in the `/theme` menu.
     pub theme: crate::cli::ThemeName,
     pub sessions: Vec<SessionView>,
+    /// Monotonic counter bumped whenever committed session messages may have
+    /// changed through `Store`. Paired with `messages_revision_tracked`, lets
+    /// `ScrollbackTracker::sync` skip O(N) full-history hashing on hot
+    /// streaming/typing/tick frames.
+    pub messages_revision: u64,
+    pub messages_revision_tracked: bool,
     /// Latest whole-job orchestration status per session (`session/orchestration`).
     /// Drives the composer top-border job indicator; absent/`active:false` hides it.
     pub orchestration: std::collections::HashMap<SessionKey, SessionOrchestrationEvent>,
@@ -6187,6 +6193,10 @@ impl TaskOutputDetailState {
         self.task_id = Some(task_id);
         self.title = title;
         self.output = output;
+        octos_client_protocol::clamp_bounded_utf8(
+            &mut self.output,
+            octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+        );
         self.cursor = cursor;
         self.scroll = 0;
     }
@@ -6202,7 +6212,11 @@ impl TaskOutputDetailState {
     }
 
     pub fn append_output(&mut self, text: &str, cursor: OutputCursor) {
-        self.output.push_str(text);
+        octos_client_protocol::append_bounded_utf8(
+            &mut self.output,
+            text,
+            octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+        );
         self.cursor = Some(cursor);
         self.scroll = 0;
     }
@@ -7281,6 +7295,8 @@ impl AppState {
         Self {
             theme: crate::cli::ThemeName::default(),
             sessions,
+            messages_revision: 0,
+            messages_revision_tracked: false,
             orchestration: std::collections::HashMap::new(),
             session_usage: std::collections::HashMap::new(),
             session_context_window: std::collections::HashMap::new(),
@@ -7781,9 +7797,13 @@ impl AppState {
         &mut self,
         session_id: &SessionKey,
         agent_id: &str,
-        text: String,
+        mut text: String,
         cursor: OutputCursor,
     ) {
+        octos_client_protocol::clamp_bounded_utf8(
+            &mut text,
+            octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+        );
         let entry = self.session_autonomy_mut(session_id);
         if let Some(pos) = entry
             .agent_outputs
@@ -7824,14 +7844,27 @@ impl AppState {
             if cursor.offset < cache.cursor.offset {
                 // Backend rewound; replace.
                 cache.text = text.to_string();
+                octos_client_protocol::clamp_bounded_utf8(
+                    &mut cache.text,
+                    octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+                );
             } else {
-                cache.text.push_str(text);
+                octos_client_protocol::append_bounded_utf8(
+                    &mut cache.text,
+                    text,
+                    octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+                );
             }
             cache.cursor = cursor;
         } else {
+            let mut bounded = text.to_string();
+            octos_client_protocol::clamp_bounded_utf8(
+                &mut bounded,
+                octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+            );
             entry.agent_outputs.push(AutonomyAgentOutputCache {
                 agent_id: agent_id.to_string(),
-                text: text.to_string(),
+                text: bounded,
                 cursor,
             });
         }
@@ -8210,9 +8243,199 @@ impl AppState {
     /// `peer_send_input`) and a focused peer's output is kept out of the
     /// master's immutable native scrollback. A non-peer or absent focus reads
     /// `false`.
+    #[inline]
+    pub fn bump_messages_revision(&mut self) {
+        self.messages_revision = self.messages_revision.wrapping_add(1);
+    }
+
+    /// Single source of truth for whether a session is an opened peer session
+    /// (replacing fragile `topic().starts_with("peer-")` heuristics).
+    #[inline]
+    pub fn is_peer_session(&self, session_id: &SessionKey) -> bool {
+        self.opened_peer_sessions.contains(session_id)
+    }
+
     pub fn focused_session_is_peer(&self) -> bool {
         self.active_session()
-            .is_some_and(|session| self.opened_peer_sessions.contains(&session.id))
+            .is_some_and(|session| self.is_peer_session(&session.id))
+    }
+
+    /// Merge a server `AppUiSnapshot` into `self` IN PLACE, updating ONLY
+    /// server-owned snapshot fields (`sessions`, `selected_session`, `status`,
+    /// `target`, `readonly`, derived panes & run_state) while preserving all
+    /// client-local UI, peer, autonomy, aside, theme, and history state with
+    /// zero 45-field deep clones and zero accidental clobbering.
+    pub fn apply_snapshot_in_place(&mut self, snapshot: AppUiSnapshot) {
+        let panes = SnapshotPaneSeed::from_snapshot(&snapshot);
+        let selected_session = if snapshot.sessions.is_empty() {
+            0
+        } else {
+            snapshot.selected_session.min(snapshot.sessions.len() - 1)
+        };
+        self.sessions = snapshot.sessions;
+        self.selected_session = selected_session;
+        self.selected_task = 0;
+        self.status = snapshot.status;
+        self.target = snapshot.target;
+        self.readonly = snapshot.readonly;
+        self.artifacts = panes.artifacts;
+        self.workspace = panes.workspace;
+        self.git = panes.git;
+        self.run_state = initial_run_state(&self.sessions, self.selected_session);
+        self.run_state_started_at = self.run_state.is_active().then(Instant::now);
+
+        // Deliberate reconnect resets:
+        // - Drop provider catalog so a restarted/upgraded server's key-env
+        //   markers are refetched freshly.
+        // - Reset history browsing cursor (keeping entries intact).
+        // - Clear transient in-flight hydrate/modal latches tied to the prior
+        //   snapshot view.
+        self.profile_llm_catalog = None;
+        self.composer_history.reset_navigation();
+        self.hydrate_in_flight.clear();
+        self.approval = None;
+        self.user_question = None;
+
+        // A live reply carried by the snapshot was produced by the currently
+        // connected child — stamp it under the current connection epoch.
+        for session in &self.sessions {
+            if session.live_reply.is_some() {
+                self.live_reply_epochs
+                    .insert(session.id.clone(), self.connection_epoch);
+            }
+        }
+
+        // Settle staged gates and retained steers reflected by canonical
+        // snapshot history BEFORE restoring un-echoed optimistic user rows.
+        self.settle_staged_gates_reflected_by_snapshot();
+        let session_ids: Vec<SessionKey> = self
+            .sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+        for session_id in &session_ids {
+            self.settle_retained_steers_reflected_by_history(session_id);
+        }
+        // Temporarily detach `background_completion_rows` across
+        // `restore_optimistic_user_messages` (O(1) move, zero clone) so
+        // pre-attached row indices are not double-shifted when optimistic rows
+        // are re-inserted onto a fresh legacy snapshot.
+        let prior_background_completion_rows = std::mem::take(&mut self.background_completion_rows);
+        self.restore_optimistic_user_messages();
+        self.background_completion_rows = prior_background_completion_rows;
+        self.prune_background_completion_rows();
+        self.bump_messages_revision();
+    }
+
+    /// Atomically purge EVERY per-session entry across all state maps/vecs for
+    /// a permanently closed session (e.g. `peer/closed`), eliminating memory
+    /// leaks across long multi-agent runs.
+    pub fn purge_session_state(&mut self, session_id: &SessionKey) {
+        self.workspace_teams.remove(session_id);
+        self.orchestration.remove(session_id);
+        self.session_usage.remove(session_id);
+        self.session_context_window.remove(session_id);
+        self.completed_turns.remove(session_id);
+        self.live_reply_epochs.remove(session_id);
+        self.errored_turns.remove(session_id);
+        self.session_retry.remove(session_id);
+        self.session_status_word.remove(session_id);
+        self.session_reasoning_effort.remove(session_id);
+        self.session_reasoning_display.remove(session_id);
+        self.finalized_by_switch.remove(session_id);
+        self.loop_fire_counts
+            .retain(|(sid, _), _| sid != session_id);
+        self.loop_attributed_turns
+            .retain(|(sid, _)| sid != session_id);
+        self.pending_loop_attribution.remove(session_id);
+        if self.pending_loop_list_menu.as_ref() == Some(session_id) {
+            self.pending_loop_list_menu = None;
+        }
+        self.composer_drafts
+            .retain(|draft| &draft.session_id != session_id);
+        self.pending_messages_by_session.remove(session_id);
+        self.staged_submit_in_flight.remove(session_id);
+        self.optimistic_user_messages
+            .retain(|m| &m.session_id != session_id);
+        self.turn_prompt_anchors
+            .retain(|a| &a.session_id != session_id);
+        self.live_reply_segment_boundaries
+            .retain(|(sid, _), _| sid != session_id);
+        self.v2_live_assistant_segments
+            .retain(|(sid, _), _| sid != session_id);
+        self.assistant_projection_lanes
+            .retain(|(sid, _), _| sid != session_id);
+        self.v2_turn_ids.retain(|(sid, _), _| sid != session_id);
+        self.stale_hydrate_refreshes
+            .retain(|(sid, _, _)| sid != session_id);
+        self.live_reasoning.retain(|(sid, _), _| sid != session_id);
+        self.live_compaction.remove(session_id);
+        self.background_activity.remove(session_id);
+        self.pre_token_turns.remove(session_id);
+        self.interrupted_turns.remove(session_id);
+        self.unhealthy_cursors.remove(session_id);
+        self.interrupt_dropped_output
+            .retain(|(sid, _)| sid != session_id);
+        self.last_started_turn.remove(session_id);
+        self.phantom_probe_sent.remove(session_id);
+        self.hydrate_in_flight.remove(session_id);
+        self.unread_turns.remove(session_id);
+        self.pending_turn_steers
+            .retain(|s| &s.session_id != session_id);
+        self.retained_steers.retain(|s| &s.session_id != session_id);
+        self.pending_session_approvals.remove(session_id);
+        self.pending_session_questions.remove(session_id);
+        self.task_output_cursors
+            .retain(|c| &c.session_id != session_id);
+        self.turn_activity_logs
+            .retain(|log| &log.session_id != session_id);
+        self.turn_activity_summaries
+            .retain(|summary| &summary.session_id != session_id);
+        self.applied_hydrate_tool_envelopes
+            .retain(|(sid, _, _)| sid != &session_id.0);
+        self.background_completion_rows
+            .retain(|(sid, _), _| sid != session_id);
+        self.turn_started_at.retain(|(sid, _), _| sid != session_id);
+        self.btw_asides.remove(session_id);
+        self.permission_profiles
+            .retain(|p| &p.session_id != session_id);
+        self.session_runtime_statuses
+            .retain(|s| &s.session_id != session_id);
+        self.session_model_catalogs
+            .retain(|c| &c.session_id != session_id);
+        self.session_mcp_catalogs
+            .retain(|c| &c.session_id != session_id);
+        self.session_tool_catalogs
+            .retain(|c| &c.session_id != session_id);
+        self.context_lifecycle
+            .retain(|c| &c.session_id != session_id);
+        self.session_autonomy
+            .retain(|a| &a.session_id != session_id);
+        if self
+            .pending_rewind_prefill
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == session_id)
+        {
+            self.pending_rewind_prefill = None;
+        }
+        self.pending_interrupt_restores
+            .retain(|r| &r.session_id != session_id);
+        if self.task_output.session_id.as_ref() == Some(session_id) {
+            self.task_output.close();
+        }
+    }
+
+    /// Enforce strict memory bounds on long-lived turn/envelope tracking caches
+    /// across multi-hour runs.
+    pub fn prune_bounded_turn_caches(&mut self) {
+        let cap = octos_client_protocol::MAX_TRACKED_TURNS;
+        octos_client_protocol::bound_hash_map(&mut self.v2_turn_ids, cap);
+        octos_client_protocol::bound_hash_set(&mut self.applied_hydrate_tool_envelopes, cap);
+        octos_client_protocol::bound_hash_map(&mut self.loop_fire_counts, cap);
+        octos_client_protocol::bound_hash_set(&mut self.loop_attributed_turns, cap);
+        octos_client_protocol::bound_hash_map(&mut self.turn_started_at, cap);
+        octos_client_protocol::bound_hash_set(&mut self.interrupt_dropped_output, cap);
+        octos_client_protocol::bound_hash_set(&mut self.stale_hydrate_refreshes, cap);
     }
 
     /// The topmost peer with a stashed approval that is ACTUALLY VISIBLE in the
@@ -8364,6 +8587,7 @@ impl AppState {
     }
 
     pub fn restore_optimistic_user_messages(&mut self) {
+        self.bump_messages_revision();
         self.restore_optimistic_user_messages_inner(true, None, &[]);
     }
 
@@ -8707,6 +8931,7 @@ impl AppState {
         turn_id: &TurnId,
         content: &str,
     ) {
+        self.bump_messages_revision();
         let Some(position) = self
             .optimistic_user_messages
             .iter()

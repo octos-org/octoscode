@@ -73,10 +73,11 @@ signal-hook = "0.3.18"
 # Optional in-process OLP fallback so single-binary installs (`cargo install`,
 # Homebrew, npm) keep `octoscode olp` / `outer-duty` working when sibling
 # `octoloop` is not separately installed.
+octos-client-protocol = { path = "crates/octos-client-protocol" }
 octos-olp = { path = "crates/octos-olp", optional = true }
 
 [features]
-default = ["update", "olp-fallback"]
+default = ["update", "olp-fallback", "mock-backend"]
 # Enables axoupdater-backed in-place self-update for cargo-dist installs.
 # Distro/package builds can disable it (matches rustup's `no-self-update`).
 update = ["dep:axoupdater"]
@@ -84,13 +85,16 @@ update = ["dep:axoupdater"]
 # installed alongside `octoscode`. Distro builds that package `octoloop`
 # separately can disable this feature.
 olp-fallback = ["dep:octos-olp"]
+# Enables the built-in `--mode mock` fixture backend for demos and UI tests.
+# Slim production builds can disable this feature.
+mock-backend = []
 
 [lints.rust]
 unsafe_code = "deny"
 
 [workspace]
 resolver = "3"
-members = [".", "crates/octos-olp"]
+members = [".", "crates/octos-client-protocol", "crates/octos-olp"]
 default-members = ["."]
 
 # The profile that 'dist' will build with
