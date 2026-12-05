@@ -1391,6 +1391,7 @@ impl Store {
                     cwd: Some(entry.cwd.clone()),
                     sandbox: None,
                     after: None,
+                    session_ref: None,
                 });
                 if first_open.is_none() {
                     first_open = Some(open);
@@ -1438,6 +1439,7 @@ impl Store {
                 cwd: Some(result.cwd),
                 sandbox: None,
                 after: None,
+                session_ref: None,
             },
         ))
     }
@@ -1503,6 +1505,7 @@ impl Store {
                 cwd: Some(event.cwd),
                 sandbox: None,
                 after: None,
+                session_ref: None,
             },
         ))
     }
@@ -2438,10 +2441,11 @@ impl Store {
                 return None;
             }
             self.state.status = t!("status.listing_loops").into_owned();
-            // Only a USER-dispatched list may pop the loops menu when its
-            // result lands — hydration fires the same RPC silently.
-            self.state.pending_loop_list_menu = true;
             let session_id = self.active_session().map(|session| session.id.clone());
+            // Only a USER-dispatched list may pop the loops menu when its
+            // matching result lands in the same active session — hydration
+            // fires the same RPC silently, including for other sessions.
+            self.state.pending_loop_list_menu = session_id.clone();
             // Without a session there is no session profile to read, and the
             // server would fall back to the `main` profile — filtering out
             // every loop under the user's actual profile. Fall back to the
@@ -2832,6 +2836,25 @@ impl Store {
                     _ => None,
                 }
             }
+            LocalAction::RequestDeleteLoop(request) => {
+                if self.require_mutating_appui_method(crate::model::APPUI_METHOD_LOOP_DELETE) {
+                    self.state.pending_loop_delete = Some(request);
+                    self.open_menu(MenuId::from(
+                        crate::menu::registry::MENU_LOOP_DELETE_CONFIRM,
+                    ));
+                }
+                None
+            }
+            LocalAction::ConfirmDeleteLoop(request) => {
+                if !self.require_mutating_appui_method(crate::model::APPUI_METHOD_LOOP_DELETE) {
+                    None
+                } else {
+                    self.state.pending_loop_delete = None;
+                    self.state.status =
+                        t!("status.deleting_loop", id = request.loop_id).into_owned();
+                    Some(AppUiCommand::DeleteLoop(request))
+                }
+            }
             LocalAction::RunSlashCommand(draft) => {
                 // Codex Enter semantics: run the highlighted command NOW.
                 // Close the popup first so a command that opens its own menu
@@ -2945,6 +2968,9 @@ impl Store {
                     Some(AppUiCommand::ListSessions(SessionListParams {
                         profile_id: None,
                         cwd: None,
+                        cursor: None,
+                        limit: None,
+                        workspace_id: None,
                     }))
                 } else if !self.state.resume_list_loaded {
                     // `/resume <query>` before the list ever loaded: the local
@@ -2966,6 +2992,9 @@ impl Store {
                     Some(AppUiCommand::ListSessions(SessionListParams {
                         profile_id: None,
                         cwd: None,
+                        cursor: None,
+                        limit: None,
+                        workspace_id: None,
                     }))
                 } else {
                     // `/resume <query>` shortcut: resolve to a session id
@@ -3127,6 +3156,7 @@ impl Store {
                 cwd,
                 sandbox: None,
                 after: None,
+                session_ref: None,
             },
         ))
     }
@@ -5320,6 +5350,7 @@ impl Store {
             cwd: onboarding_workspace_cwd(&self.state.workspace.root),
             sandbox: None,
             after: None,
+            session_ref: None,
         }))
     }
 
@@ -6578,6 +6609,7 @@ impl Store {
             agents: self.state.active_session_agents(),
             loops: self.state.active_session_loops(),
             loop_actions_target: self.state.loop_actions_target.as_deref(),
+            pending_loop_delete: self.state.pending_loop_delete.as_ref(),
             now_ms: i64::try_from(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -8750,6 +8782,13 @@ impl Store {
                 self.state.push_background_activity(event);
                 None
             }
+            // judge.decisions.v1 (#3): latch the per-turn verdict into the
+            // session's autonomy mirror for the status-row marker. Display
+            // only — nothing branches on the verdict.
+            ClientEvent::JudgeDecision(event) => {
+                self.state.set_session_judge(event);
+                None
+            }
             ClientEvent::PeerClosed(e) => self.apply_peer_closed_event(e),
             ClientEvent::PeerGathered(event) => self.apply_peer_gathered_event(event),
             ClientEvent::SubProvidersMutation(event) => {
@@ -9120,31 +9159,41 @@ impl Store {
                             .sum()
                     }
                 };
-                // Upstream main opens the loops menu here so each loop's
-                // actions (pause/resume/delete/fire) are directly reachable.
-                // Keep that for SCOPED queries — the menu reads the ACTIVE
-                // session's mirror, which is exactly what a scoped query
-                // refreshed. A GLOBAL (no-session) query has no active
-                // session to read, so the menu would come up unavailable
-                // and stomp the status; the transcript block below is the
-                // global surface. Status is set AFTER opening: `open_menu`
-                // overwrites `state.status` with the menu label.
-                // Consume the flag unconditionally: a global result must not
-                // leave it armed for a later hydration result to trip over.
-                let user_requested = std::mem::take(&mut self.state.pending_loop_list_menu);
+                // Only the response to an explicit request for THIS session
+                // may open the menu, and only while that session is still
+                // active. An unrelated hydration response must not consume the
+                // pending request; a matching but now-stale response consumes
+                // it without changing focus or status.
+                let user_requested = match (
+                    result.session_id.as_ref(),
+                    self.state.pending_loop_list_menu.as_ref(),
+                ) {
+                    (Some(result_session), Some(requested_session)) => {
+                        result_session == requested_session
+                    }
+                    _ => false,
+                };
+                if user_requested {
+                    self.state.pending_loop_list_menu = None;
+                }
+                let open_loop_menu = user_requested
+                    && self
+                        .active_session()
+                        .is_some_and(|session| result.session_id.as_ref() == Some(&session.id));
                 // Menu-first (user feedback 2026-08-08): the menu is LIVE
                 // (rebuilt from the mirror on every refresh) while a transcript
                 // report is a frozen snapshot — showing both lets them drift
                 // apart after any mutation. A scoped user query gets ONLY the
-                // menu (its Unavailable card covers the empty case); the
-                // transcript report below is reserved for GLOBAL (no-session)
-                // queries, which the menu cannot serve — it reads the active
-                // session's mirror. Hydration (user_requested=false) stays
-                // silent either way.
-                if scoped && user_requested {
+                // menu; the transcript report below is reserved for GLOBAL
+                // (no-session) queries. Hydration and stale responses update
+                // only the mirror and leave the existing UI untouched.
+                if open_loop_menu {
                     self.open_menu(MenuId::from(crate::menu::registry::MENU_LOOPS));
+                    // `open_menu` overwrites status with the menu label, so the
+                    // explicit query's acknowledgment must be set afterwards.
+                    self.state.status =
+                        t!("status.loop_list_refreshed", count = count).into_owned();
                 }
-                self.state.status = t!("status.loop_list_refreshed", count = count).into_owned();
                 // A loop list is a local transcript REPORT, not runtime/tool
                 // activity. Report rendering bypasses agent-task grouping,
                 // settled collapse, and Tool preview limits so every id remains
@@ -9152,6 +9201,7 @@ impl Store {
                 if scoped {
                     return None;
                 }
+                self.state.status = t!("status.loop_list_refreshed", count = count).into_owned();
                 let title = t!("status.loop_list_title").into_owned();
                 // A list is a snapshot of CURRENT state, not a log: drop any
                 // earlier loop-list report (scoped or global) so exactly one —
@@ -10370,6 +10420,7 @@ impl Store {
                 cwd: self.launch_workspace_cwd(),
                 sandbox: None,
                 after: None,
+                session_ref: None,
             },
         ))
     }
@@ -11152,6 +11203,7 @@ impl Store {
                 tool_call_id,
                 name,
                 arguments_preview,
+                write_path: _,
             } => {
                 // A live-streamed row (or a prior replay already archived into
                 // the turn log) covers this call — never double-render it.
@@ -12358,6 +12410,10 @@ impl Store {
                         .loop_attributed_turns
                         .insert((event.session_id.clone(), event.turn_id.clone()));
                 }
+                // judge.decisions.v1 (#3): a new turn retires the previous
+                // round's status-row judge marker — the verdict described the
+                // round that just ended and must not read as this one's.
+                self.state.clear_session_judge(&event.session_id);
                 // The pre-first-token window is over for this session — the
                 // live_reply bound below carries the in-progress signal now.
                 self.state.pre_token_turns.remove(&event.session_id);
@@ -12688,6 +12744,11 @@ impl Store {
             UiNotification::ApprovalAutoResolved(event) => self.apply_approval_auto_resolved(event),
             UiNotification::ApprovalDecided(event) => self.apply_approval_decided(event),
             UiNotification::ApprovalCancelled(event) => self.apply_approval_cancelled(event),
+            // octos #1492: a durable `user_question/cancelled` frame. The
+            // picker is already cleared when the turn that asked the question
+            // ends or fails, so until it consumes this event directly, ignore
+            // it gracefully rather than wedge on the unknown variant.
+            UiNotification::UserQuestionCancelled(_) => None,
             UiNotification::ProgressUpdated(event) => self.apply_progress(event),
             UiNotification::ReplayLossy(event) => self.apply_replay_lossy(event),
             UiNotification::TurnSpawnComplete(event) => self.apply_turn_spawn_complete(event),
@@ -13928,6 +13989,7 @@ impl Store {
                 tool_call_id,
                 name,
                 arguments_preview,
+                write_path: _,
             } => {
                 let turn_id = self.resolve_v2_turn_id(&session_id, &wire_turn_id, false);
                 // Terminal tombstone (mirror `UiNotification::ToolStarted`): a
@@ -15170,6 +15232,7 @@ impl Store {
                 cwd,
                 sandbox: None,
                 after: None,
+                session_ref: None,
             }));
         self.enqueue_staged_drain_after_switch();
         true
@@ -16965,6 +17028,8 @@ fn hydrated_row_to_message(row: HydratedMessage) -> Message {
         client_message_id: row.client_message_id,
         thread_id: row.thread_id,
         timestamp: row.persisted_at,
+        participant: None,
+        source: None,
     }
 }
 
@@ -21095,6 +21160,8 @@ the final line of the reply"
                 client_message_id: None,
                 thread_id: None,
                 timestamp: chrono::Utc::now(),
+                participant: None,
+                source: None,
             });
         }
         assert_eq!(
@@ -21465,6 +21532,8 @@ workspace_root: None,
                 { "id": "s:new", "message_count": 9, "title": "Newest", "updated_at": "2026-07-01T00:00:00Z" },
                 { "id": "s:legacy", "message_count": 3 }
             ]),
+            next_cursor: None,
+            scope: None,
         }));
 
         let ids: Vec<&str> = store
@@ -21624,6 +21693,7 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             replayed_tool_envelopes: None,
+            file_mutations: None,
         }));
 
         let created = store
@@ -23574,6 +23644,7 @@ workspace_root: None,
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
+                file_mutations: None,
             },
         }));
 
@@ -23640,6 +23711,7 @@ workspace_root: None,
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
+                file_mutations: None,
             },
         }));
 
@@ -23714,6 +23786,7 @@ workspace_root: None,
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
+                file_mutations: None,
             },
         }));
 
@@ -23750,6 +23823,8 @@ workspace_root: None,
             profile_id: None,
             workspace_root: None,
             sessions: serde_json::json!([]),
+            next_cursor: None,
+            scope: None,
         }));
 
         assert!(
@@ -30746,7 +30821,7 @@ workspace_root: None,
         // showing both drifts apart after any mutation (user report
         // 2026-08-08: menu said paused while the report still said active).
         let mut store = store_with_empty_session();
-        store.state.pending_loop_list_menu = true;
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(
             &mut store,
             vec![list_loop_record("loop-aaa", "写书", "active")],
@@ -30766,7 +30841,7 @@ workspace_root: None,
         // An empty list still answers with a REAL menu (creation hint as a
         // read-only row), not an Unavailable card (user request 2026-08-08).
         let mut store = store_with_empty_session();
-        store.state.pending_loop_list_menu = true;
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(&mut store, vec![]);
         match store.state.active_menu.as_ref() {
             Some(crate::menu::MenuBuildResult::Ready(spec)) => {
@@ -30791,7 +30866,7 @@ workspace_root: None,
             ],
             [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
         ));
-        store.state.pending_loop_list_menu = true;
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(
             &mut store,
             vec![list_loop_record("loop-aaa", "写书", "active")],
@@ -30818,7 +30893,7 @@ workspace_root: None,
             ],
             [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
         ));
-        store.state.pending_loop_list_menu = true;
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(
             &mut store,
             vec![list_loop_record("loop-aaa", "写书", "paused")],
@@ -30837,7 +30912,7 @@ workspace_root: None,
         // The empty loops menu's hint row declares no right_action — Right
         // must dispatch nothing and leave the menu open.
         let mut store = store_with_empty_session();
-        store.state.pending_loop_list_menu = true;
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(&mut store, vec![]);
 
         assert!(store.trigger_menu_right_action().is_none());
@@ -30849,7 +30924,7 @@ workspace_root: None,
         // Spec task-loops-menu-rows: a loops-list row activation records the
         // target and pushes the per-loop action submenu onto the stack.
         let mut store = store_with_empty_session();
-        store.state.pending_loop_list_menu = true;
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(
             &mut store,
             vec![list_loop_record("loop-aaa", "写书", "active")],
@@ -30880,6 +30955,129 @@ workspace_root: None,
     }
 
     #[test]
+    fn loop_delete_requires_yes_and_preserves_captured_session_and_loop() {
+        let mut store = store_with_two_sessions("local:test", "local:other");
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [crate::model::APPUI_METHOD_LOOP_DELETE],
+            [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
+        ));
+        apply_loop_list(
+            &mut store,
+            vec![list_loop_record("loop-aaa", "写书", "active")],
+        );
+        store.open_menu(MenuId::from(crate::menu::registry::MENU_LOOPS));
+        store.dispatch_menu_action(crate::menu::MenuAction::Local(
+            crate::menu::LocalAction::OpenLoopActions("loop-aaa".into()),
+        ));
+
+        let delete_action = match store.state.active_menu.as_ref() {
+            Some(crate::menu::MenuBuildResult::Ready(spec)) => {
+                let row = spec
+                    .items
+                    .iter()
+                    .find(|item| item.id == "loop_actions.delete")
+                    .expect("delete row");
+                assert!(row.state.destructive, "delete row is destructive");
+                row.action.clone()
+            }
+            other => panic!("expected Ready action submenu, got {other:?}"),
+        };
+        assert!(
+            store.dispatch_menu_action(delete_action).is_none(),
+            "selecting delete must not emit DeleteLoop before confirmation"
+        );
+
+        let no_action = match store.state.active_menu.as_ref() {
+            Some(crate::menu::MenuBuildResult::Ready(spec)) => {
+                assert_eq!(
+                    spec.id.as_str(),
+                    crate::menu::registry::MENU_LOOP_DELETE_CONFIRM
+                );
+                assert_eq!(spec.items.len(), 2, "confirmation is exactly Yes/No");
+                let yes = &spec.items[0];
+                assert!(yes.state.destructive, "Yes row is destructive");
+                spec.items[1].action.clone()
+            }
+            other => panic!("expected Ready delete confirmation, got {other:?}"),
+        };
+        assert!(
+            store.dispatch_menu_action(no_action).is_none(),
+            "No must not emit DeleteLoop"
+        );
+
+        let delete_action = match store.state.active_menu.as_ref() {
+            Some(crate::menu::MenuBuildResult::Ready(spec)) => spec
+                .items
+                .iter()
+                .find(|item| item.id == "loop_actions.delete")
+                .expect("delete row after No")
+                .action
+                .clone(),
+            other => panic!("expected action submenu after No, got {other:?}"),
+        };
+        assert!(store.dispatch_menu_action(delete_action).is_none());
+        let yes_action = match store.state.active_menu.as_ref() {
+            Some(crate::menu::MenuBuildResult::Ready(spec)) => spec.items[0].action.clone(),
+            other => panic!("expected open delete confirmation, got {other:?}"),
+        };
+        store.state.switch_selected_session(1);
+
+        match store.dispatch_menu_action(yes_action) {
+            Some(AppUiCommand::DeleteLoop(params)) => {
+                assert_eq!(params.session_id, SessionKey("local:test".into()));
+                assert_eq!(params.loop_id, "loop-aaa");
+            }
+            other => panic!("expected DeleteLoop only after Yes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scoped_loop_list_hydration_updates_mirror_silently() {
+        let mut store = store_with_empty_session();
+        store.state.status = "user status".into();
+        store.state.focus = FocusPane::Composer;
+
+        apply_loop_list(
+            &mut store,
+            vec![list_loop_record("loop-aaa", "写书", "active")],
+        );
+
+        assert_eq!(store.state.active_session_loops().len(), 1);
+        assert_eq!(store.state.active_session_loops()[0].loop_id, "loop-aaa");
+        assert!(store.state.active_menu.is_none());
+        assert_eq!(store.state.focus, FocusPane::Composer);
+        assert_eq!(store.state.status, "user status");
+    }
+
+    #[test]
+    fn stale_prior_session_loop_list_does_not_open_menu() {
+        let mut store = store_with_two_sessions("local:test", "local:other");
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
+        store.state.switch_selected_session(1);
+        store.state.status = "current session status".into();
+        let prior_session = SessionKey("local:test".into());
+        let mut record = list_loop_record("loop-prior", "旧会话", "active");
+        record.session_id = prior_session.clone();
+
+        apply_loop_list_for_scope(&mut store, Some(prior_session.clone()), vec![record]);
+
+        assert_eq!(
+            store
+                .state
+                .session_autonomy
+                .iter()
+                .find(|entry| entry.session_id == prior_session)
+                .expect("prior session mirror")
+                .loops
+                .len(),
+            1
+        );
+        assert!(store.state.active_menu.is_none());
+        assert_eq!(store.state.focus, FocusPane::Composer);
+        assert_eq!(store.state.status, "current session status");
+    }
+
+    #[test]
     fn user_loop_list_opens_menu_but_hydration_does_not() {
         // Session-open hydration fires loop/list silently; found live
         // 2026-08-08: the unconditional open popped the menu on session open,
@@ -30887,7 +31085,7 @@ workspace_root: None,
         // pause-toggled a loop the user never selected.
         let mut store = store_with_empty_session();
 
-        // Hydration result: flag unset — no menu.
+        // Hydration result: no explicit request pending — no menu.
         apply_loop_list(
             &mut store,
             vec![list_loop_record("loop-aaa", "写书", "active")],
@@ -30897,8 +31095,8 @@ workspace_root: None,
             "hydration must never pop the loops menu"
         );
 
-        // User-dispatched: flag armed — menu opens.
-        store.state.pending_loop_list_menu = true;
+        // User-dispatched: matching session request pending — menu opens.
+        store.state.pending_loop_list_menu = Some(SessionKey("local:test".into()));
         apply_loop_list(
             &mut store,
             vec![list_loop_record("loop-aaa", "写书", "active")],
@@ -30908,8 +31106,8 @@ workspace_root: None,
             "an explicit /loop list opens the menu"
         );
         assert!(
-            !store.state.pending_loop_list_menu,
-            "the flag is consumed by the result"
+            store.state.pending_loop_list_menu.is_none(),
+            "the request is consumed by the matching result"
         );
     }
 
@@ -35137,6 +35335,7 @@ workspace_root: None,
                 tool_call_id: "tool-1".into(),
                 name: "write_file".into(),
                 arguments_preview: None,
+                write_path: None,
             },
         )));
         store.apply_event(AppUiEvent::Protocol(envelope_v2_notification(
@@ -35402,6 +35601,7 @@ workspace_root: None,
                 tool_call_id: "tool-attachment".into(),
                 name: "write_file".into(),
                 arguments_preview: None,
+                write_path: None,
             },
         )));
         store.apply_event(AppUiEvent::Protocol(envelope_v2_notification(
@@ -36593,6 +36793,55 @@ workspace_root: None,
         let content = &store.state.sessions[0].messages[0].content;
         assert!(content.contains("- [x] Fix store/model progress handling"));
         assert!(content.contains("- [x] Run tests"));
+    }
+
+    #[test]
+    fn judge_marker_cleared_when_next_turn_starts() {
+        let mut store = store_with_empty_session();
+        let session_id = store.state.sessions[0].id.clone();
+
+        // A verdict arrives for this round and latches.
+        store.apply_client_event(ClientEvent::JudgeDecision(
+            crate::model::JudgeDecisionParams {
+                session_id: session_id.0.clone(),
+                turn_id: Some("turn_1".into()),
+                keyword_tier: "cheap".into(),
+                judge_tier: Some("strong".into()),
+                judge_confidence: Some(0.99),
+                judge_agrees: Some(true),
+                judge_error: None,
+                judge_model: None,
+                has_cjk: false,
+            },
+        ));
+        assert!(
+            store
+                .state
+                .session_autonomy_for(&session_id)
+                .and_then(|state| state.last_judge.as_ref())
+                .is_some(),
+            "the verdict latches into last_judge"
+        );
+
+        // The NEXT turn starts — the marker retires with it (it survives the
+        // previous turn's own completion by design).
+        store.apply_event(AppUiEvent::Protocol(UiNotification::TurnStarted(
+            TurnStartedEvent {
+                session_id,
+                turn_id: TurnId::new(),
+                timestamp: chrono::Utc::now(),
+                topic: None,
+            },
+        )));
+        assert!(
+            store
+                .state
+                .session_autonomy_for(&SessionKey("local:test".into()))
+                .expect("autonomy entry")
+                .last_judge
+                .is_none(),
+            "turn/started clears the judge marker"
+        );
     }
 
     #[test]
@@ -37903,6 +38152,7 @@ workspace_root: None,
                 tool_call_id: "late-envelope-call".into(),
                 name: "bash".into(),
                 arguments_preview: Some("cmd: \"./tools/parity/run_suite.sh\"".into()),
+                write_path: None,
             },
         )));
         store.apply_event(AppUiEvent::Protocol(envelope_v2_notification(
@@ -38723,6 +38973,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -43852,6 +44103,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -43905,6 +44157,7 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             replayed_tool_envelopes: None,
+            file_mutations: None,
         }));
 
         assert!(
@@ -43976,6 +44229,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         };
 
         let active = SessionKey("local:peer-active".into());
@@ -44599,6 +44853,7 @@ workspace_root: None,
                         tool_call_id: "shared-call".into(),
                         name: "read_file".into(),
                         arguments_preview: None,
+                        write_path: None,
                     },
                 )));
             }
@@ -44655,6 +44910,7 @@ workspace_root: None,
                 tool_call_id: "reused".into(),
                 name: "A tool".into(),
                 arguments_preview: None,
+                write_path: None,
             },
         );
         let wrong_end = envelope(
@@ -45411,6 +45667,7 @@ workspace_root: None,
                     tool_call_id: "read".into(),
                     name: "read_file".into(),
                     arguments_preview: None,
+                    write_path: None,
                 },
             );
             if later_segment {
@@ -45631,6 +45888,7 @@ workspace_root: None,
                         tool_call_id: id.clone(),
                         name: "peer_gather".into(),
                         arguments_preview: None,
+                        write_path: None,
                     },
                 );
                 send(
@@ -45819,6 +46077,7 @@ workspace_root: None,
                         tool_call_id: id.clone(),
                         name: "peer_gather".into(),
                         arguments_preview: None,
+                        write_path: None,
                     },
                 );
                 progress(
@@ -46038,6 +46297,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         }));
 
         assert!(
@@ -46181,6 +46441,7 @@ workspace_root: None,
                     media: vec!["out.md".into()],
                 },
             }]),
+            file_mutations: None,
         };
 
         store.apply_client_event(ClientEvent::SessionHydrate(result));
@@ -46253,6 +46514,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -46331,6 +46593,7 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             replayed_tool_envelopes: None,
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -46643,6 +46906,7 @@ workspace_root: None,
                         tool_call_id: "tc-replay-1".into(),
                         name: "shell".into(),
                         arguments_preview: Some("command: \"cargo test\"".into()),
+                        write_path: None,
                     },
                 ),
                 envelope(
@@ -46664,6 +46928,7 @@ workspace_root: None,
                     },
                 ),
             ]),
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -46750,6 +47015,7 @@ workspace_root: None,
                         tool_call_id: "tc-idem".into(),
                         name: "read_file".into(),
                         arguments_preview: None,
+                        write_path: None,
                     },
                 ),
                 envelope(
@@ -46764,6 +47030,7 @@ workspace_root: None,
                     },
                 ),
             ]),
+            file_mutations: None,
         };
 
         store.apply_client_event(ClientEvent::SessionHydrate(make_result()));
@@ -46830,6 +47097,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -46884,6 +47152,7 @@ workspace_root: None,
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
+                file_mutations: None,
             };
             store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -47035,6 +47304,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         }
     }
 
@@ -47446,6 +47716,7 @@ workspace_root: None,
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
+                file_mutations: None,
             };
             store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -47480,6 +47751,7 @@ workspace_root: None,
         use octos_core::ui_protocol::UiLoopRecord;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
+        store.state.status = "before hydration".into();
         store.apply_client_event(ClientEvent::Autonomy(AutonomyClientEvent {
             result: AutonomyResult::LoopList(crate::model::LoopListResult {
                 session_id: Some(session_id.clone()),
@@ -47505,7 +47777,7 @@ workspace_root: None,
             .session_autonomy_for(&session_id)
             .expect("mirror");
         assert_eq!(mirror.loops.len(), 1);
-        assert!(store.state.status.contains("1 loop"));
+        assert_eq!(store.state.status, "before hydration");
     }
 
     #[test]
@@ -47646,6 +47918,7 @@ workspace_root: None,
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
+            file_mutations: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(hydrate));
         let session = store
@@ -48293,6 +48566,7 @@ workspace_root: None,
                 tool_call_id: "tool-1".into(),
                 name: "read_file".into(),
                 arguments_preview: None,
+                write_path: None,
             },
         );
         send(
@@ -48468,6 +48742,7 @@ workspace_root: None,
                     tool_call_id: tool_call_id.clone(),
                     name: tool.into(),
                     arguments_preview: None,
+                    write_path: None,
                 },
             );
             send(
@@ -48592,6 +48867,7 @@ workspace_root: None,
                 tool_call_id: "tool-1".into(),
                 name: "read_file".into(),
                 arguments_preview: None,
+                write_path: None,
             },
         )));
         sync(&mut tracker, &store, &mut emitted);
