@@ -12,15 +12,15 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use octos_core::{
     Message, SessionKey, TaskId, ui_protocol::TaskRuntimeState, ui_protocol::TurnId,
-    ui_protocol::approval_kinds,
+    ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, ui_protocol::approval_kinds,
 };
 
 use crate::{
     menu::render as menu_render,
     model::{
         ActivityItem, ActivityKind, ActivityNavigatorFilter, AppState, ApprovalModalState,
-        ArtifactDetailState, ComposerPresentation, DiffPreviewPaneState, FocusPane,
-        GoalObjectiveFold, PeerMeta, PlanStep as RenderedPlanStep, ScrollToBottomHit,
+        ArtifactDetailState, AssistantProjectionLane, ComposerPresentation, DiffPreviewPaneState,
+        FocusPane, GoalObjectiveFold, PeerMeta, PlanStep as RenderedPlanStep, ScrollToBottomHit,
         SessionAutonomyState, SessionRunState, SessionView, TaskOutputDetailState, TaskView,
         ThreadGraphDetailState, TurnActivityLog, TurnPromptAnchor, TurnStateDetailState,
         UserQuestionEntry, UserQuestionPickerState, extract_plan_steps, task_state_label,
@@ -59,6 +59,7 @@ fn peek_yields_to_modal(app: &AppState) -> bool {
         || app.artifact_detail.active
         || app.thread_graph_detail.active
         || app.turn_state_detail.active
+        || app.question_detail.active
 }
 
 /// True when the main pane is peeking a still-present sub-agent AND no modal is
@@ -104,6 +105,7 @@ pub fn wants_fullscreen_overlay(app: &AppState) -> bool {
         || app.artifact_detail.active
         || app.thread_graph_detail.active
         || app.turn_state_detail.active
+        || app.question_detail.active
         // Ctrl+O on a diff preview expands to a full-screen scrollable detail:
         // the inline live-tail viewport is bounded (it must leave scrollback
         // rows above), so a fully-expanded diff has nowhere to render and no
@@ -119,13 +121,14 @@ pub fn wants_fullscreen_overlay(app: &AppState) -> bool {
 /// capture would drop even though the modal is a full-screen wheel target.
 fn scrollable_detail_modal_active(app: &AppState) -> bool {
     app.task_output.active
+        || app.question_detail.active
         || app.artifact_detail.active
         || app.thread_graph_detail.active
         || app.turn_state_detail.active
         || app.diff_preview.overlay_active()
 }
 
-/// Mouse capture policy. In the default `native` scroll-mode, capture is on
+/// Mouse capture policy. In `native` scroll-mode, capture is on
 /// ONLY while a full-screen overlay is up — the transcript pager, a sub-agent
 /// peek, or a detail modal — so the wheel scrolls that overlay while the inline
 /// chat flow keeps native terminal selection/copy untouched (these overlays are
@@ -134,7 +137,7 @@ fn scrollable_detail_modal_active(app: &AppState) -> bool {
 /// always scrolls the app (composer pinned), so capture stays on.
 pub fn wants_mouse_capture(app: &AppState) -> bool {
     app.transcript_pager_active
-        || app.pinned_scroll
+        || app.scroll_mode != crate::cli::ScrollMode::Native
         || agent_view_active(app)
         || scrollable_detail_modal_active(app)
 }
@@ -149,6 +152,9 @@ pub struct LiveTurnFinalization {
     pub reply_flushed_text: String,
     pub activity_flushed_items: usize,
     pub activity_flushed_keys: Vec<String>,
+    /// The committed footer is independently owned when a log's render anchor
+    /// moves or its activity grows after the turn has settled.
+    pub summary_flushed: bool,
 }
 
 impl LiveTurnFinalization {
@@ -159,6 +165,7 @@ impl LiveTurnFinalization {
             reply_flushed_text: String::new(),
             activity_flushed_items: 0,
             activity_flushed_keys: Vec::new(),
+            summary_flushed: false,
         }
     }
 
@@ -272,6 +279,61 @@ fn boundary_is_word_safe(text: &str, boundary: usize) -> bool {
     !(before && after)
 }
 
+/// Return the byte prefix that canonical persistence has made immutable.
+///
+/// Assistant deltas are provisional until the matching v2
+/// `assistant_persisted` arrives. In a tool-using turn the model can stream a
+/// complete-looking answer, call a tool, and then repeat that answer in its
+/// final response. The server canonicalizes that shape by persisting the
+/// tool-call carrier with empty content, but native terminal scrollback cannot
+/// erase the provisional copy once we flush it. Keep v2 bytes in the repainting
+/// inline viewport until their segment is finalized. This also covers the
+/// rollout shape where v1 deltas arrive first and a v2 persisted row later
+/// takes ownership: withholding the v1 bytes is what makes that takeover safe.
+fn canonical_v2_reply_prefix_len(
+    app: &AppState,
+    session_id: &SessionKey,
+    turn_id: &TurnId,
+    text_len: usize,
+) -> Option<usize> {
+    let key = (session_id.clone(), turn_id.clone());
+    let lane = app.assistant_projection_lanes.get(&key)?;
+    if *lane == AssistantProjectionLane::V1 {
+        // A genuinely legacy v1-only server has no canonical v2 row coming,
+        // so retain the established progressive native-scrollback behavior.
+        // Hold v1 bytes on a connection that negotiated the v2 canonical
+        // counterpart (it can safely hand ownership over later) — and while
+        // capabilities are still UNKNOWN: on a reconnect a recovered
+        // continuation's v1 deltas can precede the capabilities response, and
+        // bytes flushed before the answer arrives cannot be taken back when
+        // the v2 takeover then rebuilds the live text (the canonical commit
+        // would re-render them). Legacy capabilities lift the hold the moment
+        // they land; v2 capabilities keep it for the canonical rows.
+        return match app.capabilities.as_ref() {
+            None => Some(0),
+            Some(capabilities) => capabilities
+                .supports_feature(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2)
+                .then_some(0),
+        };
+    }
+
+    let Some(segments) = app.v2_live_assistant_segments.get(&key) else {
+        return Some(0);
+    };
+    let mut prefix_end = 0usize;
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.start_offset != prefix_end || !segment.finalized {
+            break;
+        }
+        prefix_end = segments
+            .get(index + 1)
+            .map(|next| next.start_offset)
+            .unwrap_or(text_len)
+            .min(text_len);
+    }
+    Some(prefix_end)
+}
+
 /// Return the next active-turn watermark by extending the previous one with any
 /// newly settled live reply lines and any non-running activity rows.
 pub fn next_live_turn_finalization(
@@ -332,6 +394,14 @@ pub fn next_live_turn_finalization(
             0
         };
         let stable_end = stable_live_reply_prefix_len(&live_reply.text).max(segment_end);
+        // Canonical v2 can rewrite an unpersisted segment (notably removing a
+        // pre-tool answer that the final response repeats). Clamp the native
+        // scrollback watermark to the finalized prefix so that rewrite remains
+        // possible. Once persisted, the segment boundary above releases the
+        // canonical text in the same frame.
+        let stable_end =
+            canonical_v2_reply_prefix_len(app, session_id, turn_id, live_reply.text.len())
+                .map_or(stable_end, |canonical_end| stable_end.min(canonical_end));
         if stable_end > next.reply_flushed_text.len() {
             next.reply_flushed_text = live_reply.text[..stable_end].to_string();
         }
@@ -425,12 +495,14 @@ fn strip_line_background(line: &mut Line<'static>) {
 pub struct CommittedFingerprint {
     pub session_id: String,
     pub message_count: usize,
-    pub activity_log_count: usize,
-    pub content_hash: u64,
+    /// Cumulative dialogue-only hashes, one per message. Activity metadata
+    /// must not invalidate immutable messages, including on append frames.
+    pub message_prefix_hashes: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatLayoutAreas {
+    pub question: Rect,
     /// #324: session strip across the top (0-height with a single session).
     pub session_strip: Rect,
     pub transcript: Rect,
@@ -444,6 +516,7 @@ pub struct ChatLayoutAreas {
     /// Sub-agent selector strip, directly under the composer (0-height when the
     /// session has no sub-agents).
     pub agent_strip: Rect,
+    pub peer_strip: Rect,
     pub status: Rect,
 }
 
@@ -620,50 +693,99 @@ fn chat_layout_areas_for_menu(
     area: Rect,
     active_menu: Option<&menu_render::MenuSurface>,
 ) -> ChatLayoutAreas {
-    let session_strip_height = session_strip_height(app);
-    let composer_height = composer_height_for_size(app, area.width, area.height);
+    let sticky = app.scroll_mode == crate::cli::ScrollMode::Sticky;
+    let mut session_strip_height = session_strip_height(app);
+    let mut question_height = pinned_question::header_height(app, area.width, area.height);
+    let mut composer_height = composer_height_for_size(app, area.width, area.height);
     let desired_menu_height = menu_height_hint(active_menu, area.width, area.height);
-    let autonomy_height = autonomy_indicator_height(app, area.width);
-    let harness_height = harness_status_height(app);
-    let decision_height = decision_banner_height(app);
-    let agent_strip_height = agent_strip_height(app, area.height);
-    let status_height = render::status_bar_height(app, area.width);
+    let mut autonomy_height = autonomy_indicator_height(app, area.width);
+    let mut harness_height = harness_status_height(app);
+    let mut decision_height = decision_banner_height(app);
+    let mut agent_strip_height = agent_strip_height(app, area.height);
+    let mut peer_strip_height = if sticky {
+        peer_strip_height(app, area.height)
+    } else {
+        0
+    };
+    let mut status_height = render::status_bar_height(app, area.width);
+    if sticky {
+        // Avoid competing fixed Length constraints clipping the actual input
+        // off a short screen. Reserve the editable composer, one question row
+        // and one answer row first; optional chrome uses only the surplus.
+        let question_min = u16::from(question_height > 0);
+        composer_height = composer_height.min(area.height.saturating_sub(question_min + 2));
+        status_height = status_height.min(
+            area.height
+                .saturating_sub(composer_height + question_min + 1),
+        );
+        question_height = question_height.min(
+            area.height
+                .saturating_sub(composer_height + status_height + 1),
+        );
+        let mut spare = area
+            .height
+            .saturating_sub(composer_height + status_height + question_height + 1);
+        for rows in [
+            &mut decision_height,
+            &mut session_strip_height,
+            &mut autonomy_height,
+            &mut harness_height,
+            &mut agent_strip_height,
+            &mut peer_strip_height,
+        ] {
+            *rows = (*rows).min(spare);
+            spare = spare.saturating_sub(*rows);
+        }
+    }
     let surface_budget = area.height.saturating_sub(
-        min_transcript_height(area.height)
+        (if sticky {
+            1
+        } else {
+            min_transcript_height(area.height)
+        }) + question_height
             + session_strip_height
             + composer_height
             + autonomy_height
             + harness_height
             + decision_height
             + agent_strip_height
+            + peer_strip_height
             + status_height,
     );
     let menu_height = desired_menu_height.min(surface_budget);
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(question_height),
             Constraint::Length(session_strip_height),
-            Constraint::Min(8),
+            Constraint::Min(if app.scroll_mode == crate::cli::ScrollMode::Sticky {
+                1
+            } else {
+                8
+            }),
             Constraint::Length(menu_height),
             Constraint::Length(autonomy_height),
             Constraint::Length(harness_height),
             Constraint::Length(decision_height),
             Constraint::Length(composer_height),
             Constraint::Length(agent_strip_height),
+            Constraint::Length(peer_strip_height),
             Constraint::Length(status_height),
         ])
         .split(area);
 
     ChatLayoutAreas {
-        session_strip: root[0],
-        transcript: root[1],
-        menu: root[2],
-        autonomy: root[3],
-        harness: root[4],
-        decision: root[5],
-        composer: root[6],
-        agent_strip: root[7],
-        status: root[8],
+        question: root[0],
+        session_strip: root[1],
+        transcript: root[2],
+        menu: root[3],
+        autonomy: root[4],
+        harness: root[5],
+        decision: root[6],
+        composer: root[7],
+        agent_strip: root[8],
+        peer_strip: root[9],
+        status: root[10],
     }
 }
 
@@ -1283,9 +1405,9 @@ fn localized_in_all_locales(key: &str) -> Vec<String> {
 }
 
 /// Byte offset where a Session Summary block begins in `content`, if any. The
-/// block is either the whole message (failure / no-answer card) or a suffix
-/// appended after a partial live reply (`{prose}\n\n{summary}` — see
-/// `finalize_live_reply_text`). Locale-independent: the title is matched
+/// block may be a genuine error card or a historical summary suffix.
+/// Completion handling no longer synthesizes missing/partial-answer cards.
+/// Locale-independent: the title is matched
 /// against every bundled locale so a stored card highlights regardless of the
 /// current UI language.
 fn session_summary_block_start(content: &str) -> Option<usize> {
@@ -4665,10 +4787,10 @@ pub(crate) fn peer_activity_line(app: &AppState, session_id: &octos_core::Sessio
 /// Mirrors [`AGENT_STRIP_MIN_TERMINAL_ROWS`].
 const PEER_STRIP_MIN_TERMINAL_ROWS: u16 = 12;
 
-/// #407: max peer rows the dock may claim below its title row. Larger fleets
-/// stay fully reachable via `+N` on the title row + the session strip (Alt+S).
-/// Mirrors [`AGENT_STRIP_MAX_AGENT_ROWS`].
-const PEER_STRIP_MAX_PEER_ROWS: u16 = 4;
+/// #407: peer rows the dock claims below its title row whenever the terminal
+/// can spare them. It used to be the most the dock showed on any terminal; a
+/// taller terminal now shows more (see [`peer_strip_peer_rows`]).
+const PEER_STRIP_BASE_PEER_ROWS: u16 = 4;
 
 /// #407: rows the Peer Dock occupies under the composer — mirrors
 /// [`agent_strip_height`]: 0 when no peers / transcript pager active /
@@ -4689,14 +4811,18 @@ pub(crate) fn peer_strip_height(app: &AppState, terminal_height: u16) -> u16 {
     }
 }
 
-/// #407: visible peer rows — capped by [`PEER_STRIP_MAX_PEER_ROWS`] and by
-/// the rows the terminal can spare beyond [`PEER_STRIP_MIN_TERMINAL_ROWS`].
-/// Mirrors [`agent_strip_agent_rows`].
+/// #407: visible peer rows — one per peer for as long as they fit in half of
+/// the rows the terminal has beyond [`PEER_STRIP_MIN_TERMINAL_ROWS`], so the
+/// dock grows with the terminal and leaves the other half to the rest of the
+/// layout. Never fewer than [`PEER_STRIP_BASE_PEER_ROWS`] where the terminal
+/// can spare them. A fleet larger than that keeps `+N` on the title row and
+/// stays reachable through the session strip (Alt+S).
 fn peer_strip_peer_rows(app: &AppState, terminal_height: u16) -> u16 {
     let roster = peer_dock_roster(app).len().min(u16::MAX as usize) as u16;
+    let spare = terminal_height.saturating_sub(PEER_STRIP_MIN_TERMINAL_ROWS);
     roster
-        .min(PEER_STRIP_MAX_PEER_ROWS)
-        .min(terminal_height.saturating_sub(PEER_STRIP_MIN_TERMINAL_ROWS))
+        .min((spare / 2).max(PEER_STRIP_BASE_PEER_ROWS))
+        .min(spare)
 }
 
 /// The peer session keys whose rows the Peer Dock ACTUALLY DRAWS at
@@ -4704,7 +4830,7 @@ fn peer_strip_peer_rows(app: &AppState, terminal_height: u16) -> u16 {
 /// (`roster.iter().take(rows)`), or empty when the dock is collapsed (the pill
 /// shows no per-peer affordance) or height-0 (pager active / terminal too short
 /// / no peers). Used to gate the dock's approve/deny keys so a peer whose ⚠
-/// affordance is off-screen (below the row cap) or hidden can't be actioned.
+/// affordance is off-screen (below the drawn rows) or hidden can't be actioned.
 pub(crate) fn visible_peer_dock_keys(
     app: &AppState,
     terminal_height: u16,
@@ -4747,8 +4873,8 @@ pub(crate) fn peer_strip_lines(
     )];
     // #532 (defect 4): "3 of 5 landed" is derivable from the roster the dock
     // already draws, and was shown nowhere. It rides the title row so the
-    // fleet's progress reads without counting glyphs down the rows (which the
-    // PEER_STRIP_MAX_PEER_ROWS cap can hide anyway).
+    // fleet's progress reads without counting glyphs down the rows (which a
+    // fleet larger than the dock's rows hides anyway).
     if let Some(landed) = fleet_landed_segment(app) {
         title_spans.push(Span::styled(
             format!("{landed} "),
@@ -5284,6 +5410,45 @@ pub(crate) fn harness_status_lines_impl(
             format!(" · {}", t!("app.statusbar.actions", count = action_count)),
             palette.muted().bg(palette.surface),
         ));
+    }
+
+    // judge.decisions.v1 (#3): the latest round's verdict as a muted chip —
+    // agree (+confidence), disagree (both tiers + confidence), or error
+    // (code) — so the operator can see at a glance whether the two sides
+    // agreed and how sure the judge was. Renders ONLY when a verdict latched
+    // for THIS session (`last_judge`); an absent verdict keeps the row
+    // verbatim unchanged. Display only — nothing branches on the verdict.
+    if let Some(judge) = app
+        .session_autonomy_for(&session_id)
+        .and_then(|state| state.last_judge.as_ref())
+    {
+        let label = if let Some(error) = judge.error.as_deref() {
+            t!("app.statusbar.judge_error", error = error).to_string()
+        } else if let Some(confidence) = judge.confidence {
+            match judge.agrees {
+                Some(true) => t!(
+                    "app.statusbar.judge_agree",
+                    conf = format!("{confidence:.2}")
+                )
+                .to_string(),
+                Some(false) => t!(
+                    "app.statusbar.judge_disagree",
+                    judge = judge.judge_tier.as_deref().unwrap_or(""),
+                    keyword = judge.keyword_tier.as_str(),
+                    conf = format!("{confidence:.2}")
+                )
+                .to_string(),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if !label.is_empty() {
+            spans.push(Span::styled(
+                format!(" · {label}"),
+                palette.muted().bg(palette.surface),
+            ));
+        }
     }
 
     if let Some(status) = status {
@@ -6265,12 +6430,13 @@ pub use render::{
     scrollbar_thumb,
 };
 pub use transcript_build::{
-    committed_activity_keys_for_live_finalization, committed_messages_fingerprint,
-    committed_reply_matches_live_finalization, finalized_history_lines,
-    finalized_history_lines_range, finalized_history_lines_range_dedup_live,
-    finalized_late_activity_lines_for_coverages, finalized_live_turn_lines_between, live_ui_height,
-    live_ui_height_with_finalization,
+    committed_activity_coverages, committed_activity_keys_for_live_finalization,
+    committed_messages_fingerprint, committed_reply_matches_live_finalization,
+    finalized_history_lines, finalized_history_lines_range,
+    finalized_history_lines_range_dedup_live, finalized_late_activity_lines_for_coverages,
+    finalized_live_turn_lines_between, live_ui_height, live_ui_height_with_finalization,
 };
+pub(crate) mod pinned_question;
 mod transcript_build;
 #[allow(unused_imports)]
 pub(crate) use transcript_build::*;

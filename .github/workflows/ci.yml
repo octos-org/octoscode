@@ -36,7 +36,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
-      - run: cargo fmt --all --check
+      # 2026-09-12: route through the unified entry so the WHOLE test tree
+      # inherits PYTHONDONTWRITEBYTECODE=1 (and GNU tool resolution).
+      - run: scripts/verify.sh -- cargo fmt --all --check
 
   test:
     name: test
@@ -51,12 +53,38 @@ jobs:
         with:
           shared-key: workspace
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # 44-r1: pin agent-spec (evo skeleton tests parse real specs); cache
+      # the binary so reruns are fast. A missing binary FAILS the tests
+      # rather than skipping.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/agent-spec
+          key: agent-spec-1.4.0
+      - run: command -v agent-spec >/dev/null 2>&1 || cargo install agent-spec --version 1.4.0 --locked
       # --all-targets covers lib, bins, tests and benches, and compiles
       # everything clippy would — so a separate `cargo check` job would only
       # repeat this work.
-      - run: cargo test --all-targets
+      - run: scripts/verify.sh -- cargo test --all-targets
       # --all-targets skips doctests, so run them separately.
-      - run: cargo test --doc
+      - run: scripts/verify.sh -- cargo test --doc
+
+  # Windows counterpart of `test`: #641 made the suite portable, but until now
+  # no runner executed it on Windows — the gap that let octos#2662's
+  # Windows-only break leak to main. scripts/verify.sh is a bash/GNU-tooling
+  # wrapper (Darwin coreutils resolution), so on Windows cargo runs directly;
+  # the suites that need bash/GNU/fcntl are `#![cfg(unix)]`-gated and compile
+  # to empty targets here. agent-spec is likewise only consumed by cfg(unix)
+  # suites, so no binary install step is needed. Doctests are platform-
+  # agnostic and already covered by the ubuntu `test` job; not repeated here.
+  test-windows:
+    name: test (windows)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets
 
   clippy:
     name: clippy
@@ -74,12 +102,12 @@ jobs:
           save-if: false
       # Gating, not reporting: the 5 warnings `main` carried are cleared in
       # this same PR, so the baseline is zero and any new one fails the build.
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: scripts/verify.sh -- cargo clippy --all-targets -- -D warnings
 
   ci-required:
     name: CI required
     if: always()
-    needs: [fmt, test, clippy]
+    needs: [fmt, test, test-windows, clippy]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     env:

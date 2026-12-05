@@ -3,7 +3,7 @@
 # This is the DEV/prerelease sibling of Formula/octoscode.rb. It is rendered by
 # .github/workflows/publish-homebrew.yml on a PRERELEASE tag push (a tag with a
 # '-', e.g. v0.2.2-rc.15) into Formula/octoscode-dev.rb, filling the same
-# 0.3.0-rc.8/v0.3.0-rc.8/__SHA_*__ placeholders from that prerelease's assets. The
+# 0.3.0-rc.11/v0.3.0-rc.11/__SHA_*__ placeholders from that prerelease's assets. The
 # stable Formula/octoscode.rb is NEVER touched by a prerelease tag, so
 # `brew install octos-org/octoscode/octoscode` stays on the latest STABLE while
 # `brew install octos-org/octoscode/octoscode-dev` tracks the latest prerelease.
@@ -14,19 +14,19 @@
 class OctoscodeDev < Formula
   desc "Terminal UI client for the Octos UI Protocol (prerelease channel)"
   homepage "https://github.com/octos-org/octoscode"
-  version "0.3.0-rc.8"
+  version "0.3.0-rc.11"
   if OS.mac? && Hardware::CPU.arm?
-    url "https://github.com/octos-org/octoscode/releases/download/v0.3.0-rc.8/octoscode-aarch64-apple-darwin.tar.xz"
-    sha256 "9574a6feca5b13afd8894cd296638186f69ee9037f6aef5721309a60ec70f7c5"
+    url "https://github.com/octos-org/octoscode/releases/download/v0.3.0-rc.11/octoscode-aarch64-apple-darwin.tar.xz"
+    sha256 "0f91572b5b349fef0fda5f1e9f36ccfa1d7f102d6e165c35e3debb046bf3f735"
   end
   if OS.linux?
     if Hardware::CPU.arm?
-      url "https://github.com/octos-org/octoscode/releases/download/v0.3.0-rc.8/octoscode-aarch64-unknown-linux-gnu.tar.xz"
-      sha256 "7766dda111da2d02e2aa2674c08c7215590c1302d81a68366ea601f0ecf54829"
+      url "https://github.com/octos-org/octoscode/releases/download/v0.3.0-rc.11/octoscode-aarch64-unknown-linux-gnu.tar.xz"
+      sha256 "1cce50b57dbd75b8d546df51c6589706ef190e47a6567a6d21b11dfdc5b9a3a1"
     end
     if Hardware::CPU.intel?
-      url "https://github.com/octos-org/octoscode/releases/download/v0.3.0-rc.8/octoscode-x86_64-unknown-linux-gnu.tar.xz"
-      sha256 "bd7d988b0df93a772723fc01d09e3bcc64cf0a7596cb6049de26db989ebc9620"
+      url "https://github.com/octos-org/octoscode/releases/download/v0.3.0-rc.11/octoscode-x86_64-unknown-linux-gnu.tar.xz"
+      sha256 "e56a23a674938a3f010f938fc1c6a563ed057c7c06c7426028cf8d76fdcf02b2"
     end
   end
   license "Apache-2.0"

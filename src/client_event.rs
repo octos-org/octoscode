@@ -11,19 +11,27 @@ use crate::model::{
     AgentArtifactListResult, AgentArtifactReadResult, AgentCloseResult, AgentInterruptResult,
     AgentListResult, AgentOutputReadResult, AgentStatusReadResult, AuthLogoutResult, AuthMeResult,
     AuthSendCodeResult, AuthStatusResult, AuthVerifyResult, ConfigCapabilitiesListResult,
-    DiffPreviewGetResult, LaunchResolveResult, LoopCreateResult, LoopListResult,
-    LoopMutationResult, McpConfigListResult, McpConfigMutationResult, McpStatusListResult,
-    ModelListResult, ModelSelectResult, ProfileLlmCatalogResult, ProfileLlmListResult,
-    ProfileLlmMutationResult, ProfileLocalCreateResult, ProfileSkillsListResult,
-    ProfileSkillsMutationResult, ProfileSkillsRegistrySearchResult, ReviewStartResult,
-    SessionGoalClearResult, SessionGoalGetResult, SessionGoalSetResult, SessionStatusReadResult,
-    SubProvidersListResult, SubProvidersMutationResult, ToolConfigListResult,
-    ToolConfigMutationResult, ToolStatusListResult,
+    ContextCacheDiagnostics, DiffPreviewGetResult, LaunchResolveResult, LoopCreateResult,
+    LoopListResult, LoopMutationResult, McpConfigListResult, McpConfigMutationResult,
+    McpStatusListResult, ModelListResult, ModelSelectResult, ProfileLlmCatalogResult,
+    ProfileLlmListResult, ProfileLlmMutationResult, ProfileLocalCreateResult,
+    ProfileSkillsListResult, ProfileSkillsMutationResult, ProfileSkillsRegistrySearchResult,
+    ReviewStartResult, SessionGoalClearResult, SessionGoalGetResult, SessionGoalSetResult,
+    SessionStatusReadResult, SubProvidersListResult, SubProvidersMutationResult,
+    ToolConfigListResult, ToolConfigMutationResult, ToolStatusListResult,
 };
 
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
+    WorkspaceTeam(crate::workspace_team::Snapshot),
+    WorkspaceTeamUpdated(crate::workspace_team::Snapshot),
+    WorkspaceMessage(crate::workspace_team::MessageResult),
     App(Box<AppUiEvent>),
+    /// A normal typed lifecycle notification plus additive `context_state`
+    /// fields unknown to the pinned `octos-core`. Keeping the typed event in
+    /// the wrapper preserves all existing reducers while the local diagnostic
+    /// mirror remains backward-compatible with older servers.
+    ContextLifecycle(ContextLifecycleClientEvent),
     Capabilities(CapabilitiesClientEvent),
     DiffPreview(DiffPreviewGetResult),
     ModelList(ModelListClientEvent),
@@ -33,6 +41,11 @@ pub enum ClientEvent {
     McpConfigMutation(McpConfigMutationClientEvent),
     PermissionProfile(PermissionProfileClientEvent),
     SessionHydrate(SessionHydrateResult),
+    /// A hydrate response plus additive semantic-cache fields extracted from
+    /// its raw `context_state` before the pinned protocol crate discards them.
+    /// The wrapper is used even when the fields are absent so the store can
+    /// clear an older epoch atomically with the new lifecycle snapshot.
+    SessionHydrateContext(SessionHydrateContextClientEvent),
     /// Result of a `session/list` request, used to populate the `/resume`
     /// session picker.
     SessionList(SessionListResult),
@@ -96,6 +109,12 @@ pub enum ClientEvent {
     /// OWNS the emitter. Durable ⇒ replayed on reconnect, so a client that
     /// disconnected mid-loop sees the whole run rather than losing its middle.
     BackgroundActivity(crate::model::BackgroundActivityParams),
+    /// judge.decisions.v1 (#3): per-turn `judge/decision` notification —
+    /// the keyword-tier result plus the judge verdict (tier, confidence,
+    /// agrees, error code). Display-only: latched per session as
+    /// `last_judge` and rendered as a status-row marker; nothing in the
+    /// client may branch on the verdict. Cleared when the next turn starts.
+    JudgeDecision(crate::model::JudgeDecisionParams),
     /// octos#1801 v2: `peer/gather` result — the peer blackboard rows
     /// (brief + latest result per staged peer). The store composes the
     /// `/gather` synthesis prompt from these and submits it into the CURRENT
@@ -127,6 +146,30 @@ pub enum ClientEvent {
     /// must fail those latched turns and drain the staged prompt queue, or
     /// every subsequent prompt wedges behind the phantom turn forever.
     BackendRelaunched,
+    /// A replacement stdio child just connected. Queued by the transport
+    /// BEFORE any event from the new child can reach the store, so the store
+    /// can tell turns latched under the dead child (older epoch) from turns
+    /// the new child itself started (current epoch — e.g. a durable
+    /// continuation it resumed before the scoped `session/open` landed).
+    /// `BackendRelaunched` then fails only the older-epoch latches.
+    BackendConnectionEpoch,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextLifecycleClientEvent {
+    pub event: Box<AppUiEvent>,
+    pub session_id: SessionKey,
+    pub diagnostics: Option<ContextCacheDiagnostics>,
+    /// `Some` only when the same raw response carries an authoritative
+    /// negotiated feature list (currently `session/open`). This closes the
+    /// race where open arrives before the separate capabilities response.
+    pub semantic_cache_advertised: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionHydrateContextClientEvent {
+    pub result: SessionHydrateResult,
+    pub diagnostics: Option<ContextCacheDiagnostics>,
 }
 
 impl From<AppUiEvent> for ClientEvent {
@@ -242,8 +285,16 @@ pub struct ProfileLlmListClientEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileLlmMutationClientEvent {
+    pub kind: ProfileLlmMutationKind,
     pub result: ProfileLlmMutationResult,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileLlmMutationKind {
+    Upsert,
+    Delete,
+    Test,
 }
 
 /// #1768 snapshot undo list (also carries restore acknowledgements).

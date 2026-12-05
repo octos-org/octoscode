@@ -1,3 +1,6 @@
+#[path = "support/olp_env.rs"]
+mod olp_env;
+
 use octos_core::SessionKey;
 use octos_core::ui_protocol::SessionOpenParams;
 use octoscode::model::{
@@ -42,12 +45,14 @@ fn session_open_must_not_include_cwd_without_feature() {
 #[test]
 fn scrub_session_open_cwd_when_feature_absent() {
     let params = SessionOpenParams {
+        client_commands: None,
         session_id: SessionKey("local:test".into()),
         topic: None,
         profile_id: Some("ada-server".into()),
         cwd: Some("/tmp/solo-project".into()),
         sandbox: None,
         after: None,
+        session_ref: None,
     };
     let supported: Vec<String> = Vec::new();
     let scrubbed = scrub_session_open_cwd_for_capabilities(params, &supported);
@@ -64,12 +69,14 @@ fn scrub_session_open_cwd_when_feature_absent() {
 #[test]
 fn scrub_session_open_cwd_passthrough_when_feature_present() {
     let params = SessionOpenParams {
+        client_commands: None,
         session_id: SessionKey("local:test".into()),
         topic: None,
         profile_id: Some("ada-server".into()),
         cwd: Some("/tmp/solo-project".into()),
         sandbox: None,
         after: None,
+        session_ref: None,
     };
     let supported = vec!["session.workspace_cwd.v1".to_string()];
     let scrubbed = scrub_session_open_cwd_for_capabilities(params, &supported);

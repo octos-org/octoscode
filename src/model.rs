@@ -28,6 +28,30 @@ pub type LiveReply = AppUiLiveReply;
 pub type SessionView = AppUiSession;
 pub type TaskView = AppUiTask;
 
+/// Client-side ownership for a typed canonical background message ID. The
+/// shared core Message has no canonical-ID field; bind it to its current row,
+/// never to equal text elsewhere or to an unrelated event sequence domain.
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundCompletionRow {
+    pub(crate) index: usize,
+    pub(crate) signature: Value,
+}
+
+impl BackgroundCompletionRow {
+    pub(crate) fn new(index: usize, message: &Message) -> Self {
+        Self {
+            index,
+            signature: serde_json::to_value(message).expect("Message is JSON serializable"),
+        }
+    }
+
+    pub(crate) fn owns(&self, messages: &[Message]) -> bool {
+        messages.get(self.index).is_some_and(|message| {
+            serde_json::to_value(message).is_ok_and(|value| value == self.signature)
+        })
+    }
+}
+
 /// One canonical `projection.envelope.v2` assistant content segment within a
 /// live turn. The transcript still accumulates its bytes in [`LiveReply`] so
 /// the legacy and v2 paths share the same commit/render lifecycle; this record
@@ -37,6 +61,16 @@ pub(crate) struct V2AssistantSegment {
     pub(crate) id: String,
     pub(crate) start_offset: usize,
     pub(crate) finalized: bool,
+}
+
+/// Projection lane that first produced assistant content for a live turn.
+/// During mixed-version rollout the server can emit the same turn over both
+/// envelope generations; one lane must own the reply or their differently
+/// timed persisted rows rewrite text already flushed to native scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssistantProjectionLane {
+    V1,
+    V2,
 }
 
 pub const APPUI_METHOD_CONFIG_CAPABILITIES_LIST: &str = "config/capabilities/list";
@@ -100,6 +134,13 @@ pub const APPUI_METHOD_PEER_CLOSED: &str = "peer/closed";
 /// vendored octos-core rev predates the variant, mirroring
 /// [`APPUI_METHOD_PEER_STAGED`].
 pub const APPUI_METHOD_BACKGROUND_ACTIVITY: &str = "background/activity";
+/// judge.decisions.v1 (#3): `judge/decision` — one notification per turn
+/// carrying the keyword-tier result, the judge verdict (tier, confidence,
+/// agrees, error code), and `has_cjk`. Display-only. Not a request method
+/// (never appears in `AppUiCommand::method()`); decoded tui-locally in the
+/// transport because the vendored octos-core rev predates the variant,
+/// mirroring [`APPUI_METHOD_BACKGROUND_ACTIVITY`].
+pub const APPUI_METHOD_JUDGE_DECISION: &str = "judge/decision";
 /// octos#1807: `turn/steer` — mid-turn prompt injection into the ACTIVE
 /// turn. Params `{session_id, expected_turn_id?, input}`; result
 /// `{turn_id, steered}`. `steered:true` = the text joined the live turn
@@ -204,6 +245,12 @@ pub const APPUI_FEATURE_TASK_ARTIFACTS_V1: &str = "harness.task_artifacts.v1";
 /// from local heuristics.
 pub const APPUI_FEATURE_CONTEXT_LIFECYCLE_V1: &str = "context.lifecycle.v1";
 
+/// Additive OUP semantic-boundary/cache diagnostics. This is negotiated
+/// separately from the generic lifecycle stream so an older server can keep
+/// sending lifecycle counters without the client interpreting unknown cache
+/// policy fields.
+pub const APPUI_FEATURE_CONTEXT_SEMANTIC_CACHE_V1: &str = "context.semantic_cache.v1";
+
 /// M16-G2 notification methods. The TUI listens for these to bump the
 /// compact-context status surface; it must not call them as RPC.
 pub const APPUI_METHOD_CONTEXT_COMPACTION_COMPLETED: &str = "context/compaction_completed";
@@ -240,6 +287,13 @@ pub const APPUI_FEATURE_CODING_LOOP_RUNTIME_V1: &str = "coding.loop_runtime.v1";
 /// receive a notification it cannot render. Tui-local mirror: the vendored
 /// octos-core rev predates the constant.
 pub const APPUI_FEATURE_BACKGROUND_ACTIVITY_V1: &str = "event.background_activity.v1";
+/// judge.decisions.v1 (#3): server pushes one `judge/decision` notification
+/// per turn (keyword-tier result, judge verdict + confidence + agrees flag,
+/// error code, `has_cjk`). When advertised the marker renders in the harness
+/// status row; when NOT negotiated the server never sends the frame, so an
+/// older TUI can never receive a notification it cannot render. Tui-local
+/// mirror: the vendored octos-core rev predates the constant.
+pub const APPUI_FEATURE_JUDGE_DECISIONS_V1: &str = "judge.decisions.v1";
 /// task-consume-turn-steer-dropped: server guarantees that accepted-but-
 /// undrained `turn/steer` inputs are returned as `turn/steer_dropped` BEFORE
 /// the turn's terminal frame. When advertised, a terminal without a preceding
@@ -673,6 +727,12 @@ pub struct SessionAutonomyState {
     /// Turn that authored the current `plan`, when known. The plan is per-turn
     /// working state, so it is cleared when this turn completes.
     pub plan_turn_id: Option<TurnId>,
+    /// judge.decisions.v1 (#3): the latest `judge/decision` verdict for this
+    /// session, rendered as a muted marker in the harness status row. Display
+    /// ONLY — nothing in the client may branch on the verdict. Cleared when
+    /// the NEXT turn starts (a verdict survives its own turn's completion so
+    /// the operator can still read how the finished round judged).
+    pub last_judge: Option<JudgeDecisionView>,
     /// When each TERMINAL agent was first observed terminal, by agent id —
     /// LOCAL `Instant`s stamped lazily by the strip's linger sweep (never the
     /// server's `updated_at_ms`; a remote server's clock can skew). Drives the
@@ -703,6 +763,7 @@ impl SessionAutonomyState {
             loops: Vec::new(),
             plan: None,
             plan_turn_id: None,
+            last_judge: None,
             terminal_seen: Vec::new(),
             unseen: Vec::new(),
         }
@@ -881,6 +942,7 @@ pub enum AppUiCommand {
     ProfileSkillsRemove(ProfileSkillsRemoveParams),
     // M15-E backend-owned autonomy surface (UPCR-2026-021).
     ListAgents(AgentListParams),
+    WorkspaceTeam(crate::workspace_team::Command),
     ReadAgentStatus(AgentStatusReadParams),
     ReadAgentOutput(AgentOutputReadParams),
     ListAgentArtifacts(AgentArtifactListParams),
@@ -984,6 +1046,7 @@ impl AppUiCommand {
             Self::ProfileSkillsInstall(_) => APPUI_METHOD_PROFILE_SKILLS_INSTALL,
             Self::ProfileSkillsRemove(_) => APPUI_METHOD_PROFILE_SKILLS_REMOVE,
             Self::ListAgents(_) => APPUI_METHOD_AGENT_LIST,
+            Self::WorkspaceTeam(command) => command.method(),
             Self::ReadAgentStatus(_) => APPUI_METHOD_AGENT_STATUS_READ,
             Self::ReadAgentOutput(_) => APPUI_METHOD_AGENT_OUTPUT_READ,
             Self::ListAgentArtifacts(_) => APPUI_METHOD_AGENT_ARTIFACT_LIST,
@@ -1158,6 +1221,12 @@ pub struct ModelSelectResult {
     pub selected: ModelStatus,
     #[serde(default)]
     pub applied: bool,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_policy_stamp: Option<RuntimePolicyStamp>,
 }
@@ -1701,6 +1770,32 @@ pub struct ContextNormalizationSummary {
     pub truncated_count: usize,
 }
 
+/// Additive OUP cache/semantic-boundary diagnostics carried inside
+/// `context_state`. The pinned `octos-core` predates these optional fields, so
+/// the transport extracts them from the raw JSON frame before the vendored
+/// decoder discards unknown fields. They are display-only: Octos remains the
+/// sole owner of cache epochs, invalidation, and boundary policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCacheDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_epoch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cache_invalidation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_head_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_head_kind: Option<String>,
+}
+
+impl ContextCacheDiagnostics {
+    pub fn is_empty(&self) -> bool {
+        self.cache_epoch_id.is_none()
+            && self.last_cache_invalidation_reason.is_none()
+            && self.semantic_head_id.is_none()
+            && self.semantic_head_kind.is_none()
+    }
+}
+
 /// M16-G2 per-session lifecycle ledger. Holds the latest context
 /// state plus the most recent compaction/normalization summaries. The
 /// TUI renders these in a bounded status surface (NOT chat history).
@@ -1709,6 +1804,9 @@ pub struct SessionContextLifecycle {
     pub state: Option<ContextLifecycleState>,
     pub last_compaction: Option<ContextCompactionSummary>,
     pub last_normalization: Option<ContextNormalizationSummary>,
+    /// Optional display-only diagnostics from newer OUP servers. `None` keeps
+    /// old-server behavior byte-for-byte and hides the `/context` cache pane.
+    pub cache_diagnostics: Option<ContextCacheDiagnostics>,
 }
 
 impl SessionContextLifecycle {
@@ -2741,7 +2839,7 @@ impl OnboardingWizardState {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::RequestedId,
-                message: "Name this profile first. Use /onboard profile-name <id>.".into(),
+                message: t!("onboarding.validation.profile_name_required").into_owned(),
             });
         }
         Ok(())
@@ -3087,14 +3185,14 @@ impl OnboardingWizardState {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Name,
-                message: "Display name is required. Use /onboard name <display name>.".into(),
+                message: t!("onboarding.validation.display_name_required").into_owned(),
             });
         }
         if name.chars().count() > 128 {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Name,
-                message: "Display name must be 128 characters or fewer.".into(),
+                message: t!("onboarding.validation.display_name_too_long").into_owned(),
             });
         }
 
@@ -3103,14 +3201,14 @@ impl OnboardingWizardState {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Username,
-                message: "Username is required. Use /onboard username <handle>.".into(),
+                message: t!("onboarding.validation.username_required").into_owned(),
             });
         }
         if username.len() > 64 {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Username,
-                message: "Username must be 64 characters or fewer.".into(),
+                message: t!("onboarding.validation.username_too_long").into_owned(),
             });
         }
         if username
@@ -3120,7 +3218,7 @@ impl OnboardingWizardState {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Username,
-                message: "Username must be ASCII without whitespace or control characters.".into(),
+                message: t!("onboarding.validation.username_invalid_chars").into_owned(),
             });
         }
 
@@ -3129,16 +3227,14 @@ impl OnboardingWizardState {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Email,
-                message: "Email is required by the backend. Use /onboard email <address>.".into(),
+                message: t!("onboarding.validation.email_required").into_owned(),
             });
         }
         if !looks_like_email(email) {
             return Err(OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidField,
                 focus_field: OnboardingLocalProfileField::Email,
-                message:
-                    "Email must contain a non-empty local-part and domain (e.g. ada@example.com)."
-                        .into(),
+                message: t!("onboarding.validation.email_invalid").into_owned(),
             });
         }
 
@@ -3172,9 +3268,12 @@ impl OnboardingWizardState {
                 // existing-owner collision (username, email metadata,
                 // or owner id), with the reason in the message. Keep
                 // that reason rather than hard-coding "username taken".
-                message: format!(
-                    "Local profile collision for '{collided_username}': {server_reason}. Edit the fields with /onboard name|username|email and try again."
-                ),
+                message: t!(
+                    "onboarding.validation.profile_collision",
+                    username = collided_username,
+                    reason = server_reason
+                )
+                .into_owned(),
             },
             "profile_local_unsupported" => OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::Unsupported,
@@ -3185,29 +3284,34 @@ impl OnboardingWizardState {
                 // returning `profile_local_unsupported` despite
                 // advertising the method is misconfigured, not a
                 // signal that the user can fall back to OTP locally.
-                message: "This server returned profile_local_unsupported for profile/local/create. The backend is misconfigured — restart the server with local solo onboarding enabled, or connect to a backend that fully supports it."
-                    .into(),
+                message: t!("onboarding.validation.local_profile_unsupported").into_owned(),
             },
             "profile_local_invalid_name" => OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidParams,
                 focus_field: OnboardingLocalProfileField::Name,
-                message: format!(
-                    "Server rejected the display name: {server_reason}. Edit it with /onboard name <display name>."
-                ),
+                message: t!(
+                    "onboarding.validation.server_rejected_name",
+                    reason = server_reason
+                )
+                .into_owned(),
             },
             "profile_local_invalid_username" => OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidParams,
                 focus_field: OnboardingLocalProfileField::Username,
-                message: format!(
-                    "Server rejected the username: {server_reason}. Edit it with /onboard username <handle>."
-                ),
+                message: t!(
+                    "onboarding.validation.server_rejected_username",
+                    reason = server_reason
+                )
+                .into_owned(),
             },
             "profile_local_invalid_email" => OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidParams,
                 focus_field: OnboardingLocalProfileField::Email,
-                message: format!(
-                    "Server rejected the email: {server_reason}. Edit it with /onboard email <address>."
-                ),
+                message: t!(
+                    "onboarding.validation.server_rejected_email",
+                    reason = server_reason
+                )
+                .into_owned(),
             },
             "invalid_params" => OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidParams,
@@ -3215,14 +3319,20 @@ impl OnboardingWizardState {
                 // which field is at fault; default to username because
                 // collision is the highest-prior real-world cause.
                 focus_field: OnboardingLocalProfileField::Username,
-                message: format!(
-                    "Server rejected the profile fields as invalid: {server_reason}. Edit them with /onboard name|username|email."
-                ),
+                message: t!(
+                    "onboarding.validation.server_rejected_fields",
+                    reason = server_reason
+                )
+                .into_owned(),
             },
             _ => OnboardingLocalProfileRecovery {
                 kind: OnboardingLocalProfileErrorKind::InvalidParams,
                 focus_field: OnboardingLocalProfileField::Username,
-                message: format!("profile/local/create failed: {server_reason}"),
+                message: t!(
+                    "onboarding.validation.local_profile_create_failed",
+                    reason = server_reason
+                )
+                .into_owned(),
             },
         };
         self.local_profile_create_pending = false;
@@ -3744,6 +3854,64 @@ impl BackgroundActivityParams {
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .unwrap_or(self.origin_id.as_str())
+    }
+}
+
+/// Params of the per-turn [`APPUI_METHOD_JUDGE_DECISION`] notification
+/// (judge.decisions.v1, #3): the keyword-tier result plus the judge verdict.
+/// `session_id` is REQUIRED and is the routing key (same discipline as
+/// [`BackgroundActivityParams`]). All judge fields but `keyword_tier` are
+/// optional — a tiered judge can fail (`judge_error`) without a verdict, or
+/// succeed without advertising its model. Display-only: nothing in the client
+/// may branch on the verdict.
+///
+/// Tui-local wire mirror (the vendored octos-core rev predates the
+/// `UiNotification` variant), decoded in the transport exactly like
+/// [`BackgroundActivityParams`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgeDecisionParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    pub keyword_tier: String,
+    #[serde(default)]
+    pub judge_tier: Option<String>,
+    #[serde(default)]
+    pub judge_confidence: Option<f64>,
+    #[serde(default)]
+    pub judge_agrees: Option<bool>,
+    #[serde(default)]
+    pub judge_error: Option<String>,
+    #[serde(default)]
+    pub judge_model: Option<String>,
+    #[serde(default)]
+    pub has_cjk: bool,
+}
+
+/// Display-only view of one [`JudgeDecisionParams`] verdict, latched per
+/// session as [`SessionAutonomyState::last_judge`] (#3). Drops the wire
+/// routing field (`session_id`) and keeps only what the status-row marker
+/// renders. Nothing in the client may branch on these values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgeDecisionView {
+    pub turn_id: Option<String>,
+    pub keyword_tier: String,
+    pub judge_tier: Option<String>,
+    pub confidence: Option<f64>,
+    pub agrees: Option<bool>,
+    pub error: Option<String>,
+}
+
+impl From<&JudgeDecisionParams> for JudgeDecisionView {
+    fn from(params: &JudgeDecisionParams) -> Self {
+        Self {
+            turn_id: params.turn_id.clone(),
+            keyword_tier: params.keyword_tier.clone(),
+            judge_tier: params.judge_tier.clone(),
+            confidence: params.judge_confidence,
+            agrees: params.judge_agrees,
+            error: params.judge_error.clone(),
+        }
     }
 }
 
@@ -4598,6 +4766,8 @@ impl ScrollToBottomHit {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub workspace_teams: std::collections::HashMap<SessionKey, crate::workspace_team::Snapshot>,
+    pub workspace_launch_topic: String,
     /// Active TUI palette, chosen at launch (`--theme`/config) and switchable
     /// at runtime via `/theme`. The event loop derives the per-frame `Palette`
     /// from this field, so a `/theme` change repaints on the next frame; it
@@ -4628,6 +4798,35 @@ pub struct AppState {
     /// it without bound — only recent turns can realistically receive a late
     /// delta or a replayed terminal.
     pub completed_turns: std::collections::HashMap<
+        SessionKey,
+        (
+            std::collections::HashSet<TurnId>,
+            std::collections::VecDeque<TurnId>,
+        ),
+    >,
+    /// Connection epoch: bumped by `ClientEvent::BackendConnectionEpoch` each
+    /// time the stdio transport connects a REPLACEMENT child. `live_reply`
+    /// latches are stamped with the epoch current at bind time
+    /// (`live_reply_epochs`), so the relaunch reconcile can fail the dead
+    /// child's turns while sparing a turn the new child itself started before
+    /// its scoped `session/open` landed (a resumed durable continuation).
+    pub connection_epoch: u64,
+    /// Per-session connection-epoch stamp of the currently latched
+    /// `live_reply`. A session with no stamp counts as OLDER than any bumped
+    /// epoch, so a reply restored without one is reconciled like a dead-child
+    /// latch. One entry per session ever latched; stale entries for a session
+    /// whose reply was consumed are harmless (the reconcile only reads the
+    /// stamp of a session that currently holds a `live_reply`).
+    pub live_reply_epochs: std::collections::HashMap<SessionKey, u64>,
+    /// Turn ids whose terminal was an ERROR (not a user interrupt), per
+    /// session. A live-reply coverage archived for such a turn must never
+    /// dedup a LATER turn's committed reply on direct-prefix evidence alone:
+    /// the errored turn's committed row is its failure card (which does not
+    /// start with the flushed prefix, so the coverage survives), and a later
+    /// reply that happens to share that prefix would otherwise be silently
+    /// skipped as "already flushed". Bounded per session exactly like
+    /// [`AppState::completed_turns`].
+    pub errored_turns: std::collections::HashMap<
         SessionKey,
         (
             std::collections::HashSet<TurnId>,
@@ -4751,25 +4950,17 @@ pub struct AppState {
     /// key is read, so it is stale by at most one frame — the same discipline as
     /// [`AppState::agent_view_scroll_max`]).
     pub goal_objective_folded_effective: std::cell::Cell<bool>,
-    /// `--scroll-mode pinned`: capture the mouse in the chat flow so wheel-up
-    /// auto-enters the pager (composer stays pinned) and wheel-down at the
-    /// pager bottom drops back to the inline tail. False = `native` (default):
-    /// the wheel belongs to the terminal and native selection/copy stay intact.
-    pub pinned_scroll: bool,
+    /// Chat presentation, seeded from launch settings by the event loop.
+    pub scroll_mode: crate::cli::ScrollMode,
+    /// Read-only expansion of the fixed question; separate from chat scrolling.
+    pub question_detail: QuestionDetailState,
     /// Vim modal editing for the composer (opt-in via `--vim-mode`/config
     /// `vim-mode`/`/vimmode`). When false the composer behaves exactly as a
     /// plain text field (equivalent to always-Insert); `composer_mode` is only
     /// consulted when this is true.
     pub vim_mode: bool,
-    /// octos#1807 steering as an OPT-IN: when true, a prompt typed while a
-    /// turn is running is injected into the LIVE turn via `turn/steer`. The
-    /// default is false — mid-turn prompts stage FIFO in `pending_messages`
-    /// and each drains as its OWN turn at turn-end, so every prompt is
-    /// processed to completion in the order it was typed. Steering makes the
-    /// model treat the newest instruction as superseding the work in
-    /// progress (the steer lands as a bare `role: user` message mid-loop),
-    /// which reads as "interrupt and pivot" — the right tool for a course
-    /// correction, the wrong default for "also do this next".
+    /// Enter steers an active turn by default. Tab queues a separate turn;
+    /// `/steer off` restores FIFO submission for every prompt.
     pub steer_mid_turn: bool,
     /// Current composer editing mode under Vim. Defaults to `Insert` so typing
     /// works immediately when Vim is enabled; `Esc` switches to `Normal`.
@@ -4806,13 +4997,16 @@ pub struct AppState {
     /// Session whose NEXT turn should be attributed to a loop: set when
     /// `loop/fired` arrives, consumed when that session's next turn starts.
     pub pending_loop_attribution: std::collections::HashSet<SessionKey>,
-    /// True while a USER-dispatched `/loop list` awaits its result. The
-    /// session-open hydration fires the same RPC silently; only an explicit
-    /// user query may pop the loops menu when the result lands.
-    pub pending_loop_list_menu: bool,
+    /// Session whose USER-dispatched `/loop list` awaits its result. The
+    /// session-open hydration fires the same RPC silently; only a matching
+    /// result for the still-active session may pop the loops menu.
+    pub pending_loop_list_menu: Option<SessionKey>,
     /// Loop id the `MENU_LOOP_ACTIONS` submenu is acting on (set when a
     /// loops-list row is activated).
     pub loop_actions_target: Option<String>,
+    /// Session and loop captured by the delete row and staged for Yes/No
+    /// confirmation. Confirming never re-reads the active session.
+    pub pending_loop_delete: Option<LoopIdParams>,
     /// Path of the `--config` file this session launched from, retained so
     /// `/saveconfig` can persist runtime UI settings back. `None` when launched
     /// without `--config` (saving then falls back to the default path).
@@ -4895,11 +5089,18 @@ pub struct AppState {
     /// fresh segment without overwriting a prior persisted one.
     pub(crate) v2_live_assistant_segments:
         std::collections::HashMap<(SessionKey, TurnId), Vec<V2AssistantSegment>>,
+    /// First assistant-content projection observed per live turn. A parallel
+    /// v1/v2 projection is duplicate delivery, not a second answer segment.
+    pub(crate) assistant_projection_lanes:
+        std::collections::HashMap<(SessionKey, TurnId), AssistantProjectionLane>,
     /// Maps the string turn id carried by v2 envelopes to the typed local
     /// [`TurnId`] used by the established live-reply lifecycle. V2 permits
     /// non-UUID wire ids during compatibility projection, so the map lets the
     /// reducer retain stable identity without weakening the existing model.
     pub(crate) v2_turn_ids: std::collections::HashMap<(SessionKey, String), TurnId>,
+    /// One automatic retry per contradicted terminal/session/connection epoch.
+    /// Repeated stale hydrate replies must not create a self-sustaining RPC loop.
+    pub(crate) stale_hydrate_refreshes: std::collections::HashSet<(SessionKey, TurnId, u64)>,
     /// Accumulated streamed reasoning fragments per active turn (legacy
     /// `ReasoningDelta` path). `commit_live_reply` moves them onto the committed
     /// message's `reasoning_content`, which the transcript renders as a separate
@@ -5105,6 +5306,11 @@ pub struct AppState {
     /// its thread. Hydrate re-runs on every reconnect; without this
     /// ledger each re-run would duplicate the per-action rows.
     pub applied_hydrate_tool_envelopes: std::collections::HashSet<(String, String, u64)>,
+    /// Retained background rows only, not an ever-seen receipt cache. Hydrate
+    /// rebuilds one session; snapshots retain exact unchanged row ownership;
+    /// optimistic inserts/removals shift positions structurally.
+    pub(crate) background_completion_rows:
+        std::collections::HashMap<(SessionKey, String), BackgroundCompletionRow>,
     pub turn_activity_summaries: Vec<TurnActivitySummary>,
     /// Wall-clock starts of in-flight turns, keyed by (session, turn). The
     /// committed per-turn status report reads its duration here — the global
@@ -5522,6 +5728,9 @@ impl ActivityKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityItem {
     pub kind: ActivityKind,
+    /// Optional identity supplied by a typed durable event, never inferred
+    /// from title/body. Background completion uses its canonical message ID.
+    pub canonical_activity_id: Option<String>,
     pub title: String,
     pub status: String,
     pub detail: Option<String>,
@@ -5556,6 +5765,7 @@ impl ActivityItem {
     pub fn new(kind: ActivityKind, title: impl Into<String>, status: impl Into<String>) -> Self {
         Self {
             kind,
+            canonical_activity_id: None,
             title: title.into(),
             status: status.into(),
             detail: None,
@@ -5588,6 +5798,21 @@ impl ActivityItem {
     pub fn with_tool_call(mut self, tool_call_id: impl Into<String>) -> Self {
         self.tool_call_id = Some(tool_call_id.into());
         self
+    }
+
+    pub fn with_canonical_activity_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.canonical_activity_id = (!id.is_empty()).then_some(id);
+        self
+    }
+
+    pub(crate) fn stable_activity_identity(&self) -> Option<String> {
+        if let Some(id) = self.canonical_activity_id.as_ref() {
+            return Some(format!("{}:canonical:{id}", self.kind.label()));
+        }
+        (self.kind == ActivityKind::Tool)
+            .then(|| self.tool_call_id.as_ref().map(|id| format!("tool:{id}")))
+            .flatten()
     }
 
     /// Stamp the owning session. Used only on the projection-envelope
@@ -5873,6 +6098,15 @@ impl UserQuestionPickerState {
             .collect();
         UserQuestionRespondParams::new(self.session_id.clone(), self.question_id.clone(), answers)
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionDetailState {
+    pub active: bool,
+    pub title: String,
+    pub content: String,
+    pub scroll: usize,
+    pub max_scroll: std::cell::Cell<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -6907,14 +7141,26 @@ impl AppState {
             return false;
         };
 
+        self.record_live_reply_segment_boundary_at(session_id, turn_id, len)
+    }
+
+    pub(crate) fn record_live_reply_segment_boundary_at(
+        &mut self,
+        session_id: &SessionKey,
+        turn_id: &TurnId,
+        offset: usize,
+    ) -> bool {
+        if offset == 0 {
+            return false;
+        }
         let boundaries = self
             .live_reply_segment_boundaries
             .entry((session_id.clone(), turn_id.clone()))
             .or_default();
-        if boundaries.last().copied() == Some(len) {
+        let Err(index) = boundaries.binary_search(&offset) else {
             return false;
-        }
-        boundaries.push(len);
+        };
+        boundaries.insert(index, offset);
         if boundaries.len() > Self::MAX_LIVE_REPLY_SEGMENT_BOUNDARIES {
             let excess = boundaries.len() - Self::MAX_LIVE_REPLY_SEGMENT_BOUNDARIES;
             boundaries.drain(0..excess);
@@ -6978,6 +7224,9 @@ impl AppState {
             session_usage: std::collections::HashMap::new(),
             session_context_window: std::collections::HashMap::new(),
             completed_turns: std::collections::HashMap::new(),
+            connection_epoch: 0,
+            live_reply_epochs: std::collections::HashMap::new(),
+            errored_turns: std::collections::HashMap::new(),
             session_retry: std::collections::HashMap::new(),
             session_status_word: std::collections::HashMap::new(),
             session_reasoning_effort: std::collections::HashMap::new(),
@@ -6996,9 +7245,12 @@ impl AppState {
             peer_dock_collapsed: false,
             goal_objective_fold: GoalObjectiveFold::default(),
             goal_objective_folded_effective: std::cell::Cell::new(false),
-            pinned_scroll: false,
+            // Keep the transport/model constructor presentation-neutral. The
+            // event loop applies the resolved CLI/config mode before drawing.
+            scroll_mode: crate::cli::ScrollMode::Native,
+            question_detail: QuestionDetailState::default(),
             vim_mode: false,
-            steer_mid_turn: false,
+            steer_mid_turn: true,
             composer_mode: ComposerMode::Insert,
             composer_vim_pending: None,
             ctrl_c_quit_armed: false,
@@ -7008,8 +7260,9 @@ impl AppState {
             loop_fire_counts: std::collections::HashMap::new(),
             loop_attributed_turns: std::collections::HashSet::new(),
             pending_loop_attribution: std::collections::HashSet::new(),
-            pending_loop_list_menu: false,
+            pending_loop_list_menu: None,
             loop_actions_target: None,
+            pending_loop_delete: None,
             config_path: None,
             activity_navigator: ActivityNavigatorState::default(),
             focus: FocusPane::Composer,
@@ -7030,7 +7283,9 @@ impl AppState {
             turn_prompt_anchors: Vec::new(),
             live_reply_segment_boundaries: std::collections::HashMap::new(),
             v2_live_assistant_segments: std::collections::HashMap::new(),
+            assistant_projection_lanes: std::collections::HashMap::new(),
             v2_turn_ids: std::collections::HashMap::new(),
+            stale_hydrate_refreshes: std::collections::HashSet::new(),
             live_reasoning: std::collections::HashMap::new(),
             live_compaction: std::collections::HashMap::new(),
             background_activity: std::collections::HashMap::new(),
@@ -7074,6 +7329,7 @@ impl AppState {
             activity: Vec::new(),
             turn_activity_logs: Vec::new(),
             applied_hydrate_tool_envelopes: std::collections::HashSet::new(),
+            background_completion_rows: std::collections::HashMap::new(),
             turn_activity_summaries: Vec::new(),
             turn_started_at: std::collections::HashMap::new(),
             btw_asides: std::collections::HashMap::new(),
@@ -7083,6 +7339,8 @@ impl AppState {
             active_menu: None,
             capabilities: None,
             onboarding: OnboardingWizardState::default(),
+            workspace_teams: std::collections::HashMap::new(),
+            workspace_launch_topic: format!("coding-{}", crate::workspace_team::occurrence()),
             permission_profiles: Vec::new(),
             session_runtime_statuses: Vec::new(),
             profile_llm_catalog: None,
@@ -7434,6 +7692,28 @@ impl AppState {
         }
     }
 
+    /// judge.decisions.v1 (#3): latch the latest `judge/decision` verdict for
+    /// the session's status-row marker. Display only — callers must never
+    /// branch on the verdict. `params.session_id` is the routing key (same
+    /// discipline as [`Self::set_session_plan`]).
+    pub fn set_session_judge(&mut self, params: JudgeDecisionParams) {
+        let entry = self.session_autonomy_mut(&SessionKey(params.session_id.clone()));
+        entry.last_judge = Some(JudgeDecisionView::from(&params));
+    }
+
+    /// judge.decisions.v1 (#3): retire the status-row judge marker when the
+    /// session's next turn starts — a verdict describes the round that just
+    /// ended, so it survives its own turn's completion but not a new turn.
+    pub fn clear_session_judge(&mut self, session_id: &SessionKey) {
+        if let Some(entry) = self
+            .session_autonomy
+            .iter_mut()
+            .find(|s| &s.session_id == session_id)
+        {
+            entry.last_judge = None;
+        }
+    }
+
     /// Replace the cached output tail for an agent. The backend is
     /// authoritative; deltas are appended via [`append_agent_output`].
     pub fn set_agent_output(
@@ -7502,25 +7782,65 @@ impl AppState {
         // over/under-compensates at ordinary chunk boundaries).
     }
 
-    /// Enqueue a pending reconnect hydration command. Bounded — extra
-    /// commands beyond a small cap are dropped to keep the queue O(1) —
-    /// fresh hydration on the next reconnect is cheap.
-    ///
-    /// OUTER_LOOP_REVIEW #20 (ymote P1): evicting a queued
-    /// `HydrateSession` without clearing its `hydrate_in_flight` marker
-    /// latches the session out of hydration until a backend relaunch — the
-    /// marker was set at construction time but only answered/error/relaunch
-    /// paths cleared it. Release the evicted command's marker here.
+    /// Enqueue a pending reconnect hydration command. Bounded — at the cap the
+    /// oldest NON-`session/open` entry is evicted to keep the queue O(1) (fresh
+    /// hydration on the next reconnect is cheap). A `session/open` is never
+    /// evicted: the local tab switch pushes it to the FRONT so it precedes the
+    /// restored staged `turn/start`, and losing it would let that submit go
+    /// out with no preceding open — an unscoped affinity. When every entry is
+    /// an open, the incoming command is dropped and the drop surfaced in the
+    /// status line instead (the bounded-error pattern of the transport's
+    /// `protocol_barrier_queue_full`).
     pub fn enqueue_autonomy_hydration(&mut self, command: AppUiCommand) {
         const MAX_PENDING_HYDRATION: usize = 16;
         if self.pending_autonomy_hydration.len() >= MAX_PENDING_HYDRATION {
+            let evictable = self
+                .pending_autonomy_hydration
+                .iter()
+                .position(|queued| !matches!(queued, AppUiCommand::OpenSession(_)));
+            match evictable {
+                Some(index) => {
+                    if let Some(AppUiCommand::HydrateSession(params)) =
+                        self.pending_autonomy_hydration.remove(index)
+                    {
+                        self.hydrate_in_flight.remove(&params.session_id);
+                    }
+                }
+                None => {
+                    if let AppUiCommand::HydrateSession(params) = &command {
+                        self.hydrate_in_flight.remove(&params.session_id);
+                    }
+                    self.status =
+                        t!("status.hydration_queue_full", method = command.method()).into_owned();
+                    return;
+                }
+            }
+        }
+        self.pending_autonomy_hydration.push_back(command);
+    }
+
+    /// Queue a locally generated `session/open` at the FRONT of the hydration
+    /// queue so it precedes any follow-up for that session. Only the LATEST
+    /// local switch matters: an earlier queued open (A→B→C inside one input
+    /// batch) is dropped, otherwise the opens leave in reverse order and the
+    /// server's final affinity ends on the wrong session while the UI shows
+    /// the other. The queue stays bounded through the same eviction rule as
+    /// [`Self::enqueue_autonomy_hydration`].
+    pub fn enqueue_local_session_open_front(&mut self, open: AppUiCommand) {
+        const MAX_PENDING_HYDRATION: usize = 16;
+        debug_assert!(matches!(open, AppUiCommand::OpenSession(_)));
+        self.pending_autonomy_hydration
+            .retain(|queued| !matches!(queued, AppUiCommand::OpenSession(_)));
+        while self.pending_autonomy_hydration.len() >= MAX_PENDING_HYDRATION {
+            // Drop the tail follow-up and release its request marker so a
+            // later reconnect can hydrate that session again.
             if let Some(AppUiCommand::HydrateSession(params)) =
-                self.pending_autonomy_hydration.pop_front()
+                self.pending_autonomy_hydration.pop_back()
             {
                 self.hydrate_in_flight.remove(&params.session_id);
             }
         }
-        self.pending_autonomy_hydration.push_back(command);
+        self.pending_autonomy_hydration.push_front(open);
     }
 
     /// Dequeue the next pending hydration command. Returns `None` when
@@ -7620,6 +7940,35 @@ impl AppState {
         }
     }
 
+    /// Reconcile a cached `/model` catalog with server-reported runtime truth.
+    /// If the effective model is not in the old catalog, invalidate it so the
+    /// next menu open refetches instead of presenting stale choices.
+    pub fn reconcile_model_catalog_with_effective(
+        &mut self,
+        session_id: &SessionKey,
+        effective: &ModelStatus,
+    ) {
+        let Some(index) = self
+            .session_model_catalogs
+            .iter()
+            .position(|catalog| &catalog.session_id == session_id)
+        else {
+            return;
+        };
+        let contains_effective = self.session_model_catalogs[index]
+            .models
+            .iter()
+            .any(|model| model.model == effective.model && model.provider == effective.provider);
+        if contains_effective {
+            for model in &mut self.session_model_catalogs[index].models {
+                model.selected =
+                    model.model == effective.model && model.provider == effective.provider;
+            }
+        } else {
+            self.session_model_catalogs.remove(index);
+        }
+    }
+
     pub fn mcp_catalog_for(&self, session_id: &SessionKey) -> Option<&SessionMcpCatalog> {
         self.session_mcp_catalogs
             .iter()
@@ -7691,7 +8040,13 @@ impl AppState {
     }
 
     pub fn set_capabilities(&mut self, capabilities: UiProtocolCapabilities) {
-        self.capabilities = Some(CapabilitySet::from(&capabilities));
+        let capabilities = CapabilitySet::from(&capabilities);
+        if !capabilities.supports_feature(APPUI_FEATURE_CONTEXT_SEMANTIC_CACHE_V1) {
+            for entry in &mut self.context_lifecycle {
+                entry.ledger.cache_diagnostics = None;
+            }
+        }
+        self.capabilities = Some(capabilities);
     }
 
     pub fn apply_pane_snapshot(&mut self, panes: UiPaneSnapshot) {
@@ -7804,7 +8159,7 @@ impl AppState {
     /// operator answers a peer's approval WITHOUT switching to it. Restricted to
     /// the rows the dock actually draws at `terminal_height` (collapsed pill →
     /// none; capped exactly as `peer_strip_lines`): a peer whose ⚠ row is
-    /// off-screen (below the row cap) or hidden (collapsed / height-0) must NOT
+    /// off-screen (below the drawn rows) or hidden (collapsed / height-0) must NOT
     /// be actionable, or the key would act on an affordance the user cannot see.
     /// Only APPROVALS qualify (a question-blocked peer needs the picker, not a
     /// yes/no key). `None` when no visible peer has a pending approval.
@@ -7844,6 +8199,58 @@ impl AppState {
         self.completed_turns
             .get(session_id)
             .is_some_and(|(turns, _)| turns.contains(turn_id))
+    }
+
+    /// Record that a turn reached an ERROR terminal (see
+    /// [`AppState::errored_turns`]). Bounded FIFO per session, mirroring
+    /// [`Self::mark_turn_completed`].
+    pub fn mark_turn_errored(&mut self, session_id: &SessionKey, turn_id: &TurnId) {
+        let (set, queue) = self.errored_turns.entry(session_id.clone()).or_default();
+        if set.insert(turn_id.clone()) {
+            queue.push_back(turn_id.clone());
+            while queue.len() > Self::COMPLETED_TURNS_CAP {
+                if let Some(evicted) = queue.pop_front() {
+                    set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    /// True when `turn_id` reached an error terminal in this session.
+    pub fn is_turn_errored(&self, session_id: &SessionKey, turn_id: &TurnId) -> bool {
+        self.errored_turns
+            .get(session_id)
+            .is_some_and(|(turns, _)| turns.contains(turn_id))
+    }
+
+    /// [`Self::is_turn_errored`] keyed by the string ids a live-reply coverage
+    /// carries (`SessionKey.0` and the turn id's display form).
+    pub fn is_turn_errored_by_wire_ids(&self, session_id: &str, turn_id: &str) -> bool {
+        self.errored_turns
+            .get(&SessionKey(session_id.to_owned()))
+            .is_some_and(|(turns, _)| turns.iter().any(|turn| turn.0.to_string() == turn_id))
+    }
+
+    /// Stamp the session's currently latched `live_reply` with the connection
+    /// epoch in force right now (see [`AppState::connection_epoch`]).
+    pub fn stamp_live_reply_epoch(&mut self, session_id: &SessionKey) {
+        self.live_reply_epochs
+            .insert(session_id.clone(), self.connection_epoch);
+    }
+
+    /// A replacement backend child connected: every latch stamped before now
+    /// belongs to a process that no longer exists.
+    pub fn bump_connection_epoch(&mut self) {
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+    }
+
+    /// True when the session's latched `live_reply` was bound under an OLDER
+    /// connection epoch than the current one — by a backend child that has
+    /// since been replaced — or was never stamped at all.
+    pub fn live_reply_latched_under_dead_connection(&self, session_id: &SessionKey) -> bool {
+        self.live_reply_epochs
+            .get(session_id)
+            .is_none_or(|epoch| *epoch < self.connection_epoch)
     }
 
     pub fn record_submitted_user_prompt(
@@ -7892,11 +8299,24 @@ impl AppState {
             let excess = self.optimistic_user_messages.len() - MAX_OPTIMISTIC_USER_MESSAGES;
             self.optimistic_user_messages.drain(0..excess);
         }
-        self.restore_optimistic_user_messages_inner(false);
+        self.restore_optimistic_user_messages_inner(false, None, &[]);
     }
 
     pub fn restore_optimistic_user_messages(&mut self) {
-        self.restore_optimistic_user_messages_inner(true);
+        self.restore_optimistic_user_messages_inner(true, None, &[]);
+    }
+
+    /// A hydrate only replaces one session. Other sessions still contain local
+    /// optimistic rows, not canonical confirmation. Preserve the original full
+    /// message (including attachments) when this session's snapshot predates it.
+    /// Return the actual insertion indices, in order, so canonical projection
+    /// owners can be rebased structurally before their anchors are installed.
+    pub fn restore_hydrated_optimistic_user_messages(
+        &mut self,
+        session_id: &SessionKey,
+        previous_messages: &[Message],
+    ) -> Vec<usize> {
+        self.restore_optimistic_user_messages_inner(true, Some(session_id), previous_messages)
     }
 
     /// `drop_confirmed`: when an optimistic row is already present, drop its
@@ -7904,9 +8324,19 @@ impl AppState {
     /// rows — the echo already happened) or keep it (a sibling submit merely
     /// re-ran the restore; the row is still OUR optimistic insert awaiting
     /// its own echo, which must still be able to promote it).
-    fn restore_optimistic_user_messages_inner(&mut self, drop_confirmed: bool) {
+    fn restore_optimistic_user_messages_inner(
+        &mut self,
+        drop_confirmed: bool,
+        session_scope: Option<&SessionKey>,
+        previous_messages: &[Message],
+    ) -> Vec<usize> {
         let mut retained = Vec::new();
+        let mut inserted_indices = Vec::new();
         for optimistic in self.optimistic_user_messages.clone() {
+            if session_scope.is_some_and(|scope| scope != &optimistic.session_id) {
+                retained.push(optimistic);
+                continue;
+            }
             let Some(session) = self
                 .sessions
                 .iter_mut()
@@ -7929,12 +8359,25 @@ impl AppState {
             }
 
             let insert_at = optimistic.anchor_index.min(session.messages.len());
-            session
-                .messages
-                .insert(insert_at, Message::user(optimistic.content.clone()));
+            let message = previous_messages
+                .iter()
+                .filter(|message| {
+                    message.role.as_str() == "user" && message.content == optimistic.content
+                })
+                .nth(optimistic.prior_matching_user_count)
+                .cloned()
+                .unwrap_or_else(|| Message::user(optimistic.content.clone()));
+            session.messages.insert(insert_at, message);
+            inserted_indices.push(insert_at);
+            for ((owner_session, _), owner) in &mut self.background_completion_rows {
+                if owner_session == &session.id && owner.index >= insert_at {
+                    owner.index += 1;
+                }
+            }
             retained.push(optimistic);
         }
         self.optimistic_user_messages = retained;
+        inserted_indices
     }
 
     /// The user prompt that started `turn_id` in `session_id`. Used to restore
@@ -8124,7 +8567,34 @@ impl AppState {
             })
         {
             session.messages.remove(row);
+            self.background_completion_row_removed(session_id, row);
         }
+    }
+
+    pub(crate) fn prune_background_completion_rows(&mut self) {
+        self.background_completion_rows
+            .retain(|(session_id, _), owner| {
+                self.sessions
+                    .iter()
+                    .find(|session| &session.id == session_id)
+                    .is_some_and(|session| owner.owns(&session.messages))
+            });
+    }
+
+    fn background_completion_row_removed(&mut self, session_id: &SessionKey, index: usize) {
+        self.background_completion_rows
+            .retain(|(owner_session, _), owner| {
+                if owner_session != session_id {
+                    return true;
+                }
+                if owner.index == index {
+                    return false;
+                }
+                if owner.index > index {
+                    owner.index -= 1;
+                }
+                true
+            });
     }
 
     /// Put a transport-dead staged submit's prompt back at the FRONT of its
@@ -8205,6 +8675,7 @@ impl AppState {
             })
         {
             session.messages.remove(row);
+            self.background_completion_row_removed(session_id, row);
         }
     }
 
@@ -8358,6 +8829,52 @@ impl AppState {
         true
     }
 
+    /// Install an anchor whose session, turn and projected user index were
+    /// proven by canonical hydrate metadata. Text is bookkeeping, not an
+    /// ownership search. Rebind existing logs too: replay dedup can mean no
+    /// new tool row is available to recapture an earlier unanchored log.
+    pub fn restore_hydrated_turn_prompt_anchor(
+        &mut self,
+        session_id: &SessionKey,
+        turn_id: &TurnId,
+        index: usize,
+    ) {
+        let Some(session) = self
+            .sessions
+            .iter()
+            .find(|session| &session.id == session_id)
+        else {
+            return;
+        };
+        let Some(message) = session
+            .messages
+            .get(index)
+            .filter(|row| row.role == octos_core::MessageRole::User)
+        else {
+            return;
+        };
+        let content = message.content.clone();
+        let prior_matching_user_count = session.messages[..index]
+            .iter()
+            .filter(|row| row.role == octos_core::MessageRole::User && row.content == content)
+            .count();
+        self.remember_turn_prompt_anchor(TurnPromptAnchor {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            content: content.clone(),
+            anchor_index: index,
+            prior_matching_user_count,
+        });
+        for log in self
+            .turn_activity_logs
+            .iter_mut()
+            .filter(|log| &log.session_id == session_id && &log.turn_id == turn_id)
+        {
+            log.anchor_index = Some(index);
+            log.request = Some(content.clone());
+        }
+    }
+
     fn remember_turn_prompt_anchor(&mut self, anchor: TurnPromptAnchor) {
         if let Some(existing) = self.turn_prompt_anchors.iter_mut().find(|existing| {
             existing.session_id == anchor.session_id && existing.turn_id == anchor.turn_id
@@ -8389,14 +8906,23 @@ impl AppState {
     /// caller MUST only invoke this for a turn that is genuinely terminal — never
     /// the session's currently-active/live turn.
     ///
+    /// Explicitly attributed items must belong to this session as well as the
+    /// turn. Legacy items without session attribution retain their turn-only
+    /// behavior; a sibling session's same turn ID is never adopted or settled.
     /// Returns the number of items flipped (callers may ignore it).
-    pub fn reconcile_terminal_turn_running_activity(&mut self, turn_id: &TurnId) -> usize {
+    pub fn reconcile_terminal_turn_running_activity(
+        &mut self,
+        session_id: &SessionKey,
+        turn_id: &TurnId,
+    ) -> usize {
         let mut flipped = 0;
-        for item in self
-            .activity
-            .iter_mut()
-            .filter(|item| item.turn_id.as_ref() == Some(turn_id))
-        {
+        for item in self.activity.iter_mut().filter(|item| {
+            item.turn_id.as_ref() == Some(turn_id)
+                && item
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|owner| owner == session_id)
+        }) {
             if activity_status_is_running(&item.status) {
                 item.status = ACTIVITY_STATUS_INTERRUPTED.to_string();
                 flipped += 1;
@@ -8410,23 +8936,31 @@ impl AppState {
         session_id: &SessionKey,
         turn_id: &TurnId,
     ) -> bool {
-        if !self
-            .activity
-            .iter()
-            .any(|item| item.turn_id.as_ref() == Some(turn_id))
-        {
+        if !self.activity.iter().any(|item| {
+            item.turn_id.as_ref() == Some(turn_id)
+                && item
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|owner| owner == session_id)
+        }) {
             return false;
         }
 
         // The turn is now terminal — heal any stranded running item in the LIVE
         // activity before archiving (shared with the hydrate path), so both the
         // captured log and any residual live row read as not-running.
-        self.reconcile_terminal_turn_running_activity(turn_id);
+        self.reconcile_terminal_turn_running_activity(session_id, turn_id);
 
         let items = self
             .activity
             .iter()
-            .filter(|item| item.turn_id.as_ref() == Some(turn_id))
+            .filter(|item| {
+                item.turn_id.as_ref() == Some(turn_id)
+                    && item
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|owner| owner == session_id)
+            })
             .cloned()
             .collect::<Vec<_>>();
 
@@ -8459,7 +8993,28 @@ impl AppState {
             .iter_mut()
             .find(|existing| &existing.session_id == session_id && &existing.turn_id == turn_id)
         {
-            *existing = log;
+            // A background completion can arrive after the foreground turn
+            // was already archived. Retain that invocation and append late
+            // rows; recapturing a residual Progress must not replace Spawn.
+            // Only typed identities coalesce: ordinary repeated progress is
+            // distinct, even with equal text or a shared originating call ID.
+            for item in log.items {
+                let already_owned = item.stable_activity_identity().is_some_and(|id| {
+                    existing
+                        .items
+                        .iter()
+                        .any(|old| old.stable_activity_identity().as_ref() == Some(&id))
+                });
+                if !already_owned {
+                    existing.items.push(item);
+                }
+            }
+            if existing.request.is_none() {
+                existing.request = log.request;
+            }
+            if existing.anchor_index.is_none() {
+                existing.anchor_index = log.anchor_index;
+            }
         } else {
             self.turn_activity_logs.push(log);
         }
@@ -8470,8 +9025,13 @@ impl AppState {
             self.turn_activity_logs.drain(0..excess);
         }
 
-        self.activity
-            .retain(|item| item.turn_id.as_ref() != Some(turn_id));
+        self.activity.retain(|item| {
+            item.turn_id.as_ref() != Some(turn_id)
+                || item
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|owner| owner != session_id)
+        });
         true
     }
 
@@ -8803,6 +9363,7 @@ impl AppState {
         self.stash_pending_messages_for_selected_session();
         self.composer_history.reset_navigation(); // end history browse on switch
         self.selected_session = index;
+        self.question_detail = QuestionDetailState::default();
         self.selected_task = 0;
         // The new session has its own (or no) sub-agents; a carried-over agent
         // selection would point at the wrong session's agent.
@@ -9493,13 +10054,14 @@ impl AppState {
 
     pub fn update_tool_activity(
         &mut self,
-        tool_call_id: &str,
+        scope: (&SessionKey, Option<&TurnId>, &str),
         status: impl Into<String>,
         detail: Option<String>,
         output_preview: Option<String>,
         success: Option<bool>,
         duration_ms: Option<u64>,
     ) {
+        let (session_id, turn_id, tool_call_id) = scope;
         let status = status.into();
         // Tool output previews carry raw ANSI/control bytes from dev servers
         // and CLIs; sanitize at this shared chokepoint (agent tools AND the
@@ -9508,12 +10070,12 @@ impl AppState {
         let output_preview = output_preview
             .map(|preview| crate::sanitize::strip_terminal_controls(&preview).into_owned());
         let mut updated: Option<Option<SessionKey>> = None;
-        if let Some(item) = self
-            .activity
-            .iter_mut()
-            .rev()
-            .find(|item| item.tool_call_id.as_deref() == Some(tool_call_id))
-        {
+        if let Some(item) = self.activity.iter_mut().rev().find(|item| {
+            item.kind == ActivityKind::Tool
+                && item.session_id.as_ref() == Some(session_id)
+                && item.turn_id.as_ref() == turn_id
+                && item.tool_call_id.as_deref() == Some(tool_call_id)
+        }) {
             item.status = status;
             if detail.is_some() {
                 item.detail = detail;
@@ -9762,10 +10324,17 @@ impl AppState {
 
     /// One-line "what is this session doing" summary for the Ctrl+S/Alt+S rows
     /// (tui#398): blocked reason first (it needs the user), then the live
-    /// stream's tail, then the last transcript line. Single-line, char-capped
-    /// for the menu row.
+    /// stream's tail, then the last transcript line. Single-line, capped in
+    /// display columns AND bytes for the menu row.
     pub fn session_activity_line(&self, session_id: &SessionKey) -> Option<String> {
         const ACTIVITY_CHARS: usize = 60;
+        /// Byte ceiling independent of the column budget (#489): a grapheme
+        /// padded with combining or zero-width marks is width-1 yet unbounded
+        /// in size, and was returned whole (~2 MB) to be cloned on every view
+        /// build. 2 KiB stays clear of legitimate rows — 60 columns of the
+        /// bulkiest real clusters (41-byte per-member skin-tone family emoji,
+        /// 2 columns each) need 1230 bytes.
+        const ACTIVITY_MAX_BYTES: usize = 2048;
         fn last_line_tail(text: &str, cap: usize) -> Option<String> {
             use unicode_segmentation::UnicodeSegmentation;
             use unicode_width::UnicodeWidthStr;
@@ -9776,19 +10345,51 @@ impl AppState {
             // summary render at twice its allowance (119 columns for a cap of
             // 60) and overflow the row. Walk graphemes from the END, keeping
             // one column for the leading ellipsis.
-            if line.width() <= cap {
+            // Bytes first: it is O(1) and skips the O(n) width scan entirely
+            // for a pathological paste.
+            if line.len() <= ACTIVITY_MAX_BYTES && line.width() <= cap {
                 return Some(line.to_owned());
             }
             let budget = cap.saturating_sub(1);
+            let byte_budget = ACTIVITY_MAX_BYTES - '…'.len_utf8();
+            // Bound the segmentation WORK, not just the result: only graphemes
+            // inside the last `byte_budget` bytes can be kept, so segment that
+            // window instead of the whole line. A poisoned paste is otherwise
+            // an O(line) segmentation on every view build — the freeze #489
+            // describes.
+            let mut window_start = line.len().saturating_sub(byte_budget);
+            while !line.is_char_boundary(window_start) {
+                window_start += 1;
+            }
+            let window = &line[window_start..];
+            // The window's first grapheme may be a fragment of a cluster that
+            // started before the slice (or ZWJ-merged with what follows); a
+            // fragment can measure NARROWER than it renders. Drop it — the
+            // ellipsis already signals the cut.
+            let window = if window_start > 0 {
+                let mut graphemes = window.graphemes(true);
+                graphemes.next();
+                graphemes.as_str()
+            } else {
+                window
+            };
             let mut kept = std::collections::VecDeque::new();
             let mut used = 0usize;
-            for grapheme in line.graphemes(true).rev() {
+            let mut used_bytes = 0usize;
+            for grapheme in window.graphemes(true).rev() {
                 let w = grapheme.width();
-                if used + w > budget {
+                if used + w > budget || used_bytes + grapheme.len() > byte_budget {
                     break;
                 }
                 used += w;
+                used_bytes += grapheme.len();
                 kept.push_front(grapheme);
+            }
+            if used == 0 {
+                // The window held only zero-width marks (one oversized
+                // grapheme reads as cut at the window edge): it renders as
+                // the ellipsis alone, so don't carry the dead bytes.
+                return Some('…'.to_string());
             }
             Some(format!("…{}", kept.into_iter().collect::<String>()))
         }
@@ -9936,55 +10537,42 @@ impl AppState {
             return;
         }
         let large = paste_should_collapse(text);
-        let cursor = self.composer_cursor_index();
-        self.insert_composer_text(text);
 
-        // Small "paste" that is really typed input: some terminals (bracketed
-        // paste over SSH/tmux, or fast IME bursts) deliver quick keystrokes as a
-        // Paste event. When that lands while a real paste is collapsed, treating
-        // the tiny fragment as another paste keeps `composer_pasted` set and the
-        // chip stays collapsed — the typed text is swallowed into the `[paste]`
-        // block (its char count ticks up) but never echoes. A fragment below the
-        // paste threshold is not a paste worth boxing: union it but CLEAR the
-        // paste flag so the composer re-opens inline and the text echoes.
-        if !large && self.composer_pasted {
-            if let Some(mut existing) = self.composer_paste_span.take() {
+        // Small paste events have the same presentation semantics as typing.
+        // This also covers terminals that report a quick typed/IME fragment as
+        // `Event::Paste`: keep a live paste span so the fragment can render
+        // beside a huge chip instead of disappearing inside its count.
+        if !large {
+            self.insert_composer_text(text);
+            return;
+        }
+
+        let cursor = self.composer_cursor_index();
+        self.composer.insert_str(cursor, text);
+        self.composer_cursor = Some(cursor + text.len());
+
+        // Record the pasted byte range; a second paste while collapsed unions
+        // with the existing span (the chip presents them as one block), shifting
+        // it when the insertion landed before/inside it.
+        let inserted = cursor..cursor + text.len();
+        let span = match self
+            .composer_paste_span
+            .take()
+            .filter(|_| self.composer_pasted)
+        {
+            Some(mut existing) => {
                 if cursor <= existing.start {
                     existing.start += text.len();
                     existing.end += text.len();
                 } else if cursor < existing.end {
                     existing.end += text.len();
                 }
-                self.composer_paste_span = Some(existing);
+                existing.start.min(inserted.start)..existing.end.max(inserted.end)
             }
-            self.composer_pasted = false;
-            return;
-        }
-
-        if large {
-            // Record the pasted byte range; a second paste while collapsed
-            // unions with the existing span (the chip presents them as one
-            // block), shifting it when the insertion landed before/inside it.
-            let inserted = cursor..cursor + text.len();
-            let span = match self
-                .composer_paste_span
-                .take()
-                .filter(|_| self.composer_pasted)
-            {
-                Some(mut existing) => {
-                    if cursor <= existing.start {
-                        existing.start += text.len();
-                        existing.end += text.len();
-                    } else if cursor < existing.end {
-                        existing.end += text.len();
-                    }
-                    existing.start.min(inserted.start)..existing.end.max(inserted.end)
-                }
-                None => inserted,
-            };
-            self.composer_paste_span = Some(span);
-            self.composer_pasted = true;
-        }
+            None => inserted,
+        };
+        self.composer_paste_span = Some(span);
+        self.composer_pasted = true;
     }
 
     pub fn composer_cursor_index(&self) -> usize {
@@ -9995,19 +10583,48 @@ impl AppState {
         if text.is_empty() {
             return;
         }
-        let cursor = self.composer_cursor_index();
+
+        let mut cursor = self.composer_cursor_index();
+        let collapsed = composer_should_collapse(&self.composer, self.composer_pasted);
+        let mut paste_span = self.composer_paste_span.take().filter(|span| {
+            span.start < span.end
+                && span.end <= self.composer.len()
+                && self.composer.is_char_boundary(span.start)
+                && self.composer.is_char_boundary(span.end)
+                && paste_should_collapse(&self.composer[span.clone()])
+        });
+
+        // A caret inside an atomic chip is rendered at the chip's end. Insert
+        // there as well, so the new text is visible after the chip rather than
+        // silently becoming part of its hidden byte range. If the paste is
+        // currently inline, an edit inside it intentionally drops the span.
+        if let Some(span) = paste_span.as_ref()
+            && cursor > span.start
+            && cursor < span.end
+        {
+            if collapsed {
+                cursor = span.end;
+            } else {
+                paste_span = None;
+            }
+        }
+
         self.composer.insert_str(cursor, text);
         self.composer_cursor = Some(cursor + text.len());
+        self.composer_pasted = false;
+
+        if let Some(span) = paste_span.as_mut()
+            && cursor <= span.start
+        {
+            span.start += text.len();
+            span.end += text.len();
+        }
+        self.composer_paste_span = paste_span;
     }
 
     pub fn insert_composer_char(&mut self, ch: char) {
-        // Typing edits the composer → it's no longer an unedited paste; show it
-        // inline (editable) rather than a collapsed `[paste]` block.
-        self.composer_pasted = false;
-        self.composer_paste_span = None;
-        let cursor = self.composer_cursor_index();
-        self.composer.insert(cursor, ch);
-        self.composer_cursor = Some(cursor + ch.len_utf8());
+        let mut encoded = [0; 4];
+        self.insert_composer_text(ch.encode_utf8(&mut encoded));
     }
 
     /// Atomic collapsed-paste delete (#380/#382/#383): when the composer is
@@ -10493,6 +11110,15 @@ fn paste_should_collapse(text: &str) -> bool {
         || text.lines().count().max(1) >= PASTE_COLLAPSE_LINE_THRESHOLD
 }
 
+fn composer_should_collapse(text: &str, from_paste: bool) -> bool {
+    if from_paste {
+        paste_should_collapse(text)
+    } else {
+        text.lines().count().max(1) >= TYPED_COLLAPSE_LINE_THRESHOLD
+            || text.chars().count() >= TYPED_COLLAPSE_CHAR_THRESHOLD
+    }
+}
+
 fn composer_presentation_for_text(
     text: &str,
     from_paste: bool,
@@ -10505,19 +11131,11 @@ fn composer_presentation_for_text(
         return ComposerPresentation::Empty;
     }
 
-    let char_count = text.chars().count();
-    let line_count = text.lines().count().max(1);
     // Pastes collapse aggressively; anything else only when huge (typed input is
     // never collapsed at the low paste thresholds). Note this decision is made
     // over the WHOLE draft — narrowing the chip below never changes WHETHER the
     // composer collapses, only which bytes the chip stands for.
-    let should_collapse = if from_paste {
-        paste_should_collapse(text)
-    } else {
-        line_count >= TYPED_COLLAPSE_LINE_THRESHOLD || char_count >= TYPED_COLLAPSE_CHAR_THRESHOLD
-    };
-
-    if !should_collapse {
+    if !composer_should_collapse(text, from_paste) {
         return ComposerPresentation::Inline(text.to_string());
     }
 
@@ -11560,6 +12178,219 @@ mod tests {
         assert_eq!(state.transcript_scroll, 8);
     }
 
+    /// P2-19: at the hydration-queue cap, overflow must never evict a
+    /// `session/open` — the local tab switch pushes it to the FRONT so it
+    /// precedes the restored staged `turn/start` (the unscoped-affinity
+    /// ordering the scoped-open barrier exists to prevent). Evicting it lets
+    /// the submit go out with no preceding open. The oldest NON-open entry is
+    /// evicted instead.
+    /// Two local switches inside one input batch (key auto-repeat in the
+    /// sessions pane) used to leave `[Open(C), Open(B)]` at the queue front:
+    /// the transport then opened C, then B, and the server's final affinity
+    /// (and the reconnect target) ended on B while the UI showed C. Only the
+    /// LATEST local open may remain, at the front, and the cap still holds.
+    #[test]
+    fn rapid_local_switches_queue_only_the_latest_session_open_first() {
+        use octos_core::ui_protocol::SessionOpenParams;
+        let open = |id: &str| {
+            AppUiCommand::OpenSession(SessionOpenParams {
+                client_commands: None,
+                session_id: SessionKey(id.into()),
+                topic: None,
+                profile_id: None,
+                cwd: None,
+                sandbox: None,
+                after: None,
+                session_ref: None,
+            })
+        };
+        let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
+        for _ in 0..16 {
+            state.enqueue_autonomy_hydration(AppUiCommand::ListSessions(SessionListParams {
+                profile_id: None,
+                cwd: None,
+                cursor: None,
+                limit: None,
+                workspace_id: None,
+            }));
+        }
+        state.enqueue_local_session_open_front(open("local:b"));
+        state.enqueue_local_session_open_front(open("local:c"));
+
+        let opens = state
+            .pending_autonomy_hydration
+            .iter()
+            .filter_map(|command| match command {
+                AppUiCommand::OpenSession(params) => Some(params.session_id.0.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            opens,
+            vec!["local:c".to_string()],
+            "only the latest switch survives"
+        );
+        assert!(
+            matches!(
+                state.pending_autonomy_hydration.front(),
+                Some(AppUiCommand::OpenSession(params)) if params.session_id.0 == "local:c"
+            ),
+            "the latest open leads the queue"
+        );
+        assert!(
+            state.pending_autonomy_hydration.len() <= 16,
+            "the local-open path must respect the queue cap, got {}",
+            state.pending_autonomy_hydration.len()
+        );
+    }
+
+    #[test]
+    fn hydration_queue_overflow_never_evicts_a_session_open() {
+        use octos_core::ui_protocol::SessionOpenParams;
+        let session_id = SessionKey("local:switch".into());
+        let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
+        for _ in 0..15 {
+            state.enqueue_autonomy_hydration(AppUiCommand::ListSessions(SessionListParams {
+                profile_id: None,
+                cwd: None,
+                cursor: None,
+                limit: None,
+                workspace_id: None,
+            }));
+        }
+        state
+            .pending_autonomy_hydration
+            .push_front(AppUiCommand::OpenSession(SessionOpenParams {
+                client_commands: None,
+                session_id: session_id.clone(),
+                topic: None,
+                profile_id: None,
+                cwd: None,
+                sandbox: None,
+                after: None,
+                session_ref: None,
+            }));
+        assert_eq!(
+            state.pending_autonomy_hydration.len(),
+            16,
+            "precondition: the queue sits exactly at its cap"
+        );
+
+        state.enqueue_autonomy_hydration(AppUiCommand::SubmitPrompt(TurnStartParams {
+            origin: None,
+            tool_context: None,
+            session_id: session_id.clone(),
+            turn_id: TurnId::new(),
+            input: vec![InputItem::Text {
+                text: "continue".into(),
+            }],
+            media: Vec::new(),
+            topic: None,
+            rewrite_for: None,
+            reasoning_effort: None,
+            live_video: false,
+        }));
+
+        assert!(
+            matches!(
+                state.pending_autonomy_hydration.front(),
+                Some(AppUiCommand::OpenSession(params)) if params.session_id == session_id
+            ),
+            "the tab-switch open must survive at the front, got {:?}",
+            state.pending_autonomy_hydration.front()
+        );
+        assert!(
+            matches!(
+                state.pending_autonomy_hydration.back(),
+                Some(AppUiCommand::SubmitPrompt(_))
+            ),
+            "the staged submit queues BEHIND the open"
+        );
+        assert_eq!(
+            state.pending_autonomy_hydration.len(),
+            16,
+            "still bounded: the oldest non-open entry was evicted"
+        );
+    }
+
+    /// When every queued entry is a `session/open`, the incoming command is
+    /// dropped — and the drop surfaced in the status line — rather than any
+    /// open being evicted.
+    #[test]
+    fn hydration_queue_full_of_opens_drops_the_incoming_command_and_reports_it() {
+        use octos_core::ui_protocol::SessionOpenParams;
+        let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
+        for index in 0..16 {
+            state.enqueue_autonomy_hydration(AppUiCommand::OpenSession(SessionOpenParams {
+                client_commands: None,
+                session_id: SessionKey(format!("local:{index}")),
+                topic: None,
+                profile_id: None,
+                cwd: None,
+                sandbox: None,
+                after: None,
+                session_ref: None,
+            }));
+        }
+        let dropped_session = SessionKey("local:dropped".into());
+        state.hydrate_in_flight.insert(dropped_session.clone());
+        let dropped = AppUiCommand::HydrateSession(SessionHydrateParams {
+            session_id: dropped_session.clone(),
+            after: None,
+            include: Vec::new(),
+        });
+        let method = dropped.method().to_string();
+
+        state.enqueue_autonomy_hydration(dropped);
+
+        assert!(!state.hydrate_in_flight.contains(&dropped_session));
+        assert_eq!(state.pending_autonomy_hydration.len(), 16);
+        assert!(
+            state
+                .pending_autonomy_hydration
+                .iter()
+                .all(|command| matches!(command, AppUiCommand::OpenSession(_))),
+            "no session/open may be evicted"
+        );
+        assert_eq!(
+            state.status,
+            t!("status.hydration_queue_full", method = method).into_owned(),
+            "the dropped command is surfaced"
+        );
+    }
+
+    #[test]
+    fn local_session_open_eviction_clears_hydrate_in_flight() {
+        use octos_core::ui_protocol::SessionOpenParams;
+        let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
+        for index in 0..16 {
+            let session_id = SessionKey(format!("local:{index}"));
+            state.hydrate_in_flight.insert(session_id.clone());
+            state.enqueue_autonomy_hydration(AppUiCommand::HydrateSession(SessionHydrateParams {
+                session_id,
+                after: None,
+                include: Vec::new(),
+            }));
+        }
+        state.enqueue_local_session_open_front(AppUiCommand::OpenSession(SessionOpenParams {
+            client_commands: None,
+            session_id: SessionKey("local:active".into()),
+            topic: None,
+            profile_id: None,
+            cwd: None,
+            sandbox: None,
+            after: None,
+            session_ref: None,
+        }));
+        assert_eq!(state.pending_autonomy_hydration.len(), 16);
+        assert!(
+            !state
+                .hydrate_in_flight
+                .contains(&SessionKey("local:15".into()))
+        );
+        assert_eq!(state.hydrate_in_flight.len(), 15);
+    }
+
     /// `completed_turns` grows on EVERY terminal for the life of the session;
     /// without a cap a long-running session retains every turn id ever seen.
     /// Mirror `finalized_by_switch`'s bounded FIFO: oldest ids evict first and
@@ -12497,7 +13328,13 @@ mod tests {
         // historical empty object `{}`, byte-identical to what old clients
         // sent, so an OLD server (no per-project session storage) still
         // deserializes it unchanged (`cwd: None` -> legacy global listing).
-        let params = SessionListParams { cwd: None };
+        let params = SessionListParams {
+            profile_id: None,
+            cwd: None,
+            cursor: None,
+            limit: None,
+            workspace_id: None,
+        };
         let wire = serde_json::to_value(&params).expect("SessionListParams serializes");
         assert_eq!(wire, serde_json::json!({}));
     }
@@ -12509,7 +13346,11 @@ mod tests {
         // `session.workspace_cwd.v1` feature) honors to scope the listing to
         // the project rooted at that path.
         let params = SessionListParams {
+            profile_id: None,
             cwd: Some("/tmp/project".into()),
+            cursor: None,
+            limit: None,
+            workspace_id: None,
         };
         let wire = serde_json::to_value(&params).expect("SessionListParams serializes");
         assert_eq!(wire, serde_json::json!({ "cwd": "/tmp/project" }));
@@ -12584,6 +13425,38 @@ mod tests {
         )
     }
 
+    /// A paste beyond the typed-content safety threshold remains collapsed
+    /// after editing, but newly typed text must render outside the paste chip.
+    #[test]
+    fn typed_text_after_huge_paste_stays_visible_outside_the_chip() {
+        let mut state = paste_test_state();
+        let block = (1..=40)
+            .map(|i| format!("pasted line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.insert_pasted_text(&block);
+
+        state.insert_composer_char('x');
+        state.insert_composer_char('y');
+
+        assert_eq!(state.composer, format!("{block}xy"));
+        assert_eq!(state.composer_paste_span, Some(0..block.len()));
+        let ComposerPresentation::Collapsed(collapse) = state.composer_presentation() else {
+            panic!("40 pasted lines should remain collapsed after typing");
+        };
+        assert_eq!(
+            &collapse.display[collapse.chip.end..],
+            "xy",
+            "typed text must echo after the collapsed paste chip"
+        );
+        assert_eq!(
+            collapse.summary,
+            format!("40 lines · {} chars", block.chars().count()),
+            "the chip count must continue to describe only the pasted text"
+        );
+        assert_eq!(collapse.cursor, collapse.display.len());
+    }
+
     /// A large paste followed by a SMALL paste event must not destroy the draft.
     ///
     /// `insert_pasted_text` clears `composer_pasted` for a small fragment (so a
@@ -12613,7 +13486,8 @@ mod tests {
             false,
         );
 
-        state.insert_composer_text("before ");
+        state.insert_composer_text("before  after");
+        state.composer_cursor = Some("before ".len());
         // 40 lines: above BOTH the paste thresholds and the 32-line typed one,
         // so it stays Collapsed even once `composer_pasted` is cleared.
         let block = (1..=40)
@@ -12621,7 +13495,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         state.insert_pasted_text(&block);
-        state.insert_composer_text(" after");
+        assert!(state.composer_pasted, "large paste sets the flag");
         assert!(state.composer_paste_span.is_some(), "span recorded");
 
         // A tiny fragment delivered as a Paste event (fast IME burst, or

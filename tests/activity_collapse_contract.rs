@@ -1,6 +1,9 @@
 //! Contract tests for settled activity-group collapse
 //! (`specs/task-activity-group-collapse.spec`).
 
+#[path = "support/olp_env.rs"]
+mod olp_env;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use octos_core::ui_protocol::TurnId;
 use octos_core::{Message, SessionKey};
@@ -159,6 +162,7 @@ fn scrollback_flush_keeps_children() {
         Palette::for_theme(ThemeName::default()),
         100,
         std::slice::from_ref(&coverage),
+        store.state.sessions[0].messages.len(),
     );
     let text: Vec<String> = lines
         .iter()

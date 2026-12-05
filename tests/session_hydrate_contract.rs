@@ -5,6 +5,9 @@
 //! the feature and method, and the result must replace durable chat
 //! state instead of being treated as a generic status ack.
 
+#[path = "support/olp_env.rs"]
+mod olp_env;
+
 use chrono::Utc;
 use octos_core::SessionKey;
 use octos_core::ui_protocol::{HydratedMessage, SessionHydrateResult, TurnId, UiCursor};
@@ -66,6 +69,8 @@ fn session_hydrate_result_replaces_durable_messages() {
     let session_id = SessionKey("coding:local:tui#coding".into());
     let turn_id = TurnId::new();
     let result = SessionHydrateResult {
+        replayed_projection_envelopes: None,
+        projection_thread_sequences: None,
         session_id: session_id.clone(),
         cursor: UiCursor {
             stream: "session".into(),
@@ -75,6 +80,9 @@ fn session_hydrate_result_replaces_durable_messages() {
         context_state: None,
         replayed_tool_envelopes: None,
         messages: Some(vec![HydratedMessage {
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            tool_name: None,
             seq: 1,
             role: "assistant".into(),
             content: "authoritative answer".into(),
@@ -92,6 +100,7 @@ fn session_hydrate_result_replaces_durable_messages() {
         pending_approvals: None,
         pending_questions: None,
         replayed_envelopes: None,
+        file_mutations: None,
     };
 
     store.apply_client_event(ClientEvent::SessionHydrate(result));

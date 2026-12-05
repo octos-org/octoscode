@@ -248,6 +248,7 @@ it by hand.
 
 | AppUI command | Wire method |
 |---|---|
+| `WorkspaceTeam` | `peer/team/list`, `peer/team/leader/set`, `peer/team/message` |
 | `PeerGather` | `peer/gather` |
 | `PeerPrepare` | `peer/prepare` |
 
@@ -339,6 +340,12 @@ This list is kept complete by `tests/docs_drift.rs`.
 |---|---|
 | `BackgroundActivity` | `background/activity` |
 
+### `judge/`
+
+| Notification | Wire method |
+|---|---|
+| `JudgeDecision` | `judge/decision` |
+
 ### `approval/`
 
 | Notification | Wire method |
@@ -387,6 +394,7 @@ This list is kept complete by `tests/docs_drift.rs`.
 | `ContextCompactionCompleted` | `context/compaction_completed` |
 | `ContextCompactionStarted` | `context/compaction_started` |
 | `ContextNormalizationReported` | `context/normalization_reported` |
+| `ContextStateReported` | `context/state_reported` (ignored; `context.state.v1` is not negotiated) |
 
 ### `message/`
 
@@ -429,6 +437,7 @@ This list is kept complete by `tests/docs_drift.rs`.
 
 | Notification | Wire method |
 |---|---|
+| `UserQuestionCancelled` | `user_question/cancelled` (ignored; the picker is already cleared when the asking turn ends) |
 | `UserQuestionRequested` | `user_question/requested` |
 
 ### `plan/`
@@ -472,6 +481,7 @@ This list is kept complete by `tests/docs_drift.rs`.
 | Notification | Wire method |
 |---|---|
 | `PeerStaged` | `peer/staged` |
+| `WorkspaceTeamUpdated` | `peer/team/updated` |
 
 ## Client Layers
 
@@ -489,8 +499,11 @@ added without a row here.
 | `src/cmd/install_method.rs` | 746 | Install-method detection for `octoscode update`/`doctor` (design §A.3). |
 | `src/cmd/mod.rs` | 273 | `octoscode` subcommands: `update` and `doctor` (design doc). |
 | `src/cmd/update.rs` | 606 | `octoscode update` — install-method-aware updater (design §A). |
+| `src/cmd/olp.rs` | 681 | `octoscode olp <组> <动作>` — the one entry point for the OctoLoop tools (docs/OLP_CLI.md); phase one runs the scripts bundled into the binary from a per-version directory. |
 | `src/cmd/olp_mcp.rs` | 20 | `octoscode olp-mcp-serve` entry — OUTER_LOOP_REVIEW #31 OLP-MCP server subcommand. |
 | `src/cmd/outer_duty.rs` | 98 | `octoscode outer-duty` entry — OUTER_LOOP_REVIEW #38 per-project duty lock (hold/check). |
+| `src/cmd/olp_runtime_watch.rs` | 1008 | `octoscode olp-runtime-watch` — observation-only runtime guard: bounded process probes, the target turn's ledger alerts, and a no-progress stall advisory, as NDJSON; never accepts a task. |
+| `src/cmd/olp_runtime_watch_ledger.rs` | 945 | Runtime-guard ledger reader — incremental, session/turn-scoped JSONL polling into whitelisted alerts (read-only; Unix-only); consumed by `olp_runtime_watch.rs`. |
 | `src/lib.rs` | 317 | Crate root — module declarations and the shared public surface. |
 | `src/main.rs` | 53 | Binary entry point: subcommand dispatch, then `event_loop::run`. |
 
@@ -501,7 +514,7 @@ added without a row here.
 | `src/client_event.rs` | 377 | Decoded RPC results and autonomy results, in the shape the store reduces. |
 | `src/event_loop.rs` | 7047 | Terminal raw mode, alternate screen, draw loop, keyboard dispatch, backend polling, send-error handling. |
 | `src/model.rs` | 11612 | `AppState`, the TUI view models, `AppUiCommand`, and the mapping from AppUI snapshots/tasks/messages into renderable state. |
-| `src/outer_duty.rs` | 358 | Outer-duty kernel lock: fs2 try_lock_exclusive, VACANT/HELD/ERROR, atomic 0600 metadata sidecar (#38). |
+| `src/outer_duty.rs` | 358 | Outer-duty kernel lock: fs2 try_lock_exclusive, VACANT/HELD/ERROR, atomic 0600 metadata sidecar (#38); death coupling via PDEATHSIG on Linux and a guardian process on macOS. |
 | `src/olp_mcp.rs` | 397 | OLP-MCP outer-loop server: newline JSON-RPC stdio, mailbox quota/timeout, board audit (#31). |
 | `src/store.rs` | 37021 | The AppUI reducer: snapshots, RPC results, notifications, local commands, approvals, diffs, task output and queued prompts folded into `AppState`. |
 
@@ -509,6 +522,8 @@ added without a row here.
 
 | File | Lines | Responsibility |
 |---|---:|---|
+| `src/shared_instance.rs` | 280 | Authenticated shared local WebSocket server discovery, startup locking and detached launch. |
+| `src/workspace_team.rs` | 160 | Workspace peer team wire types and the `/agents` member/coordinator picker. |
 | `src/backend_ensure.rs` | 1140 | Auto-provision the `octos` server backend so a fresh octoscode install |
 | `src/profiles.rs` | 544 | Phase 3 startup profile discovery. |
 | `src/transport.rs` | 10721 | `AppUiBackend`, the mock and protocol backends, WebSocket/stdio framing, auth, reconnect status and in-memory cursors. |
@@ -521,6 +536,7 @@ added without a row here.
 | `src/app/activity_nav.rs` | 558 | `activity_nav` — extracted from `app.rs` (#365 step 2). Items keep their |
 | `src/app/markdown_highlight.rs` | 516 | Style-only markdown highlighting for the composer draft. |
 | `src/app/render.rs` | 2172 | `render` — extracted from `app.rs` (#365 step 2). Items keep their |
+| `src/app/pinned_question.rs` | 165 | Latest submitted question header and read-only expansion for sticky scrolling. |
 | `src/app/tests.rs` | 12480 | Test module for [`crate::app`] (#365): moved out of `app.rs`, which was |
 | `src/app/transcript_build.rs` | 3615 | `transcript_build` — extracted from `app.rs` (#365 step 2). Items keep their |
 | `src/highlight.rs` | 172 | Fenced-code-block syntax highlighting for the transcript renderer |

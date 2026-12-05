@@ -318,6 +318,12 @@ pub enum LocalAction {
     /// else is a no-op. The menu stays open; the row updates when the
     /// mutation result refreshes the mirror.
     QuickLoopToggle(String),
+    /// Stage the session and loop captured by a delete row and open Yes/No
+    /// confirmation. No mutation is dispatched by this action.
+    RequestDeleteLoop(crate::model::LoopIdParams),
+    /// Confirmed deletion of the exact session and loop staged by the delete
+    /// row; the active session is deliberately not consulted for targeting.
+    ConfirmDeleteLoop(crate::model::LoopIdParams),
     Onboarding(OnboardingAction),
     Skills,
     McpConfig,
@@ -347,8 +353,8 @@ pub enum LocalAction {
     /// the runtime `AppState.vim_mode`; the composer resets to Insert.
     ToggleVimMode,
     /// Switch the wheel-scroll behavior at runtime (`/scrollmode` toggles,
-    /// `/scrollmode <native|pinned>` sets). Only flips the runtime
-    /// `AppState.pinned_scroll`; the launch config stays the default source.
+    /// `/scrollmode <sticky|native|pinned>` sets). Only changes the runtime
+    /// `AppState.scroll_mode`; the launch config stays the default source.
     SetScrollMode,
     SetSteerMidTurn,
     /// Copy the last assistant reply for the active session to the system
@@ -714,6 +720,8 @@ pub struct MenuContext<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub struct MenuAppSnapshot<'a> {
+    /// Capability-gated per-client identity for activation menu session opens.
+    pub workspace_launch_topic: Option<&'a str>,
     pub status: Option<&'a str>,
     pub target: Option<&'a str>,
     pub cwd: Option<&'a str>,
@@ -746,7 +754,7 @@ pub struct MenuAppSnapshot<'a> {
     pub background_task_count: usize,
     /// Current wheel-scroll mode, so the `/scrollmode` help entry can show
     /// which mode is active before the user toggles blindly.
-    pub pinned_scroll: bool,
+    pub scroll_mode: crate::cli::ScrollMode,
     /// Prior sessions fetched via `session/list`, mirrored from
     /// `AppState::resume_sessions` so the `/resume` picker (`resume_menu`) can
     /// render one row per session. Empty until the first fetch lands (the menu
@@ -770,6 +778,9 @@ pub struct MenuAppSnapshot<'a> {
     /// the live `used / max (pct%)` context-window usage. `None` until a token
     /// estimate is known for the session.
     pub context_window_usage: Option<(u64, u64)>,
+    /// Display-only cache epoch and semantic-boundary labels reported by OUP.
+    /// `None` for older servers, which keeps the diagnostic pane hidden.
+    pub context_cache_diagnostics: Option<&'a crate::model::ContextCacheDiagnostics>,
     /// Active-session sub-agent roster for the `/agents` picker (#323),
     /// mirrored from `AppState::active_session_agents`.
     pub agents: &'a [octos_core::ui_protocol::UiAgentRecord],
@@ -779,6 +790,8 @@ pub struct MenuAppSnapshot<'a> {
     /// The loop the per-loop action submenu is currently targeting (set by
     /// `LocalAction::OpenLoopActions`, cleared when the submenu closes).
     pub loop_actions_target: Option<&'a str>,
+    /// Exact session and loop staged for destructive delete confirmation.
+    pub pending_loop_delete: Option<&'a crate::model::LoopIdParams>,
     /// Wall-clock "now" in epoch ms, injected at snapshot build so menu
     /// builders can render countdowns while staying DETERMINISTIC under test
     /// (fixed value) — builders must omit time-relative segments when absent,
