@@ -44,6 +44,17 @@ jobs:
         with:
           shared-key: nightly-${{ matrix.platform }}
           save-if: false
+      # Same pinned agent-spec as ci.yml: the cfg(unix) evo-skeleton suites
+      # parse real specs through it; a missing binary fails the tests (the
+      # nightly run 47509978089 ENOENT). Windows compiles those suites to
+      # empty targets, so the install is skipped there.
+      - uses: actions/cache@v4
+        if: runner.os != 'Windows'
+        with:
+          path: ~/.cargo/bin/agent-spec
+          key: agent-spec-1.4.0
+      - if: runner.os != 'Windows'
+        run: command -v agent-spec >/dev/null 2>&1 || cargo install agent-spec --version 1.4.0 --locked
       - run: cargo test --all-targets --locked
       - run: cargo test --doc --locked
 
@@ -86,7 +97,7 @@ jobs:
       - name: Install tmux
         run: |
           sudo apt-get update
-          sudo apt-get install -y tmux
+          sudo apt-get install -y tmux ripgrep
       - name: Build the matched backend and client
         run: |
           cp octoscode/.cargo/config.toml.example octoscode/.cargo/config.toml
