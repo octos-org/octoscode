@@ -668,18 +668,18 @@ pub(super) fn cost_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
                         .disabled("OASP / prompt prefix cache efficiency"),
                     );
                 }
-                if oasp.cache_write_tokens > 0 {
+                if oasp.cache_write_tokens() > 0 {
                     items.push(usage_item(
                         "cost.oasp.cache_write",
                         "Cache Write Tokens".to_string(),
-                        Some(oasp.cache_write_tokens),
+                        Some(oasp.cache_write_tokens()),
                     ));
                 }
-                if oasp.reasoning_tokens > 0 {
+                if oasp.reasoning_tokens() > 0 {
                     items.push(usage_item(
                         "cost.oasp.reasoning",
                         "Reasoning Tokens".to_string(),
-                        Some(oasp.reasoning_tokens),
+                        Some(oasp.reasoning_tokens()),
                     ));
                 }
             }

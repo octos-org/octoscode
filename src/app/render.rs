@@ -4,13 +4,17 @@
 use super::*;
 
 pub fn render(frame: &mut impl FrameLike, app: &AppState, palette: Palette) {
-    if app.swarm_cockpit.active {
-        crate::swarm_cockpit::render_swarm_cockpit_overlay(frame, app, palette);
-        return;
-    }
-    if app.artifact_picker.active {
-        crate::artifacts_view::render_artifact_picker_overlay(frame, app, palette);
-        return;
+    let pending_decision_visible = app.approval.as_ref().is_some_and(|a| a.visible)
+        || app.user_question.as_ref().is_some_and(|q| q.visible);
+    if !pending_decision_visible {
+        if app.swarm_cockpit.active {
+            crate::swarm_cockpit::render_swarm_cockpit_overlay(frame, app, palette);
+            return;
+        }
+        if app.artifact_picker.active {
+            crate::artifacts_view::render_artifact_picker_overlay(frame, app, palette);
+            return;
+        }
     }
     if pinned_question::detail_visible(app) {
         pinned_question::render_detail(frame, app, palette);

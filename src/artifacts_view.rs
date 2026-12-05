@@ -88,6 +88,26 @@ impl ArtifactPickerState {
     pub fn is_reviewed(&self, key: &str) -> bool {
         self.reviewed_keys.contains(key)
     }
+
+    /// Reload cached body text for a file-backed artifact after `$EDITOR` exits,
+    /// resetting preview scroll and reconciling review status if contents changed.
+    pub fn reload_edited_path(&mut self, path: &Path) -> bool {
+        let Ok(updated) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let mut reloaded = false;
+        for entry in &mut self.entries {
+            if entry.file_path.as_deref() == Some(path) {
+                if entry.body != updated {
+                    entry.body = updated.clone();
+                    self.preview_scroll = 0;
+                    self.reviewed_keys.insert(entry.key.clone());
+                }
+                reloaded = true;
+            }
+        }
+        reloaded
+    }
 }
 
 /// Gather artifacts from session state, active artifact detail, and local

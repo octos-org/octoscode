@@ -393,6 +393,19 @@ pub fn schedule_action_to_command(
     }
 }
 
+/// Validate a `session/goal/operator_transition` action against the pinned
+/// `octos` backend's accepted operator vocabulary (`reopen` | `archive`).
+pub fn validate_goal_operator_action(action: &str) -> Result<&'static str, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "reopen" => Ok("reopen"),
+        "archive" => Ok("archive"),
+        other => Err(format!(
+            "unsupported operator transition `{other}`: backend accepts `reopen` or `archive` \
+             (use `/goal pause`, `/goal resume`, or `/goal stop` for active goal lifecycle)"
+        )),
+    }
+}
+
 /// Build a typed `session/goal/operator_transition` command.
 pub fn build_goal_operator_transition(
     session_id: SessionKey,

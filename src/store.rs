@@ -1257,6 +1257,18 @@ impl Store {
             self.state.status = "No active session to dispatch swarm tasks.".into();
             return SlashDispatchOutcome::Rejected;
         };
+        if !self.require_mutating_appui_method(crate::model::APPUI_METHOD_PEER_PREPARE) {
+            return SlashDispatchOutcome::Rejected;
+        }
+        if self
+            .state
+            .pending_peer_prepare
+            .as_ref()
+            .is_some_and(|p| p.created.elapsed() < crate::model::PEER_PREPARE_TTL)
+        {
+            self.state.status = "A peer/swarm preparation is already in flight.".into();
+            return SlashDispatchOutcome::Rejected;
+        }
         let brief = shards
             .iter()
             .enumerate()
@@ -1264,6 +1276,11 @@ impl Store {
             .collect::<Vec<_>>()
             .join("\n");
         let profile_id = self.active_session_profile_id();
+        self.state.pending_peer_prepare = Some(crate::model::PendingPeerPrepare {
+            brief: brief.clone(),
+            go: false,
+            created: std::time::Instant::now(),
+        });
         self.state.status = format!("Preparing {} swarm worker(s)…", shards.len());
         SlashDispatchOutcome::accepted(Some(AppUiCommand::PeerPrepare(
             crate::model::PeerPrepareParams {
@@ -1374,10 +1391,18 @@ impl Store {
             return SlashDispatchOutcome::Rejected;
         }
         let mut parts = args.splitn(2, char::is_whitespace);
-        let Some(action) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(raw_action) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
             self.state.status =
-                "Usage: /goal operator <pause|resume|complete|cancel> [reason]".into();
+                "Usage: /goal operator <reopen|archive> [reason] (use /goal pause|resume|stop for active lifecycle)"
+                    .into();
             return SlashDispatchOutcome::Rejected;
+        };
+        let action = match crate::workflows::validate_goal_operator_action(raw_action) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.state.status = err;
+                return SlashDispatchOutcome::Rejected;
+            }
         };
         let reason = parts.next().unwrap_or("");
         let goal_id = self
@@ -8134,6 +8159,8 @@ impl Store {
     /// A decision taking keyboard focus must also enter the visible pane.
     fn reveal_pending_decision(&mut self) {
         self.state.diff_preview.expanded = false;
+        self.state.swarm_cockpit.close();
+        self.state.artifact_picker.close();
         if self.state.scroll_mode == crate::cli::ScrollMode::Sticky {
             self.state.scroll_transcript_to_latest();
         }
@@ -9473,6 +9500,46 @@ impl Store {
                 } else {
                     "gateway idle"
                 };
+                let mut lines = Vec::new();
+                if let Some(arr) = result.jobs.as_array() {
+                    for job in arr {
+                        let id = job.get("id").and_then(Value::as_str).unwrap_or("?");
+                        let enabled = job.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let sched = job
+                            .get("schedule")
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "?".into());
+                        let msg = job
+                            .get("message")
+                            .or_else(|| job.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        lines.push(format!(
+                            "- `{id}` [{}] {sched} — {msg}",
+                            if enabled { "enabled" } else { "paused" }
+                        ));
+                    }
+                }
+                let body = if lines.is_empty() {
+                    "No scheduled cron jobs configured.\nUse `/schedule cron \"*/5 * * * *\" <prompt>` to add one."
+                        .to_string()
+                } else {
+                    lines.join("\n")
+                };
+                self.state.artifact_detail = crate::model::ArtifactDetailState {
+                    active: true,
+                    title: format!("Scheduled Jobs ({})", result.count),
+                    subtitle: format!(
+                        "{gw}{}",
+                        if result.truncated {
+                            " · truncated"
+                        } else {
+                            ""
+                        }
+                    ),
+                    content: body,
+                    scroll: 0,
+                };
                 self.state.status = format!(
                     "Scheduled jobs: {} ({gw}{})",
                     result.count,
@@ -9486,7 +9553,32 @@ impl Store {
             }
             ClientEvent::MonitorList(monitors) => {
                 let count = monitors.len();
+                let mut lines = Vec::new();
+                for m in &monitors {
+                    let interval = m
+                        .interval_seconds
+                        .map(|s| format!(" every {s}s"))
+                        .unwrap_or_default();
+                    let cmd = m.argv.join(" ");
+                    lines.push(format!(
+                        "- `{}` ({}) [{}] {}{interval} — `{cmd}`",
+                        m.monitor_id, m.name, m.status, m.mode
+                    ));
+                }
+                let body = if lines.is_empty() {
+                    "No active zero-token monitors.\nUse `/schedule watch <name> -- <cmd args...>` to create one."
+                        .to_string()
+                } else {
+                    lines.join("\n")
+                };
                 self.state.monitors = monitors;
+                self.state.artifact_detail = crate::model::ArtifactDetailState {
+                    active: true,
+                    title: format!("Active Monitors ({count})"),
+                    subtitle: "Zero-token process/file watchers".into(),
+                    content: body,
+                    scroll: 0,
+                };
                 self.state.status = format!("Active monitors: {count}");
                 None
             }
@@ -15483,13 +15575,6 @@ impl Store {
     }
 
     fn commit_live_reply(&mut self, event: TurnCompletedEvent) -> Option<AppUiCommand> {
-        if let Some(ref usage) = event.token_usage {
-            self.state
-                .oasp_telemetry
-                .entry(event.session_id.clone())
-                .or_default()
-                .record_envelope_usage(usage);
-        }
         self.state.pre_token_turns.remove(&event.session_id);
         self.discard_whitespace_only_native_segment(&event.session_id, &event.turn_id);
         self.state
@@ -15591,6 +15676,13 @@ impl Store {
         // finalized-by-switch early return so it always records.
         self.state
             .mark_turn_completed(&event.session_id, &event.turn_id);
+        if let Some(ref usage) = event.token_usage {
+            self.state
+                .oasp_telemetry
+                .entry(event.session_id.clone())
+                .or_default()
+                .record_turn_usage(&event.turn_id, usage);
+        }
         // Consume the per-turn clock unconditionally (even on the early return
         // below) so a finished turn never leaves a stale start behind.
         let per_turn_elapsed = self

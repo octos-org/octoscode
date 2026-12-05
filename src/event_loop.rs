@@ -1206,7 +1206,11 @@ where
     terminal.invalidate_viewport();
     let _ = terminal.clear();
 
+    let reloaded = store.state.artifact_picker.reload_edited_path(path);
     store.state.status = match open_result {
+        Ok(status) if status.success() && reloaded => {
+            format!("Reloaded edited artifact {}", path.display())
+        }
         Ok(status) if status.success() => format!("Closed editor for {}", path.display()),
         Ok(status) => format!("Editor exited with {status} for {}", path.display()),
         Err(err) => format!("Artifact editor failed: {err}"),
@@ -2450,18 +2454,6 @@ fn handle_agent_peek_key(store: &mut Store, key: KeyEvent) -> KeyAction {
 }
 
 fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
-    if store.state.swarm_cockpit.active {
-        return handle_swarm_cockpit_key(store, key);
-    }
-
-    if store.state.artifact_picker.active {
-        return handle_artifact_picker_key(store, key);
-    }
-
-    if store.state.activity_navigator.active {
-        return handle_activity_navigator_key(store, key);
-    }
-
     if store
         .state
         .approval
@@ -2478,6 +2470,18 @@ fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         .is_some_and(|picker| picker.visible)
     {
         return handle_user_question_key(store, key);
+    }
+
+    if store.state.swarm_cockpit.active {
+        return handle_swarm_cockpit_key(store, key);
+    }
+
+    if store.state.artifact_picker.active {
+        return handle_artifact_picker_key(store, key);
+    }
+
+    if store.state.activity_navigator.active {
+        return handle_activity_navigator_key(store, key);
     }
 
     if store.state.task_output.active {
@@ -3808,9 +3812,13 @@ fn handle_swarm_cockpit_key(store: &mut Store, key: KeyEvent) -> KeyAction {
             }
             KeyCode::Enter => {
                 let text = store.state.swarm_cockpit.steer_input.trim().to_string();
-                store.state.swarm_cockpit.steering = false;
-                store.state.swarm_cockpit.steer_input.clear();
                 if text.is_empty() {
+                    store.state.swarm_cockpit.steering = false;
+                    return KeyAction::Continue;
+                }
+                if store.state.readonly {
+                    store.state.status =
+                        "Read-only mode: steering is disabled (input preserved).".into();
                     return KeyAction::Continue;
                 }
                 let workers = collect_swarm_workers(&store.state);
@@ -3822,25 +3830,19 @@ fn handle_swarm_cockpit_key(store: &mut Store, key: KeyEvent) -> KeyAction {
                         .min(workers.len().saturating_sub(1)),
                 );
                 let active_sid = store.active_session().map(|s| s.id.clone());
-                let recipient = selected
-                    .map(|w| w.label.clone())
-                    .unwrap_or_else(|| "all".into());
-                store
-                    .state
-                    .swarm_cockpit
-                    .push_board_message(SwarmBoardMessage {
-                        sender: "operator".into(),
-                        recipient: recipient.clone(),
-                        body: text.clone(),
-                        kind: "steer".into(),
-                    });
-                if store.state.readonly {
-                    store.state.status =
-                        "Read-only mode: steer message logged locally only.".into();
-                    return KeyAction::Continue;
-                }
                 if store.state.swarm_cockpit.tab == SwarmCockpitTab::Board {
                     if let Some(sid) = active_sid {
+                        store.state.swarm_cockpit.steering = false;
+                        store.state.swarm_cockpit.steer_input.clear();
+                        store
+                            .state
+                            .swarm_cockpit
+                            .push_board_message(SwarmBoardMessage {
+                                sender: "operator".into(),
+                                recipient: "all".into(),
+                                body: text.clone(),
+                                kind: "broadcast".into(),
+                            });
                         store.state.status = "Broadcasting message to workspace team…".into();
                         return KeyAction::send(AppUiCommand::WorkspaceTeam(
                             crate::workspace_team::Command::Message {
@@ -3852,22 +3854,55 @@ fn handle_swarm_cockpit_key(store: &mut Store, key: KeyEvent) -> KeyAction {
                             },
                         ));
                     }
+                    store.state.status = "No active session to broadcast to.".into();
                 } else if let Some(worker) = selected {
-                    store.state.status = format!("Steering worker `{}`…", worker.label);
-                    return KeyAction::send(AppUiCommand::SubmitPrompt(
-                        octos_ui_protocol::ui_protocol::TurnStartParams {
-                            origin: None,
-                            tool_context: None,
+                    let expected_turn_id = store
+                        .state
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == worker.session_id)
+                        .and_then(|s| s.live_reply.as_ref().map(|r| r.turn_id.clone()));
+                    let cmd = if worker.is_live {
+                        AppUiCommand::TurnSteer(crate::model::TurnSteerParams {
                             session_id: worker.session_id.clone(),
-                            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
-                            input: vec![octos_ui_protocol::ui_protocol::InputItem::Text { text }],
-                            media: Vec::new(),
-                            topic: None,
-                            rewrite_for: None,
-                            reasoning_effort: None,
-                            live_video: false,
-                        },
-                    ));
+                            expected_turn_id,
+                            input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
+                                text: text.clone(),
+                            }],
+                        })
+                    } else {
+                        AppUiCommand::SubmitPrompt(
+                            octos_ui_protocol::ui_protocol::TurnStartParams {
+                                origin: None,
+                                tool_context: None,
+                                session_id: worker.session_id.clone(),
+                                turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+                                input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
+                                    text: text.clone(),
+                                }],
+                                media: Vec::new(),
+                                topic: None,
+                                rewrite_for: None,
+                                reasoning_effort: None,
+                                live_video: false,
+                            },
+                        )
+                    };
+                    store.state.swarm_cockpit.steering = false;
+                    store.state.swarm_cockpit.steer_input.clear();
+                    store
+                        .state
+                        .swarm_cockpit
+                        .push_board_message(SwarmBoardMessage {
+                            sender: "operator".into(),
+                            recipient: worker.label.clone(),
+                            body: text,
+                            kind: if worker.is_live { "steer" } else { "prompt" }.into(),
+                        });
+                    store.state.status = format!("Steering worker `{}`…", worker.label);
+                    return KeyAction::send(cmd);
+                } else {
+                    store.state.status = "No worker selected to steer (input preserved).".into();
                 }
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -4005,35 +4040,48 @@ fn handle_swarm_cockpit_key(store: &mut Store, key: KeyEvent) -> KeyAction {
                     .swarm_cockpit
                     .selected_worker
                     .min(workers.len().saturating_sub(1)),
-            ) && let Some(ref approval) = store.state.approval
-                && approval.session_id == worker.session_id
-            {
+            ) {
                 let approve = ch == 'y';
-                let cmd = AppUiCommand::RespondApproval(
-                    octos_ui_protocol::ui_protocol::ApprovalRespondParams {
-                        session_id: approval.session_id.clone(),
-                        approval_id: approval.approval_id.clone(),
-                        decision: if approve {
-                            octos_ui_protocol::ui_protocol::ApprovalDecision::Approve
-                        } else {
-                            octos_ui_protocol::ui_protocol::ApprovalDecision::Deny
-                        },
-                        approval_scope: None,
-                        client_note: Some(if approve {
-                            "approved in Swarm Cockpit".into()
-                        } else {
-                            "denied in Swarm Cockpit".into()
-                        }),
-                        notification_event_id: None,
-                    },
-                );
-                store.state.approval = None;
-                store.state.status = if approve {
-                    format!("Approved pending request for `{}`", worker.label)
+                let modal_action = if approve {
+                    crate::model::ApprovalModalAction::ApproveRequest
                 } else {
-                    format!("Denied pending request for `{}`", worker.label)
+                    crate::model::ApprovalModalAction::DenyRequest
                 };
-                return KeyAction::send(cmd);
+                if store
+                    .state
+                    .pending_session_approvals
+                    .contains_key(&worker.session_id)
+                {
+                    if let Some(cmd) =
+                        store.respond_peer_approval_command(&worker.session_id, modal_action)
+                    {
+                        return KeyAction::send(cmd);
+                    }
+                } else if let Some(ref approval) = store.state.approval
+                    && approval.session_id == worker.session_id
+                {
+                    let cmd = AppUiCommand::RespondApproval(
+                        octos_ui_protocol::ui_protocol::ApprovalRespondParams {
+                            session_id: approval.session_id.clone(),
+                            approval_id: approval.approval_id.clone(),
+                            decision: modal_action.decision(),
+                            approval_scope: Some(modal_action.approval_scope().into()),
+                            client_note: Some(if approve {
+                                "approved in Swarm Cockpit".into()
+                            } else {
+                                "denied in Swarm Cockpit".into()
+                            }),
+                            notification_event_id: None,
+                        },
+                    );
+                    store.state.approval = None;
+                    store.state.status = if approve {
+                        format!("Approved pending request for `{}`", worker.label)
+                    } else {
+                        format!("Denied pending request for `{}`", worker.label)
+                    };
+                    return KeyAction::send(cmd);
+                }
             }
         }
         KeyCode::Char('d') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
@@ -10994,7 +11042,7 @@ done
         ));
         store
             .state
-            .set_composer_text("/goal operator pause operator check-in");
+            .set_composer_text("/goal operator reopen operator re-opened");
         assert!(matches!(
             store.compose_command(),
             Some(AppUiCommand::GoalOperatorTransition(_))
@@ -11097,5 +11145,157 @@ done
         assert!(store.state.artifact_picker.pending_open_in_editor.is_some());
         let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!store.state.artifact_picker.active);
+    }
+
+    #[test]
+    fn m5_codex_remediation_swarm_prepare_steer_bg_approval_precedence_schedule_and_reload() {
+        let mut backend = crate::transport::MockAppUiBackend::default();
+        let snapshot = backend.bootstrap().unwrap();
+        let mut store = Store::from_snapshot(snapshot);
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [
+                crate::model::APPUI_METHOD_PEER_PREPARE,
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_GET,
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION,
+            ],
+            [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
+        ));
+
+        // 1. `/swarm shard1 | shard2` MUST populate `pending_peer_prepare` so workers start!
+        store
+            .state
+            .set_composer_text("/swarm audit auth | fix tests");
+        let prep_cmd = store.compose_command();
+        assert!(matches!(prep_cmd, Some(AppUiCommand::PeerPrepare(_))));
+        assert!(
+            store.state.pending_peer_prepare.is_some(),
+            "/swarm must register pending_peer_prepare"
+        );
+
+        // 2. `/goal operator pause` is rejected (only reopen | archive accepted by pinned backend).
+        store.state.set_composer_text("/goal operator pause nope");
+        assert!(store.compose_command().is_none());
+        assert!(store.state.status.contains("reopen"));
+
+        // 3. CronList and MonitorList populate readable `artifact_detail` view!
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::CronList(
+            octos_ui_protocol::ui_protocol::CronListResult {
+                folder_trigger_supported: false,
+                jobs: serde_json::json!([
+                    { "id": "job-42", "enabled": true, "schedule": "*/5 * * * *", "message": "check ci" }
+                ]),
+                count: 1,
+                gateway_running: true,
+                truncated: false,
+            },
+        ));
+        assert!(store.state.artifact_detail.active);
+        assert!(store.state.artifact_detail.content.contains("job-42"));
+        store.state.artifact_detail.close();
+
+        // 4. Background worker stashed approval shows in cockpit and answers via `y`!
+        let bg_sid = store.state.sessions[1].id.clone();
+        store.state.pending_session_approvals.insert(
+            bg_sid.clone(),
+            crate::model::ApprovalModalState {
+                session_id: bg_sid.clone(),
+                approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+                turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+                tool_name: "shell".into(),
+                title: "Run cargo test".into(),
+                body: "Background worker requests shell exec".into(),
+                approval_kind: None,
+                risk: None,
+                typed_details: None,
+                render_hints: None,
+                visible: true,
+            },
+        );
+        // Mark background worker as live-running to also test TurnSteer!
+        store.state.sessions[1].live_reply = Some(octos_ui_protocol::app_ui::AppUiLiveReply {
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+            text: "working...".into(),
+        });
+
+        store.open_swarm_cockpit();
+        let workers = crate::swarm_cockpit::collect_swarm_workers(&store.state);
+        assert!(
+            workers
+                .iter()
+                .any(|w| w.session_id == bg_sid && w.has_pending_decision),
+            "background stashed approval must appear on Swarm Cockpit worker row"
+        );
+        // Select background worker (index 1) and press `y` -> emits RespondApproval for bg_sid!
+        store.state.swarm_cockpit.selected_worker = 1;
+        let appr_act = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        assert!(
+            matches!(appr_act, KeyAction::Send(ref cmd) if matches!(cmd.as_ref(), AppUiCommand::RespondApproval(p) if p.session_id == bg_sid)),
+            "pressing y in cockpit must answer background worker's stashed approval"
+        );
+
+        // Press `s` on live-running worker -> must emit TurnSteer (not SubmitPrompt)!
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        );
+        for ch in "focus on auth".chars() {
+            let _ = handle_key(
+                &mut store,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            );
+        }
+        let steer_act = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(
+            matches!(steer_act, KeyAction::Send(ref cmd) if matches!(cmd.as_ref(), AppUiCommand::TurnSteer(p) if p.session_id == bg_sid)),
+            "steering a live-running worker must dispatch TurnSteer, not SubmitPrompt"
+        );
+
+        // 5. Incoming foreground decision takes precedence over open Swarm Cockpit!
+        store.state.approval = Some(crate::model::ApprovalModalState {
+            session_id: store.active_session().unwrap().id.clone(),
+            approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+            tool_name: "shell".into(),
+            title: "Foreground approval".into(),
+            body: "Urgent decision".into(),
+            approval_kind: None,
+            risk: None,
+            typed_details: None,
+            render_hints: None,
+            visible: true,
+        });
+        assert!(store.show_pending_approval());
+        assert!(
+            !store.state.swarm_cockpit.active,
+            "reveal_pending_decision must close Swarm Cockpit so decision is visible"
+        );
+
+        // 6. Artifact reload after external editor edit updates cached body in place!
+        let dir = tempfile::tempdir().unwrap();
+        let art_dir = dir.path().join(".octos/artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let file = art_dir.join("notes.md");
+        std::fs::write(&file, "before edit").unwrap();
+        store.state.workspace.root.clear();
+        store.state.launch_cwd = Some(dir.path().to_path_buf());
+        store.open_artifact_picker();
+        std::fs::write(&file, "after edit from $EDITOR").unwrap();
+        assert!(store.state.artifact_picker.reload_edited_path(&file));
+        assert!(
+            store
+                .state
+                .artifact_picker
+                .entries
+                .iter()
+                .any(|e| e.file_path.as_deref() == Some(file.as_path())
+                    && e.body == "after edit from $EDITOR")
+        );
     }
 }

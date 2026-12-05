@@ -166,7 +166,13 @@ pub fn collect_swarm_workers(app: &AppState) -> Vec<SwarmWorkerRow> {
                 || app
                     .user_question
                     .as_ref()
-                    .is_some_and(|q| q.session_id == member.session_id);
+                    .is_some_and(|q| q.session_id == member.session_id)
+                || app
+                    .pending_session_approvals
+                    .contains_key(&member.session_id)
+                || app
+                    .pending_session_questions
+                    .contains_key(&member.session_id);
             let _meta = app.peer_session_meta.get(&member.session_id);
             seen.insert(member.session_id.clone(), rows.len());
             rows.push(SwarmWorkerRow {
@@ -201,7 +207,9 @@ pub fn collect_swarm_workers(app: &AppState) -> Vec<SwarmWorkerRow> {
             || app
                 .user_question
                 .as_ref()
-                .is_some_and(|q| &q.session_id == sid);
+                .is_some_and(|q| &q.session_id == sid)
+            || app.pending_session_approvals.contains_key(sid)
+            || app.pending_session_questions.contains_key(sid);
         let status = if is_live {
             "running"
         } else if meta.finished_at.is_some() {
@@ -238,7 +246,9 @@ pub fn collect_swarm_workers(app: &AppState) -> Vec<SwarmWorkerRow> {
                 || app
                     .user_question
                     .as_ref()
-                    .is_some_and(|q| q.session_id == session.id);
+                    .is_some_and(|q| q.session_id == session.id)
+                || app.pending_session_approvals.contains_key(&session.id)
+                || app.pending_session_questions.contains_key(&session.id);
             rows.push(SwarmWorkerRow {
                 label: session.title.clone(),
                 session_id: session.id.clone(),

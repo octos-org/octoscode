@@ -8741,3 +8741,44 @@ fn ws_connect_in_flight_pauses_session_open_barrier_until_connected() {
         "freshly restarted barrier clock must not immediately expire"
     );
 }
+
+#[test]
+fn m5_transport_readonly_allows_schedule_lists_and_extracts_nested_cron_job_id() {
+    let sid = SessionKey::new("local", "ro");
+    assert!(ProtocolAppUiBackend::readonly_allows_command(
+        &AppUiCommand::CronList(octos_ui_protocol::ui_protocol::CronListParams {
+            session_id: Some(sid.clone()),
+        })
+    ));
+    assert!(ProtocolAppUiBackend::readonly_allows_command(
+        &AppUiCommand::MonitorList(octos_ui_protocol::autonomy_rpc::AutonomyListParams {
+            session_id: Some(sid),
+            profile_id: None,
+        })
+    ));
+    let mut exchange = ProtocolExchange::default();
+    exchange.pending_requests.insert(
+        "req-cron-1".into(),
+        PendingRequest {
+            method: methods::CRON_CREATE.to_string(),
+            select_session: None,
+            hydrate_session: None,
+            target_session: None,
+        },
+    );
+    let ev = exchange
+        .decode_rpc_text(
+            r#"{"jsonrpc":"2.0","id":"req-cron-1","result":{"job":{"id":"cron-nested-99"}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+    match ev {
+        ClientEvent::CronMutation { summary, .. } => {
+            assert!(
+                summary.contains("cron-nested-99"),
+                "expected nested job.id in summary, got `{summary}`"
+            );
+        }
+        other => panic!("expected CronMutation, got {other:?}"),
+    }
+}

@@ -2880,6 +2880,8 @@ impl ProtocolAppUiBackend {
                 | AppUiCommand::ProfileLlmFetchModels(_)
                 | AppUiCommand::ProfileSubProvidersList(_)
                 | AppUiCommand::SnapshotList(_)
+                | AppUiCommand::CronList(_)
+                | AppUiCommand::MonitorList(_)
                 // octos#1801 v2: `peer/gather` only reads brief/result files
                 // off the peer blackboard — readonly viewers may gather.
                 | AppUiCommand::PeerGather(_)
@@ -4858,7 +4860,9 @@ fn success_response_to_app_event(
         | methods::CRON_DELETE
         | methods::CRON_RUN_NOW) => {
             let job_id = result
-                .get("job_id")
+                .get("job")
+                .and_then(|job| job.get("id"))
+                .or_else(|| result.get("job_id"))
                 .or_else(|| result.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("ok");

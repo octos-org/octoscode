@@ -20,3 +20,4 @@
 - `artifacts_view::tests::artifact_picker_tracks_reviewed_status_and_discovers_workspace_files`
 - `local_probe::tests::discover_oasp_presets_includes_ws_and_http_candidates`
 - `event_loop::tests::m5_swarm_cockpit_artifacts_workflows_schedule_and_oasp_telemetry_end_to_end`
+- `event_loop::tests::m5_codex_remediation_swarm_prepare_steer_bg_approval_precedence_schedule_and_reload`
