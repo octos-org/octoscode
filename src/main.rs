@@ -47,6 +47,7 @@ fn install_terminal_restoring_panic_hook() {
         };
 
         let mut stdout = std::io::stdout();
+        octoscode::terminal_proto::pop_kitty_keyboard_if_active(&mut stdout);
         let _ = execute!(stdout, DisableMouseCapture);
         let _ = execute!(stdout, LeaveAlternateScreen);
         let _ = disable_raw_mode();

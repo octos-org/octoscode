@@ -3259,6 +3259,37 @@ fn side_by_side_chrome_cols(gutter: usize) -> usize {
 /// this cell has been padded to exact width, so measuring a raw `\t` would
 /// let the row grow four columns per tab at insert time, hard-wrap in native
 /// scrollback, and permanently misalign the old|new separator.
+fn fit_diff_cell_scrolled(content: &str, scroll_x: usize, cell: usize) -> String {
+    let content: std::borrow::Cow<'_, str> = if content.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(crate::insert_history::sanitize_span_content(content))
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    };
+    let content = content.as_ref();
+    if scroll_x == 0 {
+        return fit_diff_cell(content, cell);
+    }
+    let mut skipped = 0usize;
+    let mut panned = String::new();
+    for ch in content.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if skipped + cw <= scroll_x {
+            skipped += cw;
+            continue;
+        }
+        if skipped < scroll_x {
+            let overflow = (skipped + cw) - scroll_x;
+            for _ in 0..overflow {
+                panned.push(' ');
+            }
+            skipped += cw;
+            continue;
+        }
+        panned.push(ch);
+    }
+    fit_diff_cell(&panned, cell)
+}
+
 fn fit_diff_cell(content: &str, cell: usize) -> String {
     let content: std::borrow::Cow<'_, str> = if content.chars().any(char::is_control) {
         std::borrow::Cow::Owned(crate::insert_history::sanitize_span_content(content))

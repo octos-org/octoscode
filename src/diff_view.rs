@@ -90,7 +90,7 @@ pub fn slice_spans_horizontal(
     let mut col = 0usize;
     let mut emitted = 0usize;
 
-    for span in spans {
+    'spans: for span in spans {
         let mut piece = String::new();
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -111,7 +111,10 @@ pub fn slice_spans_horizontal(
                 continue;
             }
             if emitted + cw > max_cols {
-                break;
+                if !piece.is_empty() {
+                    out.push(Span::styled(piece, span.style));
+                }
+                break 'spans;
             }
             piece.push(ch);
             emitted += cw;
@@ -181,5 +184,15 @@ mod tests {
         let text: String = sliced.iter().map(|s| s.content.as_ref()).collect();
         // col 0='a', 1='b', 2..4='中' (straddles scroll=3 -> 1 space), 4..6='文', 6='c' -> " 文c"
         assert_eq!(text, " 文c");
+    }
+
+    #[test]
+    fn horizontal_slice_stops_all_spans_when_wide_glyph_does_not_fit() {
+        let spans = vec![Span::raw("xab中"), Span::raw(";")];
+        let sliced = slice_spans_horizontal(&spans, 1, 3);
+        let text: String = sliced.iter().map(|s| s.content.as_ref()).collect();
+        // 'a' (1) + 'b' (1) = 2 cols; '中' needs 2 cols (> 3) so traversal stops
+        // without leaking ';' from the following span.
+        assert_eq!(text, "ab");
     }
 }

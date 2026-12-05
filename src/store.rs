@@ -16924,7 +16924,7 @@ fn filter_menu_result_for_search(mut result: MenuBuildResult, query: &str) -> Me
                             item.action
                     {
                         let base = text.trim_end();
-                        *text = format!("{base}{suffix} ");
+                        *text = format!("{base}#{suffix} ");
                     }
                     scored.push((score, item));
                 }

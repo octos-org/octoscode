@@ -5080,8 +5080,12 @@ pub struct AppState {
     /// Sticky display-width column preserved across consecutive Up/Down
     /// vertical cursor motions inside multi-line composer drafts.
     pub composer_sticky_col: Option<usize>,
-    /// Bounded undo/redo stack for the composer buffer.
+    /// Bounded undo/redo stack for the active session's composer buffer.
     pub composer_undo: crate::composer::ComposerUndoStack,
+    /// Per-session stashed undo/redo stacks so switching sessions never leaks
+    /// undo history across drafts.
+    pub composer_undo_by_session:
+        std::collections::HashMap<SessionKey, crate::composer::ComposerUndoStack>,
     /// Bounded Emacs-style kill ring (`Ctrl+K`/`Ctrl+U`/`Ctrl+W`/`dd`).
     pub composer_kill_ring: crate::composer::ComposerKillRing,
     /// Active keymap configuration (loaded from `~/.config/octoscode/keymap.toml`).
@@ -7441,6 +7445,7 @@ impl AppState {
             composer_cursor: None,
             composer_sticky_col: None,
             composer_undo: crate::composer::ComposerUndoStack::default(),
+            composer_undo_by_session: std::collections::HashMap::new(),
             composer_kill_ring: crate::composer::ComposerKillRing::default(),
             keymap: crate::keymap_config::KeymapConfig::default(),
             leader_pending_since: None,
@@ -8453,6 +8458,7 @@ impl AppState {
         }
         self.composer_drafts
             .retain(|draft| &draft.session_id != session_id);
+        self.composer_undo_by_session.remove(session_id);
         self.pending_messages_by_session.remove(session_id);
         self.staged_submit_in_flight.remove(session_id);
         self.optimistic_user_messages
@@ -10895,6 +10901,9 @@ impl AppState {
             return;
         };
         let text = self.composer.clone();
+        let undo_stack = std::mem::take(&mut self.composer_undo);
+        self.composer_undo_by_session
+            .insert(session_id.clone(), undo_stack);
         if let Some(draft) = self
             .composer_drafts
             .iter_mut()
@@ -10912,9 +10921,11 @@ impl AppState {
         // A restored draft is editable text, not a fresh paste — render it inline.
         self.composer_pasted = false;
         self.composer_paste_span = None;
+        self.composer_sticky_col = None;
         let Some(session_id) = self.active_session().map(|session| session.id.clone()) else {
             self.composer.clear();
             self.composer_cursor = None;
+            self.composer_undo.clear();
             return;
         };
         self.composer = self
@@ -10922,6 +10933,10 @@ impl AppState {
             .iter()
             .find(|draft| draft.session_id == session_id)
             .map(|draft| draft.text.clone())
+            .unwrap_or_default();
+        self.composer_undo = self
+            .composer_undo_by_session
+            .remove(&session_id)
             .unwrap_or_default();
         self.composer_cursor = None;
     }
@@ -11151,7 +11166,9 @@ impl AppState {
                     && self.composer.is_char_boundary(span.start)
                     && self.composer.is_char_boundary(span.end) =>
             {
-                self.composer.drain(span.clone());
+                self.record_composer_undo_snapshot();
+                let killed: String = self.composer.drain(span.clone()).collect();
+                self.composer_kill_ring.push(killed);
                 self.composer_pasted = false;
                 if self.composer.trim().is_empty() {
                     // Nothing but the paste (± whitespace): behave like #380
@@ -11305,7 +11322,12 @@ impl AppState {
         }
         let cursor = self.composer_cursor_index();
         let end = vim_word_forward_boundary(&self.composer, cursor);
-        self.composer.drain(cursor..end);
+        if cursor < end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(cursor..end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(cursor);
     }
 
@@ -11343,7 +11365,12 @@ impl AppState {
         } else {
             (line_start, line_end, 0)
         };
-        self.composer.drain(drain_start..drain_end);
+        if drain_start < drain_end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(drain_start..drain_end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(self.clamp_composer_cursor(new_cursor));
     }
 
@@ -11364,7 +11391,12 @@ impl AppState {
             .find('\n')
             .map(|offset| cursor + offset)
             .unwrap_or(self.composer.len());
-        self.composer.drain(line_start..line_end);
+        if line_start < line_end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(line_start..line_end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(line_start);
     }
 
@@ -11376,9 +11408,11 @@ impl AppState {
 
     /// Vim `O`: open a new line above the current one, cursor on it.
     pub fn open_composer_line_above(&mut self) {
+        self.record_composer_undo_snapshot();
         self.move_composer_cursor_line_start();
         let at = self.composer_cursor_index();
         self.composer.insert(at, '\n');
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(at);
     }
 

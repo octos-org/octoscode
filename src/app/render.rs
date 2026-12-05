@@ -2351,7 +2351,7 @@ fn diff_preview_modal_lines(
                     Span::styled(marker, palette.selected()),
                     Span::styled(hunk.header.clone(), diff_hunk_style(palette)),
                 ]));
-                crate::app::transcript_build::push_diff_hunk_body(
+                crate::app::transcript_build::push_diff_hunk_body_scrolled(
                     &mut lines,
                     palette,
                     &hunk.lines,
@@ -2361,6 +2361,7 @@ fn diff_preview_modal_lines(
                     // The overlay hard-clips below and its scroll geometry is
                     // exact only while one diff line stays one row.
                     crate::app::transcript_build::DiffRowFit::Clip,
+                    diff.scroll_x,
                 );
             }
         }
@@ -2385,7 +2386,7 @@ fn diff_preview_modal_lines(
     lines
         .into_iter()
         .map(|line| {
-            if diff.scroll_x > 0 {
+            if diff.scroll_x > 0 && !side_by_side {
                 Line::from(crate::diff_view::slice_spans_horizontal(
                     &line.spans,
                     diff.scroll_x,
@@ -2620,6 +2621,19 @@ pub(super) fn render_turn_state_detail_modal(
 /// Sleek floating bottom overlay for inline transcript search (`Ctrl+X f`) and
 /// fuzzy reverse-history search (`Ctrl+R` / `Ctrl+X r`). Renders over the
 /// bottom rows of the transcript/live-tail pane without altering viewport height.
+/// Minimum rows required in the transcript/live-tail pane so an active inline
+/// search bar (`Ctrl+R` history or `Ctrl+X f` find) is always visible even when
+/// the live tail is otherwise empty.
+pub(super) fn inline_search_min_rows(app: &AppState) -> u16 {
+    if app.history_search.active {
+        (app.history_search.matches.len().clamp(1, 6) + 2) as u16
+    } else if app.transcript_search.active {
+        3
+    } else {
+        0
+    }
+}
+
 pub(super) fn render_inline_search_overlay(
     frame: &mut impl FrameLike,
     app: &AppState,
@@ -2630,9 +2644,10 @@ pub(super) fn render_inline_search_overlay(
         return;
     }
     if app.history_search.active {
-        let row_count = (app.history_search.matches.len().clamp(1, 6) + 2) as u16;
+        let row_count = inline_search_min_rows(app);
         let height = row_count.min(host.height);
         let area = Rect::new(host.x, host.y + host.height - height, host.width, height);
+        let inner_rows = usize::from(height.saturating_sub(2)).max(1);
         let mut lines = Vec::new();
         if app.history_search.matches.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -2640,8 +2655,20 @@ pub(super) fn render_inline_search_overlay(
                 palette.muted(),
             )));
         } else {
-            for (idx, entry) in app.history_search.matches.iter().take(6).enumerate() {
-                let selected = idx == app.history_search.selected;
+            let selected_idx = app
+                .history_search
+                .selected
+                .min(app.history_search.matches.len().saturating_sub(1));
+            let window_start = selected_idx.saturating_sub(inner_rows.saturating_sub(1));
+            for (idx, entry) in app
+                .history_search
+                .matches
+                .iter()
+                .enumerate()
+                .skip(window_start)
+                .take(inner_rows)
+            {
+                let selected = idx == selected_idx;
                 let prefix = if selected { "› " } else { "  " };
                 let style = if selected {
                     palette.selected()

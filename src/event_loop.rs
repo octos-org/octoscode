@@ -1669,14 +1669,23 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         }
     }
 
-    // Inline Reverse History Search (`Ctrl+R` / `Ctrl+X r`) owns keys while active.
-    if store.state.history_search.active {
-        return handle_history_search_key(store, key);
-    }
-
-    // Inline Transcript Search (`Ctrl+X f`) owns keys while active.
-    if store.state.transcript_search.active {
-        return handle_transcript_search_key(store, key);
+    // Inline searches yield immediately whenever a decision/detail modal owns
+    // the keyboard so incoming approvals or AskUserQuestion dialogs always win.
+    if !modal_owns_keyboard(store) {
+        if store.state.history_search.active {
+            return handle_history_search_key(store, key);
+        }
+        if store.state.transcript_search.active {
+            return handle_transcript_search_key(store, key);
+        }
+        // User-customized `[bindings]` overrides from `keymap.toml` take priority
+        // before built-in shortcuts and readline handlers.
+        if !store.state.menu_stack.is_active()
+            && store.state.file_picker.is_none()
+            && let Some(action) = store.state.keymap.resolve_custom_direct(&key)
+        {
+            return dispatch_bound_action(store, action);
+        }
     }
 
     if is_control_char(&key, 'u') {
@@ -2062,6 +2071,21 @@ fn handle_paste(store: &mut Store, text: &str) -> KeyAction {
     // paste with a visible status beats silently editing the hidden composer.
     if modal_owns_keyboard(store) {
         store.state.status = t!("status.paste_ignored_dialog_open").into_owned();
+        return KeyAction::Continue;
+    }
+
+    // (b2) Active inline history or transcript search owns paste input so
+    // pasted queries refine the search instead of leaking into the composer.
+    if store.state.history_search.active {
+        let single_line = text.replace(['\n', '\r'], " ");
+        store.state.history_search.query.push_str(&single_line);
+        store.refresh_history_search_matches();
+        return KeyAction::Continue;
+    }
+    if store.state.transcript_search.active {
+        let single_line = text.replace(['\n', '\r'], " ");
+        store.state.transcript_search.query.push_str(&single_line);
+        store.update_transcript_search_matches();
         return KeyAction::Continue;
     }
 
@@ -3180,6 +3204,19 @@ fn menu_composer_edit_active(store: &Store) -> bool {
         // holds real prompt text (plus the `@` trigger), but every keystroke
         // belongs to the picker's search filter until it closes.
         && !file_picker_menu_active(store)
+        // The Command Palette (`Ctrl+P` / `Ctrl+X p`) always owns typing, Esc,
+        // and Enter so opening it with an existing draft filters actions instead
+        // of editing or clearing the user's draft.
+        && !command_palette_menu_active(store)
+}
+
+/// True while the fuzzy Command Palette is the active menu frame.
+fn command_palette_menu_active(store: &Store) -> bool {
+    store
+        .state
+        .menu_stack
+        .active()
+        .is_some_and(|frame| frame.id.as_str() == crate::menu::registry::MENU_COMMAND_PALETTE)
 }
 
 /// True while the `@` composer file picker (#363) is the active menu frame.
@@ -9874,5 +9911,182 @@ done
         assert_eq!(store.state.diff_preview.scroll_x, 16);
         store.state.diff_preview.scroll_left(8);
         assert_eq!(store.state.diff_preview.scroll_x, 8);
+    }
+
+    #[test]
+    fn m3_codex_remediation_palette_search_paste_keymap_and_undo() {
+        // 1. [P1] Command palette with nonempty draft preserves draft & filters palette.
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        store.state.set_composer_text("keep my draft");
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        assert!(command_palette_menu_active(&store));
+        assert!(!menu_composer_edit_active(&store));
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert_eq!(store.state.composer, "keep my draft");
+        let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(store.state.composer, "keep my draft");
+
+        // 2. [P1] Idle viewport reserves rows for active history/transcript search + [P2] scrolled selection window.
+        for i in 0..8 {
+            store
+                .state
+                .composer_history
+                .record(&format!("cmd-entry-{i}"));
+        }
+        store.open_history_search();
+        assert!(crate::app::live_ui_height(&store.state, 80, 24) >= 8);
+        assert_eq!(store.state.history_search.matches.len(), 8);
+        for _ in 0..7 {
+            store.state.history_search.select_next();
+        }
+        assert_eq!(store.state.history_search.selected, 7);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let palette = Palette::for_theme(crate::cli::ThemeName::Codex);
+        term.draw(|f| crate::app::render_viewport(f, &store.state, palette))
+            .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        let expected_selected = store.state.history_search.selected_entry().unwrap();
+        assert!(
+            rendered.contains(expected_selected),
+            "expected selected 8th history entry `{expected_selected}` to scroll into view"
+        );
+
+        // 3. [P2] Paste routes to active history search, not the composer.
+        let _ = handle_paste(&mut store, "entry-3");
+        assert_eq!(store.state.history_search.query, "entry-3");
+        assert_eq!(store.state.composer, "keep my draft");
+
+        // 4. [P2] Visible modal takes keyboard priority over active search.
+        store.state.task_output.active = true;
+        let q_before = store.state.history_search.query.clone();
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            store.state.history_search.query, q_before,
+            "visible modal must intercept keys ahead of hidden search"
+        );
+        store.state.task_output.active = false;
+        store.cancel_history_search();
+
+        // 5. [P2] Direct custom keymap.toml override works in handle_key.
+        store.state.keymap = crate::keymap_config::KeymapConfig::from_toml_str(
+            "[bindings]\ncommand_palette = \"ctrl+k\"\n",
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+        assert!(command_palette_menu_active(&store));
+        store.close_all_menus();
+
+        // 6. [P2] `@file#L10-20` preserves `#` delimiter in inserted text.
+        store.state.file_picker = Some(crate::file_picker::FilePickerState {
+            root: ".".into(),
+            files: vec!["src/main.rs".into()],
+            truncated: false,
+        });
+        store.open_menu(crate::menu::MenuId::from(
+            crate::menu::registry::MENU_FILE_PICKER,
+        ));
+        for ch in "main#L10-20".chars() {
+            let _ = handle_key(
+                &mut store,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            );
+        }
+        let Some(crate::menu::MenuBuildResult::Ready(spec)) = store.state.active_menu.as_ref()
+        else {
+            panic!("expected ready file picker menu");
+        };
+        assert_eq!(spec.items.len(), 1);
+        assert!(
+            matches!(
+                &spec.items[0].action,
+                crate::menu::MenuAction::Local(crate::menu::LocalAction::InsertComposerText(text))
+                    if text == "src/main.rs#L10-20 "
+            ),
+            "unexpected action: {:?}",
+            spec.items[0].action
+        );
+        store.close_all_menus();
+        store.state.file_picker = None;
+
+        // 7. [P2] Collapsed paste deletion records undo snapshot & session switch isolates undo.
+        store.state.set_composer_text("");
+        store.state.composer_undo.clear();
+        let big_paste = "line1\nline2\nline3\nline4\nline5\n";
+        store.state.insert_pasted_text(big_paste);
+        store.state.delete_composer_prev_char();
+        assert!(store.state.composer.is_empty());
+        assert!(store.state.undo_composer());
+        assert_eq!(store.state.composer, big_paste);
+
+        let mut second_session = store.state.sessions[0].clone();
+        second_session.id = SessionKey::new("tui", "s-second");
+        second_session.title = "second".into();
+        second_session.messages.clear();
+        store.state.sessions.push(second_session);
+        store.state.set_composer_text("session-a-draft");
+        store.state.insert_composer_text("-edit");
+        store.switch_selected_session_locally(1);
+        assert!(
+            !store.state.undo_composer(),
+            "session B must not undo session A edits"
+        );
+
+        // 8. [P2] Side-by-side diff pans cell content BEFORE truncation.
+        let long_old = format!("{}OLD_TAIL_MARKER", "a".repeat(80));
+        let long_new = format!("{}NEW_TAIL_MARKER", "b".repeat(80));
+        let hunk_lines = vec![
+            crate::model::DiffPreviewLine {
+                kind: "removed".into(),
+                old_line: Some(1),
+                new_line: None,
+                content: long_old,
+            },
+            crate::model::DiffPreviewLine {
+                kind: "added".into(),
+                old_line: None,
+                new_line: Some(1),
+                content: long_new,
+            },
+        ];
+        let mut panned_lines = Vec::new();
+        crate::app::push_diff_hunk_body_scrolled(
+            &mut panned_lines,
+            palette,
+            &hunk_lines,
+            true,
+            100,
+            None,
+            crate::app::DiffRowFit::Clip,
+            70,
+        );
+        let row_text: String = panned_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(row_text.contains("OLD_TAIL_MARKER"), "row={row_text}");
+        assert!(row_text.contains("NEW_TAIL_MARKER"), "row={row_text}");
     }
 }

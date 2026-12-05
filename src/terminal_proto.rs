@@ -6,6 +6,9 @@
 //! sequence injection from untrusted tool output, session titles, or URLs.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static KITTY_KEYBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -115,19 +118,32 @@ pub fn try_push_kitty_keyboard<W: Write>(out: &mut W) -> bool {
     if !kitty_keyboard_env_supported() {
         return false;
     }
-    execute!(
+    let ok = execute!(
         out,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         )
     )
-    .is_ok()
+    .is_ok();
+    if ok {
+        KITTY_KEYBOARD_ACTIVE.store(true, Ordering::Release);
+    }
+    ok
 }
 
 /// Symmetrically pop Kitty Keyboard Protocol flags when previously pushed.
 pub fn try_pop_kitty_keyboard<W: Write>(out: &mut W, was_pushed: bool) {
     if was_pushed {
+        KITTY_KEYBOARD_ACTIVE.store(false, Ordering::Release);
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+}
+
+/// Best-effort panic-hook cleanup: pops Kitty keyboard mode only if this
+/// process actually pushed it.
+pub fn pop_kitty_keyboard_if_active<W: Write>(out: &mut W) {
+    if KITTY_KEYBOARD_ACTIVE.swap(false, Ordering::AcqRel) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
 }

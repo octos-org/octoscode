@@ -89,6 +89,7 @@ struct KeymapFile {
 #[derive(Debug, Clone)]
 pub struct KeymapConfig {
     direct: Vec<(KeyChord, BoundAction)>,
+    custom_direct: Vec<(KeyChord, BoundAction)>,
     leader: HashMap<char, BoundAction>,
 }
 
@@ -116,7 +117,11 @@ impl Default for KeymapConfig {
         leader.insert('y', BoundAction::CopyLastCodeBlock);
         leader.insert('a', BoundAction::SwarmCockpit);
         leader.insert('m', BoundAction::ToggleWorkMode);
-        Self { direct, leader }
+        Self {
+            direct,
+            custom_direct: Vec::new(),
+            leader,
+        }
     }
 }
 
@@ -148,7 +153,9 @@ impl KeymapConfig {
                 (action_from_name(&action_name), KeyChord::parse(&chord_spec))
             {
                 cfg.direct.retain(|(_, a)| *a != action);
-                cfg.direct.push((chord, action));
+                cfg.direct.push((chord.clone(), action));
+                cfg.custom_direct.retain(|(_, a)| *a != action);
+                cfg.custom_direct.push((chord, action));
             }
         }
         for (action_name, key_str) in parsed.leader {
@@ -173,6 +180,16 @@ impl KeymapConfig {
 
     pub fn resolve_direct(&self, key: &KeyEvent) -> Option<BoundAction> {
         self.direct
+            .iter()
+            .find(|(chord, _)| chord.matches(key))
+            .map(|(_, action)| *action)
+    }
+
+    /// Resolve only user-configured `[bindings]` overrides from `keymap.toml`,
+    /// letting custom bindings take priority without disturbing default
+    /// contextual precedences.
+    pub fn resolve_custom_direct(&self, key: &KeyEvent) -> Option<BoundAction> {
+        self.custom_direct
             .iter()
             .find(|(chord, _)| chord.matches(key))
             .map(|(_, action)| *action)

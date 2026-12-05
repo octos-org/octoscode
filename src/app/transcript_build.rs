@@ -50,11 +50,15 @@ pub fn live_ui_height_with_finalization(
         + super::render::status_bar_height(app, width);
 
     let tail_height = live_tail_height_with_finalization(app, width, height, live_finalization);
+    // Reserve sufficient live-tail rows when an inline search overlay
+    // (`Ctrl+R` reverse history or `Ctrl+X f` transcript find) is active so
+    // an idle session never collapses the overlay below its 3-row minimum.
+    let search_min_rows = super::render::inline_search_min_rows(app);
     // The live-tail pane is laid out with `Constraint::Min(1)`, so it always
     // occupies at least one row even when there is no in-flight content. Reserve
     // that floor here too, otherwise an empty tail under-reserves by a row and
     // the layout steals it from the composer (clipping the last input line).
-    let total = chrome.saturating_add(tail_height.max(1));
+    let total = chrome.saturating_add(tail_height.max(search_min_rows.max(1)));
 
     // Never let the live UI eat the whole screen: leave at least a few rows of
     // scrollback visible above it (so the user always sees prior output and can
@@ -3873,7 +3877,7 @@ pub(super) const DIFF_UNIFIED_GUTTER_COLS: usize = 4 + 2 + 10;
 /// (`diff_preview_overlay_max_scroll`) is exact only because one diff line is
 /// always one row.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DiffRowFit {
+pub(crate) enum DiffRowFit {
     Wrap,
     Clip,
 }
@@ -3980,7 +3984,8 @@ pub(super) fn diff_content_rows(
 /// Render one half of a side-by-side row: line number, sign, and the content
 /// cell, styled by the line's kind — or a blank filler half when this side has
 /// no line.
-pub(super) fn push_diff_half_spans(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_diff_half_spans_scrolled(
     spans: &mut Vec<Span<'static>>,
     palette: Palette,
     line: Option<&crate::model::DiffPreviewLine>,
@@ -3988,6 +3993,7 @@ pub(super) fn push_diff_half_spans(
     gutter_width: usize,
     cell: usize,
     leading_indent: bool,
+    scroll_x: usize,
 ) {
     match line {
         Some(line) => {
@@ -4004,7 +4010,7 @@ pub(super) fn push_diff_half_spans(
                 diff_line_marker_style(&line.kind, palette),
             ));
             spans.push(Span::styled(
-                fit_diff_cell(&line.content, cell),
+                fit_diff_cell_scrolled(&line.content, scroll_x, cell),
                 diff_line_style(&line.kind, palette),
             ));
         }
@@ -4018,19 +4024,21 @@ pub(super) fn push_diff_half_spans(
     }
 }
 
-/// One aligned old|new row: `NNNN - old-cell │ NNNN + new-cell`. Long content
-/// truncates with `…` inside its cell — v1 has no horizontal scroll.
-pub(super) fn push_diff_side_by_side_row(
+/// One aligned old|new row: `NNNN - old-cell │ NNNN + new-cell`. Horizontal
+/// panning (`scroll_x`) slices each side's raw content BEFORE cell fitting so
+/// wide side-by-side lines reveal hidden tails cleanly.
+pub(super) fn push_diff_side_by_side_row_scrolled(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
     row: SideBySideRow<'_>,
     gutter_width: usize,
     wrap_width: usize,
+    scroll_x: usize,
 ) {
     let (left, right) = row;
     let cell = (wrap_width.saturating_sub(side_by_side_chrome_cols(gutter_width)) / 2).max(8);
     let mut spans = Vec::with_capacity(9);
-    push_diff_half_spans(
+    push_diff_half_spans_scrolled(
         &mut spans,
         palette,
         left,
@@ -4038,9 +4046,10 @@ pub(super) fn push_diff_side_by_side_row(
         gutter_width,
         cell,
         true,
+        scroll_x,
     );
     spans.push(Span::styled(" │ ", palette.muted()));
-    push_diff_half_spans(
+    push_diff_half_spans_scrolled(
         &mut spans,
         palette,
         right,
@@ -4048,16 +4057,11 @@ pub(super) fn push_diff_side_by_side_row(
         gutter_width,
         cell,
         false,
+        scroll_x,
     );
     lines.push(Line::from(spans));
 }
 
-/// Render one hunk's body. Unified: one row per `DiffPreviewLine`, unless
-/// `fit` is `Wrap` and the content is wider than the pane (then it hangs onto
-/// continuation rows). Side-by-side: lines are paired into aligned old/new
-/// rows first (`side_by_side_rows`) and always truncate inside their cells.
-/// `max_rows` caps the output (the collapsed inline view) and counts DIFF
-/// LINES, not wrapped rows; returns how many the cap hid.
 pub(super) fn push_diff_hunk_body(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
@@ -4067,12 +4071,42 @@ pub(super) fn push_diff_hunk_body(
     max_rows: Option<usize>,
     fit: DiffRowFit,
 ) -> usize {
+    push_diff_hunk_body_scrolled(
+        lines,
+        palette,
+        hunk_lines,
+        side_by_side,
+        wrap_width,
+        max_rows,
+        fit,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_diff_hunk_body_scrolled(
+    lines: &mut Vec<Line<'static>>,
+    palette: Palette,
+    hunk_lines: &[crate::model::DiffPreviewLine],
+    side_by_side: bool,
+    wrap_width: usize,
+    max_rows: Option<usize>,
+    fit: DiffRowFit,
+    scroll_x: usize,
+) -> usize {
     if side_by_side {
         let rows = side_by_side_rows(hunk_lines);
         let gutter_width = side_by_side_gutter_width(hunk_lines);
         let shown = max_rows.unwrap_or(rows.len()).min(rows.len());
         for row in rows.iter().take(shown) {
-            push_diff_side_by_side_row(lines, palette, *row, gutter_width, wrap_width);
+            push_diff_side_by_side_row_scrolled(
+                lines,
+                palette,
+                *row,
+                gutter_width,
+                wrap_width,
+                scroll_x,
+            );
         }
         rows.len() - shown
     } else {

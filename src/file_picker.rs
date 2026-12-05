@@ -14,9 +14,7 @@
 //! files the picker exists to find. Symlinks are skipped entirely (no cycle
 //! chasing, no walking out of the workspace).
 
-use std::path::Path;
-
-use ignore::WalkBuilder;
+use std::path::{Path, PathBuf};
 
 /// Maximum number of files the picker lists (the "~2000 entries" cap).
 pub const FILE_PICKER_MAX_FILES: usize = 2000;
@@ -64,62 +62,110 @@ impl FilePickerState {
 /// inserted prompt text is stable. Entries within each directory are sorted by
 /// name; directories in [`SKIPPED_DIRS`] and all symlinks are skipped.
 pub fn scan_workspace_files(root: &Path) -> (Vec<String>, bool) {
+    use ignore::gitignore::{Gitignore, GitignoreBuilder};
+    use std::collections::VecDeque;
+
     if !root.is_dir() {
         return (Vec::new(), false);
     }
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .follow_links(false)
-        .require_git(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .ignore(true)
-        .parents(false)
-        .max_depth(Some(FILE_PICKER_MAX_DEPTH))
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.path_is_symlink() {
-                return false;
-            }
-            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                let name = entry.file_name().to_string_lossy();
-                if SKIPPED_DIRS.contains(&name.as_ref()) {
-                    return false;
-                }
-            }
-            true
-        });
 
-    let mut entries: Vec<(usize, String)> = Vec::new();
+    fn load_gitignore(dir: &Path, file_name: &str) -> Option<Gitignore> {
+        let candidate = dir.join(file_name);
+        if !candidate.is_file() {
+            return None;
+        }
+        let mut builder = GitignoreBuilder::new(dir);
+        let _ = builder.add(&candidate);
+        builder.build().ok()
+    }
+
+    let mut root_matchers: Vec<Gitignore> = Vec::new();
+    let exclude = root.join(".git").join("info").join("exclude");
+    if exclude.is_file() {
+        let mut builder = GitignoreBuilder::new(root);
+        let _ = builder.add(&exclude);
+        if let Ok(gi) = builder.build() {
+            root_matchers.push(gi);
+        }
+    }
+    if let Some(gi) = load_gitignore(root, ".gitignore") {
+        root_matchers.push(gi);
+    }
+    if let Some(gi) = load_gitignore(root, ".ignore") {
+        root_matchers.push(gi);
+    }
+
+    let is_ignored = |matchers: &[Gitignore], path: &Path, is_dir: bool| -> bool {
+        let mut ignored = false;
+        for matcher in matchers {
+            match matcher.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => ignored = true,
+                ignore::Match::Whitelist(_) => ignored = false,
+                ignore::Match::None => {}
+            }
+        }
+        ignored
+    };
+
+    // True breadth-first traversal: guarantees shallow root/sibling files are
+    // ALWAYS visited before a deep subtree can exhaust `FILE_PICKER_MAX_FILES`
+    // or `FILE_PICKER_MAX_DIRS`, while honoring `.gitignore` / `.ignore`.
+    let mut queue: VecDeque<(PathBuf, usize, Vec<Gitignore>)> = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0, root_matchers));
+
+    let mut files: Vec<String> = Vec::new();
     let mut truncated = false;
     let mut dirs_visited = 0usize;
-    let soft_collect_cap = FILE_PICKER_MAX_FILES.saturating_mul(2);
 
-    for result in builder.build() {
-        let Ok(entry) = result else {
+    while let Some((dir, depth, matchers)) = queue.pop_front() {
+        if depth >= FILE_PICKER_MAX_DEPTH {
+            continue;
+        }
+        dirs_visited += 1;
+        if dirs_visited > FILE_PICKER_MAX_DIRS {
+            truncated = true;
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if entry.depth() == 0 {
-            continue;
+        let mut child_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+
+        for entry in read_dir.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if ft.is_dir() {
+                if SKIPPED_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                if is_ignored(&matchers, &path, true) {
+                    continue;
+                }
+                child_dirs.push((name, path));
+            } else if ft.is_file() {
+                if is_ignored(&matchers, &path, false) {
+                    continue;
+                }
+                child_files.push((name, path));
+            }
         }
-        if entry.path_is_symlink() {
-            continue;
-        }
-        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-        if is_dir {
-            dirs_visited += 1;
-            if dirs_visited >= FILE_PICKER_MAX_DIRS {
+
+        child_files.sort_by(|a, b| a.0.cmp(&b.0));
+        child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (_, path) in child_files {
+            if files.len() >= FILE_PICKER_MAX_FILES {
                 truncated = true;
                 break;
             }
-            continue;
-        }
-        if entry.file_type().is_some_and(|ft| ft.is_file()) {
-            let Ok(rel_path) = entry.path().strip_prefix(root) else {
+            let Ok(rel_path) = path.strip_prefix(root) else {
                 continue;
             };
             let rel = rel_path
@@ -127,23 +173,26 @@ pub fn scan_workspace_files(root: &Path) -> (Vec<String>, bool) {
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if rel.is_empty() {
-                continue;
+            if !rel.is_empty() {
+                files.push(rel);
             }
-            if entries.len() >= soft_collect_cap {
-                truncated = true;
-                break;
+        }
+        if truncated {
+            break;
+        }
+
+        for (_, subdir) in child_dirs {
+            let mut sub_matchers = matchers.clone();
+            if let Some(gi) = load_gitignore(&subdir, ".gitignore") {
+                sub_matchers.push(gi);
             }
-            entries.push((entry.depth(), rel));
+            if let Some(gi) = load_gitignore(&subdir, ".ignore") {
+                sub_matchers.push(gi);
+            }
+            queue.push_back((subdir, depth + 1, sub_matchers));
         }
     }
 
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if entries.len() > FILE_PICKER_MAX_FILES {
-        entries.truncate(FILE_PICKER_MAX_FILES);
-        truncated = true;
-    }
-    let files = entries.into_iter().map(|(_, path)| path).collect();
     (files, truncated)
 }
 
@@ -322,5 +371,23 @@ mod tests {
         assert_eq!(range, Some("L10-20"));
         let ranked = rank_files_fuzzy(&files, "evlp#L10-20");
         assert_eq!(files[ranked[0].0], "src/event_loop.rs");
+    }
+
+    #[test]
+    fn scan_preserves_shallow_root_files_even_with_huge_sibling_subtree() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a_deep_subtree");
+        std::fs::create_dir_all(&deep).unwrap();
+        for i in 0..(FILE_PICKER_MAX_FILES + 50) {
+            std::fs::write(deep.join(format!("f_{i:04}.txt")), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("zzz_root.rs"), "fn main() {}").unwrap();
+
+        let (files, truncated) = scan_workspace_files(dir.path());
+        assert!(truncated);
+        assert!(
+            files.iter().any(|f| f == "zzz_root.rs"),
+            "root file zzz_root.rs must survive BFS cap before deep subtree fills it"
+        );
     }
 }

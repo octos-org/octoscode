@@ -22,8 +22,8 @@ transcript 中的代码块目前以统一的 muted 单色渲染，只有围栏�
 - 仅取前景色：syntect 主题（深色系）样式只映射 fg 到 Span，不设置任何
   背景色——保持代码块与终端默认背景融合（pager/scrollback 不变量）。
 - `SyntaxSet`/`Theme` 进程内懒加载一次（`OnceLock`）；语言按围栏标签
-  `find_syntax_by_token` 解析，未识别语言与超过 300 行的超长块回退为
-  现状的 muted 单色（流式每帧重渲的帧预算保护）。
+  `find_syntax_by_token` 解析，未识别语言与超过 2,000 行（`HIGHLIGHT_MAX_LINES`）的超长块回退为
+  现状的 muted 单色；流式未闭合块通过行级检查点（`ParseState` + `HighlightState`）增量推进，每帧仅重算新增行。
 - 高亮器按块持有逐行状态（`HighlightLines`），在渲染循环内跨行推进——
   多行结构（块注释、字符串延续）着色正确。
 - 性能两件套（实测 debug 构建 237ms/帧 → 13.6ms/帧）：① 已闭合块按

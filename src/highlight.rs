@@ -232,7 +232,7 @@ fn highlight_streaming_incremental(
             slot.language == language
                 && slot.theme_name == theme_name
                 && slot.fallback == fallback
-                && slot.lines.len() <= body.len()
+                && slot.lines.len() < body.len()
                 && !slot.lines.is_empty()
                 && body[..slot.lines.len()] == slot.lines[..]
         });
@@ -442,5 +442,22 @@ mod tests {
             cache.get(0).is_none(),
             "oldest untouched entry should be evicted"
         );
+    }
+
+    #[test]
+    fn streaming_checkpoint_does_not_duplicate_line_on_shorter_prefix_block() {
+        let fallback = Style::default();
+        let long_block: Vec<String> = vec![
+            "fn main() {".into(),
+            "    let x = 1;".into(),
+            "    let y = x + 1;".into(),
+        ];
+        let _ = highlight_block("rs", &long_block, fallback, false, "base16-ocean.dark");
+
+        let shorter: Vec<String> = vec!["fn main() {".into(), "    let x = 1;".into()];
+        let streamed = highlight_block("rs", &shorter, fallback, false, "base16-ocean.dark");
+        let direct = highlight_block("rs", &shorter, fallback, true, "base16-ocean.dark");
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed.as_ref(), direct.as_ref());
     }
 }
