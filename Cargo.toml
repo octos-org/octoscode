@@ -7,6 +7,7 @@ license = "Apache-2.0"
 repository = "https://github.com/octos-org/octoscode"
 homepage = "https://github.com/octos-org/octoscode"
 description = "Terminal UI client for the Octos UI Protocol"
+default-run = "octoscode"
 
 [[bin]]
 name = "octoscode"
@@ -69,12 +70,20 @@ rustix = "1.1.4"
 # SIGCONT via the async-signal-safe flag pattern (0.3.18 is already in the
 # tree transitively via crossterm/signal-hook-mio).
 signal-hook = "0.3.18"
+# Optional in-process OLP fallback so single-binary installs (`cargo install`,
+# Homebrew, npm) keep `octoscode olp` / `outer-duty` working when sibling
+# `octoloop` is not separately installed.
+octos-olp = { path = "crates/octos-olp", optional = true }
 
 [features]
-default = ["update"]
+default = ["update", "olp-fallback"]
 # Enables axoupdater-backed in-place self-update for cargo-dist installs.
 # Distro/package builds can disable it (matches rustup's `no-self-update`).
 update = ["dep:axoupdater"]
+# In-process fallback to `octos-olp` when the sibling `octoloop` binary is not
+# installed alongside `octoscode`. Distro builds that package `octoloop`
+# separately can disable this feature.
+olp-fallback = ["dep:octos-olp"]
 
 [lints.rust]
 unsafe_code = "deny"
@@ -82,7 +91,7 @@ unsafe_code = "deny"
 [workspace]
 resolver = "3"
 members = [".", "crates/octos-olp"]
-default-members = [".", "crates/octos-olp"]
+default-members = ["."]
 
 # The profile that 'dist' will build with
 [profile.dist]

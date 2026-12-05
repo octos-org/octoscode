@@ -9,8 +9,13 @@ import subprocess
 import sys
 import hashlib
 
+_REPO_ROOT = next(
+    parent
+    for parent in Path(__file__).resolve().parents
+    if (parent / "scripts/olp-review-evidence.py").is_file()
+)
 SPEC = importlib.util.spec_from_file_location(
-    "review", Path(__file__).resolve().parents[1] / "scripts/olp-review-evidence.py"
+    "review", _REPO_ROOT / "scripts/olp-review-evidence.py"
 )
 review = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(review)

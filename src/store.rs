@@ -14728,11 +14728,22 @@ impl Store {
             .as_ref()
             .map(|cursor| format!(" (last durable seq {})", cursor.seq))
             .unwrap_or_default();
-        // Clear any stale pre-gap live reply so partial deltas cannot bleed
-        // into the rehydrated transcript once `session/hydrate` lands.
+        // Atomically clear any stale pre-gap live reply AND its segment
+        // boundary/v2 metadata so subsequent deltas on the same turn rebuild
+        // from byte offset 0 cleanly without invalidating offset guards.
         if let Some(session) = self.find_session_mut(&event.session_id) {
             session.live_reply = None;
         }
+        self.state.live_reply_epochs.remove(&event.session_id);
+        self.state
+            .live_reply_segment_boundaries
+            .retain(|(sid, _), _| sid != &event.session_id);
+        self.state
+            .v2_live_assistant_segments
+            .retain(|(sid, _), _| sid != &event.session_id);
+        self.state
+            .live_reasoning
+            .retain(|(sid, _), _| sid != &event.session_id);
         let rehydrate_cmd = self.hydrate_session_state_command(&event.session_id);
         let message = if rehydrate_cmd.is_some() {
             format!(
@@ -50991,6 +51002,83 @@ mod activity_line_width_tests {
             store
                 .apply_notification(UiNotification::ReplayLossy(event))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn replay_lossy_atomically_clears_v2_live_segments_and_boundaries() {
+        let session_id = SessionKey("local:lossy-v2".into());
+        let turn_id = TurnId::new();
+        let mut store = Store::from_snapshot(AppUiSnapshot {
+            sessions: vec![SessionView {
+                id: session_id.clone(),
+                title: "lossy-v2".into(),
+                profile_id: Some("coding".into()),
+                messages: Vec::new(),
+                tasks: Vec::new(),
+                live_reply: Some(LiveReply {
+                    turn_id: turn_id.clone(),
+                    text: "segment one
+segment two"
+                        .into(),
+                }),
+            }],
+            selected_session: 0,
+            target: Some("local".into()),
+            readonly: false,
+            status: String::new(),
+        });
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [crate::model::APPUI_METHOD_SESSION_HYDRATE],
+            [crate::model::APPUI_FEATURE_SESSION_HYDRATE_V1],
+        ));
+        store
+            .state
+            .live_reply_epochs
+            .insert(session_id.clone(), store.state.connection_epoch);
+        store
+            .state
+            .live_reply_segment_boundaries
+            .insert((session_id.clone(), turn_id.clone()), vec![12]);
+        store.state.v2_live_assistant_segments.insert(
+            (session_id.clone(), turn_id.clone()),
+            vec![crate::model::V2AssistantSegment {
+                id: "item-1".into(),
+                start_offset: 12,
+                finalized: false,
+            }],
+        );
+        store
+            .state
+            .live_reasoning
+            .insert((session_id.clone(), turn_id.clone()), "thinking".into());
+
+        let event = ReplayLossyEvent {
+            session_id: session_id.clone(),
+            dropped_count: 3,
+            last_durable_cursor: None,
+        };
+        let cmd = store.apply_notification(UiNotification::ReplayLossy(event));
+        assert!(matches!(cmd, Some(AppUiCommand::HydrateSession(_))));
+        assert!(store.state.sessions[0].live_reply.is_none());
+        assert!(!store.state.live_reply_epochs.contains_key(&session_id));
+        assert!(
+            !store
+                .state
+                .live_reply_segment_boundaries
+                .contains_key(&(session_id.clone(), turn_id.clone()))
+        );
+        assert!(
+            !store
+                .state
+                .v2_live_assistant_segments
+                .contains_key(&(session_id.clone(), turn_id.clone()))
+        );
+        assert!(
+            !store
+                .state
+                .live_reasoning
+                .contains_key(&(session_id, turn_id))
         );
     }
 

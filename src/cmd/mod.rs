@@ -65,32 +65,69 @@ enum Route {
 }
 
 /// Resolve the sibling `octoloop` binary next to the current `octoscode`
-/// executable, falling back to `octoloop` on `$PATH`.
-fn resolve_octoloop_binary() -> PathBuf {
+/// executable, or an executable `octoloop` on `$PATH`. Returns `None` when no
+/// external `octoloop` binary is installed so single-binary installs can use
+/// the in-process `octos-olp` fallback cleanly.
+fn find_octoloop_binary() -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
         "octoloop.exe"
     } else {
         "octoloop"
     };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return sibling;
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
-    PathBuf::from(bin_name)
+    None
+}
+
+fn run_octoloop_fallback(args: &[String]) -> i32 {
+    #[cfg(feature = "olp-fallback")]
+    {
+        let argv: Vec<String> = std::iter::once("octoscode".to_string())
+            .chain(args.iter().cloned())
+            .collect();
+        match octos_olp::cmd::dispatch(argv) {
+            Ok(Some(code)) => code,
+            Ok(None) => 2,
+            Err(err) => {
+                eprintln!("octoscode: {err}");
+                1
+            }
+        }
+    }
+    #[cfg(not(feature = "olp-fallback"))]
+    {
+        let _ = args;
+        eprintln!(
+            "octoscode: `octoloop` binary not found on PATH or alongside octoscode (install crate `octos-olp` or build with `--features olp-fallback`)"
+        );
+        127
+    }
 }
 
 fn exec_octoloop(args: &[String]) -> i32 {
-    let bin = resolve_octoloop_binary();
+    let Some(bin) = find_octoloop_binary() else {
+        return run_octoloop_fallback(args);
+    };
     let mut cmd = Command::new(&bin);
     cmd.args(args);
-    if std::env::var_os("OCTOSCODE_BIN").is_none() {
-        if let Ok(exe) = std::env::current_exe() {
-            cmd.env("OCTOSCODE_BIN", exe);
-        }
+    if std::env::var_os("OCTOSCODE_BIN").is_none()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        cmd.env("OCTOSCODE_BIN", exe);
     }
     #[cfg(unix)]
     {
