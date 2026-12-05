@@ -1,7 +1,6 @@
 use std::io;
 #[cfg(all(unix, not(test)))]
 use std::sync::Arc;
-#[cfg(all(unix, not(test)))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,8 +13,9 @@ use crossterm::{
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
@@ -105,6 +105,82 @@ impl SuspendFlags {
     }
 }
 
+/// The kitty keyboard protocol's "disambiguate escape codes" level. The
+/// legacy encoding folds Shift+Enter into a bare Enter, so the composer's
+/// Shift+Enter newline (`handle_key`) only fired in terminals that report the
+/// modifier unasked. Terminals that answer the protocol query (Ghostty, kitty,
+/// WezTerm, the Makepad terminal) get this level for the TUI's lifetime;
+/// others (Terminal.app, tmux without passthrough) stay legacy and keep Ctrl+J
+/// and Alt+Enter. `OCTOSCODE_LEGACY_KEYBOARD=1` opts out.
+const KEYBOARD_ENHANCEMENT: KeyboardEnhancementFlags =
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+
+/// Set once at startup when the terminal supports the protocol and the person
+/// did not opt out: suspend and local-shell hand-offs pop the flags, and this
+/// says whether to push them again on the way back.
+static KEYBOARD_ENHANCEMENT_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the active screen's flags are pushed right now. Screen switches
+/// pop the old screen before pushing the new one: kitty keeps independent
+/// stacks for the main and alternate screens. The panic hook has no guard.
+static KEYBOARD_ENHANCEMENT_PUSHED: AtomicBool = AtomicBool::new(false);
+
+fn keyboard_enhancement_supported() -> bool {
+    let opted_out = std::env::var_os("OCTOSCODE_LEGACY_KEYBOARD")
+        .map(|value| !value.is_empty() && value != "0")
+        .unwrap_or(false);
+    !opted_out && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+}
+
+fn push_keyboard_enhancement<W: io::Write>(
+    out: &mut W,
+    wanted: &AtomicBool,
+    pushed: &AtomicBool,
+) -> io::Result<()> {
+    if !wanted.load(Ordering::Acquire) || pushed.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    execute!(out, PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENT))
+        .inspect_err(|_| pushed.store(false, Ordering::Release))
+}
+
+fn pop_keyboard_enhancement<W: io::Write>(out: &mut W, pushed: &AtomicBool) {
+    if pushed.swap(false, Ordering::AcqRel) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+}
+
+/// Push the flags again after a hand-off, if the session uses them.
+fn resume_keyboard_enhancement<W: io::Write>(out: &mut W) -> io::Result<()> {
+    push_keyboard_enhancement(
+        out,
+        &KEYBOARD_ENHANCEMENT_WANTED,
+        &KEYBOARD_ENHANCEMENT_PUSHED,
+    )
+}
+
+/// Pop the flags if they are pushed. Every path that gives the terminal back
+/// (exit, panic, suspend, local shell) calls this before leaving raw mode.
+pub fn release_keyboard_enhancement<W: io::Write>(out: &mut W) {
+    pop_keyboard_enhancement(out, &KEYBOARD_ENHANCEMENT_PUSHED);
+}
+
+fn switch_screen_with_keyboard_enhancement<W: io::Write>(
+    out: &mut W,
+    mode: RenderMode,
+    wanted: &AtomicBool,
+    pushed: &AtomicBool,
+) -> io::Result<()> {
+    // A push belongs to the screen on which it was emitted. Retire that push
+    // before switching, then enable enhanced input on the newly active screen.
+    pop_keyboard_enhancement(out, pushed);
+    match mode {
+        RenderMode::Inline => execute!(out, LeaveAlternateScreen)?,
+        RenderMode::AltScreen => execute!(out, EnterAlternateScreen)?,
+    }
+    push_keyboard_enhancement(out, wanted, pushed)
+}
+
 /// Bring the terminal back to a sane interactive state WITHOUT unwinding, so
 /// the shell is usable while we are stopped by SIGTSTP (OUTER_LOOP_REVIEW
 /// #10.1). This is the teardown half of `TerminalGuard::drop`, minus the
@@ -121,6 +197,7 @@ fn restore_terminal_for_suspend(guard: &mut TerminalGuard) {
         let _ = execute!(stdout, DisableMouseCapture);
         guard.mouse_captured = false;
     }
+    release_keyboard_enhancement(&mut stdout);
     if guard.mode == RenderMode::AltScreen {
         let _ = execute!(stdout, LeaveAlternateScreen);
         guard.mode = RenderMode::Inline;
@@ -172,6 +249,7 @@ where
     let mut stdout = io::stdout();
     enable_raw_mode()?;
     execute!(stdout, EnableBracketedPaste, EnableFocusChange)?;
+    resume_keyboard_enhancement(&mut stdout)?;
     if app::wants_mouse_capture(&store.state) {
         execute!(stdout, EnableMouseCapture)?;
         guard.mouse_captured = true;
@@ -206,6 +284,10 @@ pub fn run(cli: Cli) -> Result<()> {
     // NO app mode key. We also deliberately do NOT `EnableMouseCapture`, which
     // would route click-drag to the app and defeat native selection.
     execute!(stdout, EnableBracketedPaste, EnableFocusChange)?;
+    // After the OSC probe above (it reads /dev/tty itself) and before the
+    // input loop: the query's reply must not reach the composer.
+    KEYBOARD_ENHANCEMENT_WANTED.store(keyboard_enhancement_supported(), Ordering::Release);
+    resume_keyboard_enhancement(&mut stdout)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = InlineTerminal::new(backend)?;
     let mut guard = TerminalGuard {
@@ -889,6 +971,8 @@ where
 
     #[cfg(not(test))]
     {
+        // The child gets the terminal's legacy keys, as any shell expects.
+        release_keyboard_enhancement(terminal.backend_mut());
         disable_raw_mode()?;
         if let Err(error) = execute!(
             terminal.backend_mut(),
@@ -905,6 +989,7 @@ where
                 EnableBracketedPaste,
                 EnableFocusChange
             );
+            let _ = resume_keyboard_enhancement(terminal.backend_mut());
             return Err(error.into());
         }
     }
@@ -931,6 +1016,11 @@ where
             EnableBracketedPaste,
             EnableFocusChange
         ) && restore_error.is_none()
+        {
+            restore_error = Some(error.into());
+        }
+        if let Err(error) = resume_keyboard_enhancement(terminal.backend_mut())
+            && restore_error.is_none()
         {
             restore_error = Some(error.into());
         }
@@ -1511,19 +1601,8 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
     // NOT Alt+D — the composer readline layer claims it as
     // delete-word-forward (see the Agent Dock note below).
     //
-    // Ctrl+V/X/N are the portable twins (see `is_ctrl_char`): macOS Terminal.app
-    // only emits ALT with "Use Option as Meta key" enabled, so without a Ctrl
-    // alias this whole family is unreachable there. Remapping the chars Option
-    // *does* produce (Option+V → `√`, Option+C → `ç`) is not an option — `å`,
-    // `ç` and `ß` are ordinary letter keys on Nordic, French and German
-    // layouts, and stealing them would make those letters untypable.
-    //
-    // Ctrl+V/X/N are the only free slots left: the composer readline layer runs
-    // first and claims Ctrl+A/B/D/E/F/H/J/K/W, and Ctrl+C/G/L/O/P/Q/R/S/T/U/Y
-    // are bound above. Ctrl+I/M are Tab/Return at the wire level.
-    //
-    // Alt+Y/Alt+N (peer approve/deny) get no twin — no slot is left. Reach a
-    // peer's approval with Ctrl+S and answer y/n in the modal instead.
+    // Ctrl+V and Ctrl+N remain portable alternatives for terminals without
+    // Option-as-Meta. Ctrl+X belongs exclusively to Send now.
     if is_alt_char(&key, 'v') || is_ctrl_char(&key, 'v') {
         if store.state.diff_preview.active {
             store.toggle_diff_view_mode();
@@ -1543,8 +1622,8 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         return KeyAction::Continue;
     }
 
-    // Ctrl+X, not Ctrl+C — Ctrl+C is the interrupt and is claimed at the top.
-    if (is_alt_char(&key, 'c') || is_ctrl_char(&key, 'x')) && store.state.diff_preview.active {
+    // Quoting is secondary; Ctrl+X is reserved for sending pending input now.
+    if is_alt_char(&key, 'c') && store.state.diff_preview.active {
         // Same contract as the overlay's plain `c` (spec R6): staging lands
         // the hunk prompt in the composer, so a still-expanded overlay would
         // hide what just happened and keep swallowing plain keys over it.
@@ -3169,6 +3248,43 @@ fn clamp_diff_overlay_scroll(store: &mut Store) {
 /// scroll keys the other full-screen detail panes have, so a long diff is
 /// actually readable end-to-end.
 fn handle_diff_preview_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    if store.state.diff_preview.browsing {
+        if key.code == KeyCode::Tab || key.code == KeyCode::Char('r') {
+            let workspace = store.state.diff_preview.workspace ^ (key.code == KeyCode::Tab);
+            return store
+                .open_changes_command(if workspace { "workspace" } else { "turn" })
+                .map_or(KeyAction::Continue, KeyAction::send);
+        }
+        if key.code == KeyCode::Esc {
+            if store.state.diff_preview.files_open {
+                store.state.diff_preview.close();
+                store.state.focus = FocusPane::Composer;
+            } else {
+                store.state.diff_preview.files_open = true;
+                store.state.diff_preview.scroll = usize::MAX;
+            }
+            return KeyAction::Continue;
+        }
+        if store.state.diff_preview.files_open {
+            let diff = &mut store.state.diff_preview;
+            let count = diff.preview.as_ref().map_or(0, |p| p.files.len());
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+                    diff.selected_file = (diff.selected_file + 1) % count
+                }
+                KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+                    diff.selected_file = (diff.selected_file + count - 1) % count
+                }
+                KeyCode::Enter if count > 0 => {
+                    diff.files_open = false;
+                    diff.selected_hunk = 0;
+                    diff.scroll = usize::MAX;
+                }
+                _ => {}
+            }
+            return KeyAction::Continue;
+        }
+    }
     match key.code {
         KeyCode::Esc => {
             // Collapse back to the inline preview (keep the preview open);
@@ -3204,10 +3320,8 @@ fn handle_diff_preview_key(store: &mut Store, key: KeyEvent) -> KeyAction {
             store.select_prev_diff_hunk();
         }
         KeyCode::Char('c') => {
-            // Staging lands the hunk prompt in the composer (or the pending
-            // queue) — collapse so the user can SEE what just happened; a
-            // still-open overlay would keep swallowing their typing over an
-            // invisible composer. Stays open when there was nothing to stage.
+            // Quote into the composer, then reveal it so the user can edit
+            // and send the question. Never automatically queue the quotation.
             let had_context = store.state.diff_preview.selected_hunk_context().is_some();
             store.stage_selected_diff_context();
             if had_context {
@@ -3591,6 +3705,7 @@ impl TerminalGuard {
         if self.mouse_captured {
             let _ = execute!(stdout, DisableMouseCapture);
         }
+        release_keyboard_enhancement(stdout);
         if self.mode == RenderMode::AltScreen {
             let _ = execute!(stdout, LeaveAlternateScreen);
         }
@@ -3647,7 +3762,12 @@ impl TerminalGuard {
         // was laid out for, restored by `leave_alt_screen` so the next inline
         // draw can detect any resize that happened while the overlay was up.
         self.saved_inline_screen_size = Some(terminal.last_known_screen_size);
-        execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+        switch_screen_with_keyboard_enhancement(
+            terminal.backend_mut(),
+            RenderMode::AltScreen,
+            &KEYBOARD_ENHANCEMENT_WANTED,
+            &KEYBOARD_ENHANCEMENT_PUSHED,
+        )?;
         let size = terminal.size()?;
         terminal.set_viewport_area(ratatui::layout::Rect::new(0, 0, size.width, size.height));
         terminal.clear_visible_screen()?;
@@ -3669,7 +3789,12 @@ impl TerminalGuard {
         if self.mode == RenderMode::Inline {
             return Ok(());
         }
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+        switch_screen_with_keyboard_enhancement(
+            terminal.backend_mut(),
+            RenderMode::Inline,
+            &KEYBOARD_ENHANCEMENT_WANTED,
+            &KEYBOARD_ENHANCEMENT_PUSHED,
+        )?;
         let fallback = {
             let size = terminal.size()?;
             ratatui::layout::Rect::new(0, size.height.saturating_sub(1), size.width, 1)
@@ -3711,6 +3836,94 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Windows never pushes: crossterm's `supports_keyboard_enhancement` is
+    // always false there, and its legacy console API rejects the command.
+    #[cfg(not(windows))]
+    #[test]
+    fn keyboard_enhancement_pushes_once_and_pops_once() {
+        let wanted = AtomicBool::new(true);
+        let pushed = AtomicBool::new(false);
+        let mut out = Vec::new();
+        push_keyboard_enhancement(&mut out, &wanted, &pushed).unwrap();
+        push_keyboard_enhancement(&mut out, &wanted, &pushed).unwrap();
+        assert_eq!(out, b"\x1b[>1u", "the disambiguate level, pushed once");
+        out.clear();
+        pop_keyboard_enhancement(&mut out, &pushed);
+        pop_keyboard_enhancement(&mut out, &pushed);
+        assert_eq!(out, b"\x1b[<1u", "popped exactly once");
+    }
+
+    #[test]
+    fn keyboard_enhancement_stays_off_when_unsupported_or_never_pushed() {
+        let wanted = AtomicBool::new(false);
+        let pushed = AtomicBool::new(false);
+        let mut out = Vec::new();
+        push_keyboard_enhancement(&mut out, &wanted, &pushed).unwrap();
+        pop_keyboard_enhancement(&mut out, &pushed);
+        assert!(
+            out.is_empty(),
+            "a legacy terminal sees no protocol bytes at all"
+        );
+    }
+
+    // Windows never pushes: crossterm's `supports_keyboard_enhancement` is
+    // always false there, and its legacy console API rejects the command.
+    #[cfg(not(windows))]
+    #[test]
+    fn keyboard_enhancement_tracks_independent_screen_stacks() {
+        let wanted = AtomicBool::new(true);
+        let pushed = AtomicBool::new(false);
+        let mut out = Vec::new();
+        push_keyboard_enhancement(&mut out, &wanted, &pushed).unwrap();
+        for mode in [
+            RenderMode::AltScreen,
+            RenderMode::Inline,
+            RenderMode::AltScreen,
+        ] {
+            switch_screen_with_keyboard_enhancement(&mut out, mode, &wanted, &pushed).unwrap();
+        }
+        // Exit while the pager owns the alternate screen, as Drop/panic/suspend
+        // do: pop its flags before restoring the normal screen.
+        pop_keyboard_enhancement(&mut out, &pushed);
+        execute!(out, LeaveAlternateScreen).unwrap();
+
+        // Replay the actual emitted commands against two independent stacks,
+        // preserving pre-existing flags as a parent terminal application would.
+        let mut stacks = [vec![8], vec![4]];
+        let mut screen = 0;
+        let mut enhanced_screens = Vec::new();
+        for command in out
+            .split(|byte| *byte == b'\x1b')
+            .filter(|part| !part.is_empty())
+        {
+            match command {
+                b"[>1u" => {
+                    stacks[screen].push(1);
+                    enhanced_screens.push(screen);
+                }
+                b"[<1u" => assert_eq!(stacks[screen].pop(), Some(1)),
+                b"[?1049h" => screen = 1,
+                b"[?1049l" => screen = 0,
+                _ => panic!("unexpected terminal command: {command:?}"),
+            }
+        }
+        assert_eq!(enhanced_screens, vec![0, 1, 0, 1]);
+        assert_eq!(stacks, [vec![8], vec![4]], "both parent modes are restored");
+        assert!(!pushed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn keyboard_enhancement_screen_switches_preserve_legacy_mode() {
+        let wanted = AtomicBool::new(false);
+        let pushed = AtomicBool::new(false);
+        let mut out = Vec::new();
+        for mode in [RenderMode::AltScreen, RenderMode::Inline] {
+            switch_screen_with_keyboard_enhancement(&mut out, mode, &wanted, &pushed).unwrap();
+        }
+        assert_eq!(out, b"\x1b[?1049h\x1b[?1049l");
+    }
+
     use crate::model::{ActivityKind, AppState, LiveReply, SessionView, TaskView};
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use octos_core::{
@@ -7874,6 +8087,11 @@ done
     #[test]
     fn ctrl_x_sends_pending_once_and_preserves_composer_draft() {
         let mut store = store_with_sessions(1);
+        let session = store.state.sessions[0].id.clone();
+        store
+            .state
+            .diff_preview
+            .apply_result(diff_result_with_two_hunks(session));
         let turn_id = TurnId::new();
         store.state.sessions[0].live_reply = Some(LiveReply {
             turn_id: turn_id.clone(),
@@ -8791,7 +9009,7 @@ done
     }
 
     #[test]
-    fn ctrl_x_stages_the_selected_hunk_from_composer_focus() {
+    fn ctrl_x_never_quotes_diff_from_composer_focus() {
         let mut store = store_with_sessions(1);
         store.state.focus = FocusPane::Composer;
         let session_id = store.state.sessions[0].id.clone();
@@ -8806,10 +9024,50 @@ done
         );
 
         assert!(
-            store.state.composer.contains("src/lib.rs"),
-            "Ctrl+X must stage the hunk like Alt+C, got: {:?}",
+            store.state.composer.is_empty(),
+            "Ctrl+X must remain Send now, got: {:?}",
             store.state.composer
         );
+    }
+
+    #[test]
+    fn changes_browser_lists_opens_quotes_and_returns_to_files() {
+        let mut store = store_with_sessions(1);
+        store.state.target = Some("ws://127.0.0.1:1".into());
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods([
+            "diff/workspace/get",
+        ]));
+        let session = store.state.sessions[0].id.clone();
+        store.state.set_composer_text("/diff");
+        let action = handle_key(&mut store, key(KeyCode::Enter));
+        assert!(
+            matches!(action, KeyAction::Send(_)),
+            "{}",
+            store.state.status
+        );
+        let command = sent_command(action);
+        let AppUiCommand::GetWorkspaceDiff { request_id, .. } = command else {
+            panic!("workspace read")
+        };
+        let mut result = diff_result_with_two_hunks(session);
+        let mut second = result.preview.files[0].clone();
+        second.path = "second.rs".into();
+        result.preview.files.push(second);
+        store.apply_client_event(ClientEvent::WorkspaceDiff { request_id, result });
+        assert!(store.state.diff_preview.overlay_active());
+        assert!(store.state.diff_preview.files_open);
+        handle_key(&mut store, key(KeyCode::Down));
+        assert_eq!(store.state.diff_preview.selected_file, 1);
+        handle_key(&mut store, key(KeyCode::Enter));
+        assert!(!store.state.diff_preview.files_open);
+        handle_key(&mut store, key(KeyCode::Esc));
+        assert!(store.state.diff_preview.files_open);
+        handle_key(&mut store, key(KeyCode::Enter));
+        handle_key(&mut store, key(KeyCode::Char('c')));
+        assert!(store.state.composer.contains("second.rs"));
+        assert!(store.state.pending_messages.is_empty());
+        assert!(!store.state.diff_preview.overlay_active());
+        assert_eq!(store.state.focus, FocusPane::Composer);
     }
 
     #[test]
