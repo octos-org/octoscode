@@ -162,6 +162,22 @@ pub struct Cli {
     /// Startup prompt text (`--prompt`): auto-submitted as ONE turn/start
     /// once the session bootstrap + hydrate completes. See CliArgs::prompt.
     pub prompt: Option<String>,
+    /// Non-interactive headless prompt (`-p` / `--print`): run one turn and exit.
+    pub print_prompt: Option<String>,
+    /// Headless mode enabled explicitly via `-p` / `--print`.
+    pub headless: bool,
+    /// Output format for headless mode (`text`, `json`, `ndjson`).
+    pub output_format: crate::cmd::headless::OutputFormat,
+    /// Optional model override (`--model`).
+    pub model: Option<String>,
+    /// Optional provider override (`--provider`).
+    pub provider: Option<String>,
+    /// Continue the most recent session (`-c` / `--continue`).
+    pub continue_last: bool,
+    /// Resume a specific session id (`--resume <ID>`).
+    pub resume_session: Option<String>,
+    /// Fork the resumed/continued session (`--fork`).
+    pub fork_session: bool,
 }
 
 /// Version string like `0.2.2-rc.7 (94e43fd 2026-07-17)` — the Cargo version
@@ -196,6 +212,7 @@ fn version_string() -> &'static str {
     // so they don't appear as clap subcommands above. (Profiles are created in
     // the TUI — first-launch onboarding, or `/profiles` → "Create a new profile".)
     after_help = "Subcommands:\n  \
+        acp      Run Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server for editors\n  \
         doctor   Diagnose octoscode's environment, install, and connectivity\n  \
         update   Update octoscode in place (or print the upgrade command)\n  \
         config   Show or locate the TUI config file\n  \
@@ -214,6 +231,7 @@ struct CliArgs {
     #[arg(
         long = "endpoint",
         alias = "protocol-endpoint",
+        alias = "url",
         value_name = "WS_URL",
         value_parser = parse_websocket_url,
         conflicts_with = "stdio_command",
@@ -298,6 +316,34 @@ struct CliArgs {
     /// Skip the startup logo animation (now the default; kept for compatibility).
     #[arg(long = "no-splash")]
     pub no_splash: bool,
+
+    /// Run in non-interactive headless print mode (execute one turn and exit).
+    #[arg(short = 'p', long = "print", value_name = "PROMPT", num_args = 0..=1, default_missing_value = "")]
+    pub print_prompt: Option<String>,
+
+    /// Output format for `-p` / `--print` headless mode (`text`, `json`, `ndjson`).
+    #[arg(long = "output-format", value_enum, default_value = "text")]
+    pub output_format: crate::cmd::headless::OutputFormat,
+
+    /// Model override for the launched session or headless turn.
+    #[arg(long = "model", value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Provider override for the launched session or headless turn.
+    #[arg(long = "provider", value_name = "PROVIDER")]
+    pub provider: Option<String>,
+
+    /// Continue the most recent session for this workspace.
+    #[arg(short = 'c', long = "continue")]
+    pub continue_last: bool,
+
+    /// Resume a specific session id.
+    #[arg(long = "resume", value_name = "SESSION_ID")]
+    pub resume_session: Option<String>,
+
+    /// Fork the target session before starting new turns.
+    #[arg(long = "fork")]
+    pub fork_session: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -348,7 +394,6 @@ impl Cli {
         Self::from_args(args, true)
     }
 
-    #[cfg(test)]
     pub fn try_parse_from<I, T>(itr: I) -> Result<Self>
     where
         I: IntoIterator<Item = T>,
@@ -442,6 +487,14 @@ impl Cli {
             auth_token: args.auth_token.or(file_config.auth_token),
             readonly,
             prompt: args.prompt,
+            headless: args.print_prompt.is_some(),
+            print_prompt: args.print_prompt.filter(|s| !s.trim().is_empty()),
+            output_format: args.output_format,
+            model: args.model,
+            provider: args.provider,
+            continue_last: args.continue_last,
+            resume_session: args.resume_session,
+            fork_session: args.fork_session,
             theme: args.theme.or(file_config.theme).unwrap_or(ThemeName::Codex),
             lang: args
                 .lang

@@ -1161,6 +1161,24 @@ command:
     desc: Switch between open sessions (Ctrl+S/Alt+S) — live turns and unread badges.
   undo:
     desc: Roll workspace files back to a pre-mutation snapshot (#1768).
+  redo:
+    desc: Redo a previously undone workspace snapshot.
+  fork:
+    desc: Fork the active conversation into a new session branch.
+  mode:
+    desc: Switch coding mode (build, plan, or review).
+  diagnostics:
+    desc: Scan workspace compiler and linter diagnostics.
+  init:
+    desc: Generate a starter AGENTS.md for the current repository.
+  local:
+    desc: Probe local LLM / OASP loopback ports and detect API key env vars.
+  rules:
+    desc: Inspect configured project and user rules.
+  hooks:
+    desc: Inspect configured project and user hooks.
+  plugins:
+    desc: Inspect configured project and user plugins.
   peer:
     desc: "Spin off a peer agent session with a durable brief: /peer [--go] [--worktree] [--cwd <path>] [--n <2-8>] <brief>."
   gather:

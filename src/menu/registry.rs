@@ -723,6 +723,95 @@ pub fn core_command_specs() -> Vec<CommandSpec> {
             inline_args: InlineArgMode::None,
             entry: CommandEntry::LocalAction(LocalAction::Custom("undo")),
         },
+        CommandSpec {
+            name: "redo",
+            aliases: &[],
+            description: "command.redo.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::app_ui_mutating(&[])
+                .with_session(SessionRequirement::Any)
+                .with_required_methods_when_capabilities(&[
+                    crate::model::APPUI_METHOD_SNAPSHOT_RESTORE,
+                ]),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("redo")),
+        },
+        CommandSpec {
+            name: "fork",
+            aliases: &["branch"],
+            description: "command.fork.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::app_ui_mutating(&[])
+                .with_session(SessionRequirement::Any)
+                .with_required_methods_when_capabilities(&[
+                    octos_ui_protocol::ui_protocol::methods::SESSION_FORK,
+                ]),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("fork")),
+        },
+        CommandSpec {
+            name: "mode",
+            aliases: &["workmode"],
+            description: "command.mode.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("mode")),
+        },
+        CommandSpec {
+            name: "diagnostics",
+            aliases: &["diag", "lsp"],
+            description: "command.diagnostics.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("diagnostics")),
+        },
+        CommandSpec {
+            name: "init",
+            aliases: &[],
+            description: "command.init.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("init")),
+        },
+        CommandSpec {
+            name: "local",
+            aliases: &["endpoints"],
+            description: "command.local.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("local")),
+        },
+        CommandSpec {
+            name: "rules",
+            aliases: &[],
+            description: "command.rules.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("rules")),
+        },
+        CommandSpec {
+            name: "hooks",
+            aliases: &[],
+            description: "command.hooks.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("hooks")),
+        },
+        CommandSpec {
+            name: "plugins",
+            aliases: &[],
+            description: "command.plugins.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("plugins")),
+        },
         // `/peer` (#395, octos#1800 peer agents v1) — spin off a peer agent
         // session seeded with a durable brief. Gated on `peer/prepare` (same
         // treatment as `/undo` on `snapshot/list`) so old servers hide it;

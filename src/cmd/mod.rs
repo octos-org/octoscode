@@ -6,9 +6,11 @@
 //! the default no-subcommand invocation launches the TUI. [`dispatch`] inspects
 //! `argv` for a leading subcommand positional *before* the normal launch path.
 
+pub mod acp;
 pub mod config;
 pub mod doctor;
 pub mod github;
+pub mod headless;
 pub mod install_method;
 pub mod update;
 
@@ -18,12 +20,14 @@ use std::process::Command;
 use clap::Parser;
 use eyre::Result;
 
+use acp::AcpCli;
 use config::{ConfigArgs, ConfigCli};
 use doctor::DoctorArgs;
 use update::UpdateArgs;
 
 /// Recognized subcommand names. Kept tiny so we never shadow a flag.
 const SUBCOMMANDS: &[&str] = &[
+    "acp",
     "update",
     "doctor",
     "config",
@@ -43,6 +47,7 @@ where
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
     match route(&argv) {
+        Some(Route::Acp(args)) => Ok(Some(acp::run(args)?)),
         Some(Route::Update(args)) => Ok(Some(update::run(args)?.exit_code())),
         Some(Route::Doctor(args)) => Ok(Some(doctor::run(args)?)),
         Some(Route::Config(args)) => Ok(Some(config::run(args)?)),
@@ -56,6 +61,7 @@ where
 /// A routed (parsed) subcommand, ready to run.
 #[derive(Debug)]
 enum Route {
+    Acp(AcpCli),
     Update(UpdateArgs),
     Doctor(DoctorArgs),
     Config(ConfigArgs),
@@ -164,6 +170,7 @@ fn route(argv: &[String]) -> Option<Route> {
         .chain(argv.iter().skip(2).cloned())
         .collect();
     match first.as_str() {
+        "acp" => Some(Route::Acp(AcpCli::parse_from(&sub_argv))),
         "update" => Some(Route::Update(UpdateCli::parse_from(&sub_argv).into_args())),
         "doctor" => Some(Route::Doctor(DoctorCli::parse_from(&sub_argv).into_args())),
         "config" => Some(Route::Config(ConfigCli::parse_from(&sub_argv).into_args())),

@@ -325,6 +325,20 @@ pub(super) fn command_palette_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
         items.push(item);
     }
 
+    if let Ok(cwd) = std::env::current_dir() {
+        for cmd in crate::custom_commands::discover_custom_commands(&cwd) {
+            let slash = format!("/{}", cmd.name);
+            items.push(
+                MenuItem::new(
+                    format!("custom.{}", cmd.name),
+                    slash.clone(),
+                    MenuAction::Local(LocalAction::RunSlashCommand(slash)),
+                )
+                .with_description(cmd.description),
+            );
+        }
+    }
+
     let _ = ctx;
     MenuBuildResult::Ready(MenuSpec {
         id: MenuId::from(crate::menu::registry::MENU_COMMAND_PALETTE),

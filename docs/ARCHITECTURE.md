@@ -245,7 +245,7 @@ it by hand.
 | AppUI command | Wire method |
 |---|---|
 | `SnapshotList` | `snapshot/list` |
-| `SnapshotRestore` | `snapshot/restore` |
+| `SnapshotRestore`, `SessionFork` | `snapshot/restore` |
 
 ### `peer/`
 
@@ -580,6 +580,11 @@ added without a row here.
 | `src/autonomy.rs` | 1097 | M15-E autonomy command parsing for `/agents`, `/goal`, and `/loop`. |
 | `src/clipboard.rs` | 378 | Clipboard copy support for the TUI. |
 | `src/terminal_proto.rs` | ~170 | Sanitized OSC 8 hyperlinks, OSC 0 window titles, OSC 9/777 unfocused desktop notifications, DECSCUSR cursor shapes, and Kitty CSI-u wrappers. |
+| `src/cmd/acp.rs` | Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server (`octoscode acp`). |
+| `src/cmd/headless.rs` | Non-interactive `-p`/`--print` headless CLI runner (`text`/`json`/`ndjson`) + piped stdin. |
+| `src/custom_commands.rs` | Dynamic `.octos/commands/*.md` & `~/.octos/commands/*.md` slash commands with `$ARGUMENTS` expansion. |
+| `src/local_probe.rs` | Loopback local LLM/OASP endpoint prober, presence-only `*_API_KEY` env discovery, neutral sort, and `MenuFormState`. |
+| `src/lsp_diag.rs` | Background workspace toolchain diagnostics (`cargo check`/`tsc`/`ruff`) and `/init` `AGENTS.md` scaffolder. |
 | `src/markdown.rs` | ~340 | `pulldown-cmark` CommonMark + GFM table/tasklist renderer and fenced code-block extractor. |
 | `src/keymap_config.rs` | ~220 | Declarative `~/.config/octoscode/keymap.toml` bindings and `Ctrl+X` leader-key chord resolver. |
 | `src/fuzzy.rs` | ~120 | Subsequence fuzzy scorer with boundary/basename bonuses for `@` file picker, `Ctrl+P` palette, and `Ctrl+R` history. |

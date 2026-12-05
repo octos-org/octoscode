@@ -4112,6 +4112,14 @@ fn launch_from_cli_uses_stdio_endpoint_when_requested() {
         steer_mid_turn: false,
         no_splash: false,
         prompt: None,
+        print_prompt: None,
+        headless: false,
+        output_format: crate::cmd::headless::OutputFormat::Text,
+        model: None,
+        provider: None,
+        continue_last: false,
+        resume_session: None,
+        fork_session: false,
     };
 
     let launch = launch_from_cli(&cli);
@@ -6080,6 +6088,14 @@ fn launch_from_cli_defaults_cwd_to_process_current_dir() {
         steer_mid_turn: false,
         no_splash: false,
         prompt: None,
+        print_prompt: None,
+        headless: false,
+        output_format: crate::cmd::headless::OutputFormat::Text,
+        model: None,
+        provider: None,
+        continue_last: false,
+        resume_session: None,
+        fork_session: false,
     };
 
     let launch = launch_from_cli(&cli);

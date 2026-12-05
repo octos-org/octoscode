@@ -608,6 +608,24 @@ command:
     desc: 在打开的会话间切换（Ctrl+S/Alt+S）—— 实时回合与未读标记。
   undo:
     desc: 将工作区文件回滚到修改前的快照（#1768）。
+  redo:
+    desc: 重做已撤销的工作区快照。
+  fork:
+    desc: 将当前会话分叉为新分支。
+  mode:
+    desc: 切换编码模式（build / plan / review）。
+  diagnostics:
+    desc: 扫描工作区编译器与代码检查诊断。
+  init:
+    desc: 为当前仓库生成初始 AGENTS.md 指南。
+  local:
+    desc: 探测本机 LLM / OASP 回环端口并检测 API Key 环境变量。
+  rules:
+    desc: 查看已配置的项目与用户规则。
+  hooks:
+    desc: 查看已配置的项目与用户钩子。
+  plugins:
+    desc: 查看已配置的项目与用户插件。
   peer:
     desc: "派生一个带持久任务简报的同伴智能体会话：/peer [--go] [--worktree] [--cwd <path>] [--n <2-8>] <brief>。"
   gather:

@@ -930,6 +930,8 @@ pub enum AppUiCommand {
     SnapshotList(SnapshotListParams),
     /// #1768: restore the session workspace to a snapshot.
     SnapshotRestore(SnapshotRestoreParams),
+    /// M4: fork the active session into a child branch (`session/fork`).
+    SessionFork(octos_ui_protocol::ui_protocol::SessionForkParams),
     /// #395: prepare a peer session for `/peer` (durable brief + slug/topic).
     /// A MUTATING method — intentionally NOT listed in
     /// [`ProtocolAppUiBackend::readonly_allows_command`], so it is blocked in
@@ -1056,6 +1058,7 @@ impl AppUiCommand {
             Self::ProfileSubProvidersList(_) => APPUI_METHOD_PROFILE_SUB_PROVIDERS_LIST,
             Self::SnapshotList(_) => APPUI_METHOD_SNAPSHOT_LIST,
             Self::SnapshotRestore(_) => APPUI_METHOD_SNAPSHOT_RESTORE,
+            Self::SessionFork(_) => octos_ui_protocol::ui_protocol::methods::SESSION_FORK,
             Self::PeerPrepare(_) => APPUI_METHOD_PEER_PREPARE,
             Self::TurnSteer(_) => APPUI_METHOD_TURN_STEER,
             Self::PeerGather(_) => APPUI_METHOD_PEER_GATHER,
@@ -5100,6 +5103,16 @@ pub struct AppState {
     pub transcript_search: TranscriptSearchState,
     /// Inline fuzzy reverse-history search state (`Ctrl+R` / `Ctrl+X r`).
     pub history_search: HistorySearchState,
+    /// Active coding mode (`Build` / `Plan` / `Review`, toggled via `Shift+Tab` or `/mode`).
+    pub coding_mode: CodingMode,
+    /// Snapshot IDs recorded prior to `/undo` restores so `/redo` can step forward.
+    pub snapshot_redo_stack: Vec<String>,
+    /// Latest workspace toolchain/LSP diagnostic scan result (`/diagnostics`).
+    pub workspace_diagnostics: Option<crate::lsp_diag::WorkspaceDiagnostics>,
+    /// Flag polled by the event loop to kick off a non-blocking background diagnostics scan.
+    pub pending_diagnostics_scan: bool,
+    /// Optional active native multi-field form overlay (`MenuFormState`).
+    pub active_form: Option<crate::local_probe::MenuFormState>,
     /// True when the composer currently holds a large UNEDITED paste, so it
     /// renders as a compact `[paste]` block. Set only by the paste path (real
     /// paste events), cleared on any manual edit (type/delete/clear/submit) —
@@ -6615,6 +6628,75 @@ pub fn transcript_wrap_width_for(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
 }
 
+/// Operator coding workflow mode toggled via `Shift+Tab`, `Ctrl+X m`, or `/mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodingMode {
+    /// Full agent build/edit mode (default).
+    #[default]
+    Build,
+    /// Read-only architectural planning mode.
+    Plan,
+    /// Critical code review mode (report defects without mutating files).
+    Review,
+}
+
+impl CodingMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Build => Self::Plan,
+            Self::Plan => Self::Review,
+            Self::Review => Self::Build,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Plan => "plan",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Build => "BUILD",
+            Self::Plan => "PLAN",
+            Self::Review => "REVIEW",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "build" | "code" | "edit" => Some(Self::Build),
+            "plan" | "architect" => Some(Self::Plan),
+            "review" | "audit" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn to_work_mode(self) -> octos_ui_protocol::ui_protocol::WorkMode {
+        match self {
+            Self::Build => octos_ui_protocol::ui_protocol::WorkMode::Code,
+            Self::Plan | Self::Review => octos_ui_protocol::ui_protocol::WorkMode::Chat,
+        }
+    }
+
+    /// Optional read-only instruction directive prepended to user prompts in
+    /// Plan/Review modes so the backend respects operator intent even when a
+    /// server does not yet switch tool policy per-turn.
+    pub fn prompt_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Build => None,
+            Self::Plan => Some("[PLAN MODE — Read-only architectural planning. Analyze and propose a step-by-step plan without modifying files or running mutating commands.]
+
+"),
+            Self::Review => Some("[REVIEW MODE — Read-only critical code review. Identify bugs, security issues, and regressions with file/line references without editing files.]
+
+"),
+        }
+    }
+}
+
 /// Inline transcript search bar state (`Ctrl+X f`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranscriptSearchState {
@@ -7453,6 +7535,11 @@ impl AppState {
             terminal_focused: true,
             transcript_search: TranscriptSearchState::default(),
             history_search: HistorySearchState::default(),
+            coding_mode: CodingMode::Build,
+            snapshot_redo_stack: Vec::new(),
+            workspace_diagnostics: None,
+            pending_diagnostics_scan: false,
+            active_form: None,
             composer_pasted: false,
             composer_paste_span: None,
             composer_drafts: Vec::new(),

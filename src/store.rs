@@ -552,7 +552,14 @@ impl Store {
             self.state.status = t!("status.message_staged").into_owned();
             return None;
         }
-        self.queue_or_start_prompt_turn(prompt, t!("status.queued_turn_start").into_owned())
+        let effective_prompt = match self.state.coding_mode.prompt_prefix() {
+            Some(prefix) => format!("{prefix}{prompt}"),
+            None => prompt,
+        };
+        self.queue_or_start_prompt_turn(
+            effective_prompt,
+            t!("status.queued_turn_start").into_owned(),
+        )
     }
 
     /// Insert a typed character into the composer, running the composer's
@@ -935,6 +942,23 @@ impl Store {
                 ) {
                     return self.dispatch_undo_slash();
                 }
+                if let crate::menu::types::CommandEntry::LocalAction(
+                    crate::menu::types::LocalAction::Custom(custom_name),
+                ) = &command.entry
+                {
+                    match *custom_name {
+                        "redo" => return self.dispatch_redo_slash(),
+                        "fork" => return self.dispatch_fork_slash(invocation.args),
+                        "mode" => return self.dispatch_mode_slash(invocation.args),
+                        "diagnostics" => return self.dispatch_diagnostics_slash(),
+                        "init" => return self.dispatch_init_slash(invocation.args),
+                        "local" => return self.dispatch_local_probe_slash(),
+                        "rules" | "hooks" | "plugins" => {
+                            return self.dispatch_extensibility_inspect_slash(custom_name);
+                        }
+                        _ => {}
+                    }
+                }
                 if matches!(
                     &command.entry,
                     crate::menu::types::CommandEntry::LocalAction(
@@ -958,6 +982,26 @@ impl Store {
                 SlashDispatchOutcome::Rejected
             }
             CommandResolution::Unknown { invocation } => {
+                if let Ok(cwd) = std::env::current_dir()
+                    && let Some(custom) =
+                        crate::custom_commands::find_custom_command(&cwd, invocation.name)
+                {
+                    if self.state.readonly {
+                        self.state.status = t!("status.readonly_turn_disabled").into_owned();
+                        return SlashDispatchOutcome::Rejected;
+                    }
+                    let expanded =
+                        crate::custom_commands::expand_template(&custom.template, invocation.args);
+                    let effective = match self.state.coding_mode.prompt_prefix() {
+                        Some(prefix) => format!("{prefix}{expanded}"),
+                        None => expanded,
+                    };
+                    let cmd = self.queue_or_start_prompt_turn(
+                        effective,
+                        format!("Ran custom command /{}", custom.name),
+                    );
+                    return SlashDispatchOutcome::accepted(cmd);
+                }
                 self.show_unknown_slash_command(&format!("/{}", invocation.name), draft);
                 // Keep the draft: a typo ("/heelp") should be correctable in
                 // place, not silently discarded along with the warning.
@@ -1019,6 +1063,170 @@ impl Store {
     /// at ProfileRuntime bootstrap) — the mutation status says so.
     /// `/undo` (#1768): open the snapshot picker and refresh it for the
     /// ACTIVE session.
+    pub fn cycle_coding_mode(&mut self) {
+        self.state.coding_mode = self.state.coding_mode.cycle();
+        self.state.status = format!(
+            "Coding mode: {} (Shift+Tab or /mode to switch)",
+            self.state.coding_mode.badge()
+        );
+    }
+
+    fn dispatch_mode_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            self.cycle_coding_mode();
+            return SlashDispatchOutcome::accepted(None);
+        }
+        match crate::model::CodingMode::from_str_loose(trimmed) {
+            Some(mode) => {
+                self.state.coding_mode = mode;
+                self.state.status = format!("Coding mode set to {}", mode.badge());
+                SlashDispatchOutcome::accepted(None)
+            }
+            None => {
+                self.state.status = "Usage: /mode [build|plan|review] (or press Shift+Tab)".into();
+                SlashDispatchOutcome::Rejected
+            }
+        }
+    }
+
+    fn dispatch_redo_slash(&mut self) -> SlashDispatchOutcome {
+        let Some(session_id) = self.active_session().map(|s| s.id.clone()) else {
+            self.state.status = "No active session to redo snapshot.".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        let Some(snapshot_id) = self.state.snapshot_redo_stack.pop() else {
+            self.state.status = "Nothing to redo (run /undo first).".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        self.state.status = format!("Redoing workspace to snapshot {snapshot_id}…");
+        SlashDispatchOutcome::accepted(Some(AppUiCommand::SnapshotRestore(
+            crate::model::SnapshotRestoreParams {
+                session_id,
+                snapshot_id,
+            },
+        )))
+    }
+
+    fn dispatch_fork_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let Some(session_id) = self.active_session().map(|s| s.id.clone()) else {
+            self.state.status = "No active session to fork.".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        let suffix = args.trim();
+        let new_chat_id = if suffix.is_empty() {
+            let id = octos_ui_protocol::ui_protocol::TurnId::new().0.to_string();
+            format!("fork-{}", &id[..8.min(id.len())])
+        } else {
+            suffix
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        };
+        self.state.status = format!("Forking session into `{new_chat_id}`…");
+        SlashDispatchOutcome::accepted(Some(AppUiCommand::SessionFork(
+            octos_ui_protocol::ui_protocol::SessionForkParams {
+                session_id,
+                new_chat_id,
+                copy_messages: None,
+            },
+        )))
+    }
+
+    fn dispatch_diagnostics_slash(&mut self) -> SlashDispatchOutcome {
+        self.state.pending_diagnostics_scan = true;
+        if let Some(ref diag) = self.state.workspace_diagnostics {
+            self.state.status = format!(
+                "Refreshing diagnostics (last {}: {} errors, {} warnings)…",
+                diag.tool, diag.errors, diag.warnings
+            );
+        } else {
+            self.state.status = "Scanning workspace toolchain diagnostics…".into();
+        }
+        SlashDispatchOutcome::accepted(None)
+    }
+
+    fn dispatch_init_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let force = args
+            .split_whitespace()
+            .any(|tok| tok == "--force" || tok == "-f");
+        let Ok(cwd) = std::env::current_dir() else {
+            self.state.status = "Cannot resolve current working directory for /init.".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        match crate::lsp_diag::scaffold_agents_md(&cwd, force) {
+            Ok(path) => {
+                self.state.status = format!("Created {}", path.display());
+                SlashDispatchOutcome::accepted(None)
+            }
+            Err(err) => {
+                self.state.status = format!("/init: {err}");
+                SlashDispatchOutcome::Rejected
+            }
+        }
+    }
+
+    fn dispatch_local_probe_slash(&mut self) -> SlashDispatchOutcome {
+        let endpoints = crate::local_probe::probe_local_endpoints();
+        let live: Vec<&str> = endpoints
+            .iter()
+            .filter(|e| e.reachable)
+            .map(|e| e.label)
+            .collect();
+        let env_keys = crate::local_probe::detect_env_api_keys();
+        let env_names: Vec<&str> = env_keys.iter().map(|e| e.env_var).collect();
+        let ep_summary = if live.is_empty() {
+            "none reachable on localhost".to_string()
+        } else {
+            live.join(", ")
+        };
+        let env_summary = if env_names.is_empty() {
+            "none detected".to_string()
+        } else {
+            env_names.join(", ")
+        };
+        self.state.status = format!("Local endpoints: {ep_summary} | Env keys: {env_summary}");
+        SlashDispatchOutcome::accepted(None)
+    }
+
+    fn dispatch_extensibility_inspect_slash(&mut self, kind: &str) -> SlashDispatchOutcome {
+        let mut found = Vec::new();
+        let mut roots = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd.join(".octos").join(kind));
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+        {
+            roots.push(home.join(".octos").join(kind));
+        }
+        for dir in roots {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        found.push(name.to_string());
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        if found.is_empty() {
+            self.state.status =
+                format!("No {kind} configured under .octos/{kind} or ~/.octos/{kind}");
+        } else {
+            self.state.status = format!("{kind} ({}): {}", found.len(), found.join(", "));
+        }
+        SlashDispatchOutcome::accepted(None)
+    }
+
     pub(crate) fn dispatch_undo_slash(&mut self) -> SlashDispatchOutcome {
         let Some(session_id) = self
             .state
@@ -6419,6 +6627,17 @@ impl Store {
                 self.dispatch_local_action(action, None).into_command()
             }
             MenuAction::SendAppUi(mut command) => {
+                if let AppUiCommand::SnapshotRestore(ref restore_params) = *command
+                    && let Some(latest_id) = self
+                        .state
+                        .snapshots_state
+                        .as_ref()
+                        .and_then(|s| s.snapshots.first())
+                        .map(|s| s.id.clone())
+                    && latest_id != restore_params.snapshot_id
+                {
+                    self.state.snapshot_redo_stack.push(latest_id);
+                }
                 // A select without an explicit session targets the ACTIVE
                 // session: stamp it on the request itself so the transport's
                 // request-id correlation always carries attribution (the

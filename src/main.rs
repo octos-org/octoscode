@@ -20,6 +20,10 @@ fn main() -> Result<()> {
     // No-op for WebSocket/mock launches, a user-managed octos path/command, or
     // when a compatible backend is already present.
     backend_ensure::ensure_octos_backend(&mut cli)?;
+    if cli.headless {
+        let code = cmd::headless::run(cli)?;
+        std::process::exit(code);
+    }
     // Startup splash: ttfx-rendered logo on the main screen, before the event
     // loop claims the terminal. Gated (non-TTY/CI/--no-splash) and best-effort;
     // see specs/task-startup-splash.spec.

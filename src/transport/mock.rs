@@ -267,6 +267,17 @@ impl AppUiBackend for MockAppUiBackend {
                 self.enqueue_turn_script(&params.session_id, params.turn_id);
                 Ok(())
             }
+            AppUiCommand::SessionFork(params) => {
+                let new_id = SessionKey::new("local", &params.new_chat_id);
+                self.enqueue_protocol(UiNotification::SessionOpened(session_opened_compat(
+                    new_id,
+                    None,
+                    self.launch.cwd.clone(),
+                    None,
+                    None,
+                )));
+                Ok(())
+            }
             AppUiCommand::OpenSession(params) => {
                 self.enqueue_protocol(UiNotification::SessionOpened(session_opened_compat(
                     params.session_id,

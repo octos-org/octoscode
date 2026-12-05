@@ -3101,6 +3101,7 @@ impl ProtocolAppUiBackend {
             | AppUiCommand::ProfileLlmUpsert(_)
             | AppUiCommand::ProfileLlmDelete(_)
             | AppUiCommand::SnapshotRestore(_)
+            | AppUiCommand::SessionFork(_)
             | AppUiCommand::PeerPrepare(_)
             | AppUiCommand::TurnSteer(_)
             | AppUiCommand::ProfileSubProvidersUpsert(_)
@@ -3903,6 +3904,7 @@ fn rpc_request_from_command(
         AppUiCommand::ProfileSubProvidersList(params) => serde_json::to_value(params),
         AppUiCommand::SnapshotList(params) => serde_json::to_value(params),
         AppUiCommand::SnapshotRestore(params) => serde_json::to_value(params),
+        AppUiCommand::SessionFork(params) => serde_json::to_value(params),
         AppUiCommand::PeerPrepare(params) => serde_json::to_value(params),
         AppUiCommand::TurnSteer(params) => serde_json::to_value(params),
         AppUiCommand::PeerGather(params) => serde_json::to_value(params),

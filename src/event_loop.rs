@@ -343,6 +343,9 @@ pub fn run(cli: Cli) -> Result<()> {
     let mut had_pending_decision = app::active_session_has_pending_decision(&store.state);
     let mut last_window_title = String::new();
     let mut last_cursor_shape = crate::terminal_proto::CursorShape::Default;
+    let mut diagnostics_rx: Option<
+        std::sync::mpsc::Receiver<crate::lsp_diag::WorkspaceDiagnostics>,
+    > = None;
     let project_label = std::env::current_dir()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -468,6 +471,25 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             was_turn_active = turn_active;
             had_pending_decision = has_pending_decision;
+        }
+
+        // Non-blocking background workspace diagnostics scanner (`/diagnostics`).
+        if store.state.pending_diagnostics_scan {
+            store.state.pending_diagnostics_scan = false;
+            if let Ok(cwd) = std::env::current_dir() {
+                diagnostics_rx = Some(crate::lsp_diag::spawn_diagnostics_scan(cwd));
+            }
+        }
+        if let Some(ref rx) = diagnostics_rx
+            && let Ok(diag) = rx.try_recv()
+        {
+            store.state.status = format!(
+                "Diagnostics ({}): {} errors, {} warnings",
+                diag.tool, diag.errors, diag.warnings
+            );
+            store.state.workspace_diagnostics = Some(diag);
+            diagnostics_rx = None;
+            dirty = true;
         }
 
         // Clean external `$EDITOR` handoff (`Ctrl+X e` or Command Palette).
@@ -2390,9 +2412,13 @@ fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         KeyCode::BackTab
             if store.state.focus == FocusPane::Composer && !store.state.transcript_pager_active =>
         {
-            store.state.select_prev_chat_view();
-            if let Some(command) = store.agent_view_output_fetch_command() {
-                return KeyAction::send(command);
+            if !store.state.active_session_agents().is_empty() {
+                store.state.select_prev_chat_view();
+                if let Some(command) = store.agent_view_output_fetch_command() {
+                    return KeyAction::send(command);
+                }
+            } else {
+                store.cycle_coding_mode();
             }
         }
         // Esc clears a stale peek selection (an `Agent(id)` whose agent has
@@ -3575,7 +3601,7 @@ fn dispatch_bound_action(
             ));
         }
         BoundAction::ToggleWorkMode => {
-            store.state.status = "Work mode toggle ready (use /mode in M4)".into();
+            store.cycle_coding_mode();
         }
         BoundAction::ComposerUndo => {
             store.state.undo_composer();
@@ -10088,5 +10114,93 @@ done
             .collect();
         assert!(row_text.contains("OLD_TAIL_MARKER"), "row={row_text}");
         assert!(row_text.contains("NEW_TAIL_MARKER"), "row={row_text}");
+    }
+
+    #[test]
+    fn m4_coding_mode_redo_fork_and_custom_commands() {
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Build);
+
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Plan);
+        store.state.set_composer_text("Design caching layer");
+        let cmd = store.compose_command().expect("expected SubmitPrompt");
+        match cmd {
+            AppUiCommand::SubmitPrompt(params) => {
+                let first = match &params.input[0] {
+                    octos_ui_protocol::ui_protocol::InputItem::Text { text } => text.as_str(),
+                    _ => "",
+                };
+                assert!(first.contains("PLAN MODE"));
+                assert!(first.contains("Design caching layer"));
+            }
+            other => panic!("expected SubmitPrompt, got {other:?}"),
+        }
+
+        store.state.set_composer_text("/mode review");
+        let _ = store.compose_command();
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Review);
+
+        store.state.workspace_diagnostics = Some(crate::lsp_diag::WorkspaceDiagnostics {
+            tool: "cargo check".into(),
+            errors: 2,
+            warnings: 1,
+            items: vec![],
+            scanned_at: Instant::now(),
+        });
+        let backend = ratatui::backend::TestBackend::new(140, 24);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let palette = Palette::for_theme(crate::cli::ThemeName::Codex);
+        term.draw(|f| crate::app::render_viewport(f, &store.state, palette))
+            .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("[REVIEW]"),
+            "missing [REVIEW] in status bar"
+        );
+        assert!(
+            rendered.contains("[diag: 2E/1W]"),
+            "missing [diag: 2E/1W] in status bar"
+        );
+
+        // Enable connected protocol runtime for protocol-mutating commands (/fork, /redo)
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        store.state.set_composer_text("/fork my-branch");
+        let fork_cmd = store.compose_command();
+        assert!(
+            matches!(
+                fork_cmd,
+                Some(AppUiCommand::SessionFork(ref p)) if p.new_chat_id == "my-branch"
+            ),
+            "expected SessionFork, got {fork_cmd:?}"
+        );
+
+        store.state.snapshot_redo_stack.push("snap-42".into());
+        store.state.set_composer_text("/redo");
+        let redo_cmd = store.compose_command();
+        assert!(
+            matches!(
+                redo_cmd,
+                Some(AppUiCommand::SnapshotRestore(ref p)) if p.snapshot_id == "snap-42"
+            ),
+            "expected SnapshotRestore for snap-42, got {redo_cmd:?}"
+        );
+
+        store.state.set_composer_text("/diagnostics");
+        let _ = store.compose_command();
+        assert!(store.state.pending_diagnostics_scan);
     }
 }

@@ -2087,6 +2087,13 @@ pub(super) fn render_status(app: &AppState, palette: Palette) -> Paragraph<'stat
         .as_ref()
         .is_some_and(|session_id| app.unhealthy_cursors.contains(session_id))
         .then(|| t!("app.statusbar.cursor_degraded").into_owned());
+    let mode_chip = (app.coding_mode != crate::model::CodingMode::Build)
+        .then(|| format!("[{}]", app.coding_mode.badge()));
+    let diag_chip = app
+        .workspace_diagnostics
+        .as_ref()
+        .and_then(|d| d.badge())
+        .map(|b| format!("[{b}]"));
     let (state_marker, state_label, state_style) = if waiting_on_operator {
         (
             "?".to_string(),
@@ -2148,6 +2155,24 @@ pub(super) fn render_status(app: &AppState, palette: Palette) -> Paragraph<'stat
                 .map(|chip| format!(" | {chip}"))
                 .unwrap_or_default(),
             palette.muted().bg(palette.surface_alt),
+        ),
+        Span::styled(
+            mode_chip
+                .map(|chip| format!(" | {chip}"))
+                .unwrap_or_default(),
+            palette
+                .selected()
+                .add_modifier(Modifier::BOLD)
+                .bg(palette.surface_alt),
+        ),
+        Span::styled(
+            diag_chip
+                .map(|chip| format!(" | {chip}"))
+                .unwrap_or_default(),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD)
+                .bg(palette.surface_alt),
         ),
         Span::styled(
             cursor_chip
