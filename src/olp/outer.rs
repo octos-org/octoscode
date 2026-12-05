@@ -124,7 +124,7 @@ fn this_exe() -> Result<PathBuf, Fail> {
 }
 
 /// `HELD`, `VACANT`, or whatever `outer-duty check` said.
-fn duty_state(project: &str) -> String {
+pub(super) fn duty_state(project: &str) -> String {
     let said = this_exe().ok().and_then(|exe| {
         Command::new(exe)
             .args(["outer-duty", "check", "--project", project])

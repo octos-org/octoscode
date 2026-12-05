@@ -47,7 +47,7 @@ Markdown,没有哪个 agent 专有的指令。Claude Code 经
 | 进化环:采集摩擦信号、出 retro 简报 | `docs/OLP_OUTER_BOOT.md` §7,本文件 outer 模式第 5 步 | `octoscode olp evo harvest`、`octoscode olp evo retro` |
 | 两个 octos peer 审查员的初审结论不一致,用实际执行的测试裁决(只适用于以 octos peer 方式跑的审查,不是通用的人工仲裁) | `docs/OLP_REVIEW_EVIDENCE.md` | `octoscode olp review`;只读的进度视图 `octoscode olp review monitor` |
 | 想改一条判定规则(目前是"什么算集群静默、每张卡在等谁")而不重新构建 octoscode | `docs/OLP_POLICY.md` | `octoscode olp board stall --policy <命令>`;带 `relax` feature 的构建另有 `--policy-crate <目录>` |
-| 把另一个集群当成一个单元接进来(两级集群:通知没有窗格的主持、按单元设阈值、转交) | `docs/OLP_FEDERATION.md`(设计与已实现的部分,未实现的标了"未实现") | `octoscode olp remote watch --notify <命令>`、`octoscode olp tune set <旋钮> <值> --unit <单元>` |
+| 把另一个集群当成一个单元接进来(两级集群:下级把上级的卡拆成本地卡再交回、通知没有窗格的主持、按单元设阈值) | `docs/OLP_FEDERATION.md`,命令见 `docs/OLP_CLI.md` §2.4b | `octoscode olp relay open\|status\|deliver\|watch\|init`、`octoscode olp remote watch --notify <命令>`、`octoscode olp tune set <旋钮> <值> --unit <单元>` |
 | 给落地项目的 agent 一张自包含的上岗卡 | `docs/OCTOLOOP_AGENTS.zh-CN.md`(英文 `docs/OCTOLOOP_AGENTS.md`),由 `olp-init.sh` 铺成项目的 `AGENTS.md` | `octoscode olp init` |
 | 想通读原理,或查某项能力的缺省状态 | `docs/OCTOLOOP_GUIDE.md`、`docs/OCTOLOOP_FEATURES.md` | — |
 

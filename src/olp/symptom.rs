@@ -342,6 +342,7 @@ mod tests {
             title: String::new(),
             unit: None,
             implementer: None,
+            cluster: None,
             dispatched: stamp(at.with_timezone(&Utc)),
             outcome: Outcome::Accepted,
             to_claim: Some(10),

@@ -37,10 +37,10 @@ use serde_json::json;
 
 use super::log::{Event, Log};
 
-const USAGE: &str = "用法: octoscode olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit|impl|week] [--cards] [--json]\n\n\
+const USAGE: &str = "用法: octoscode olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit|impl|week|cluster] [--cards] [--json]\n\n\
 事件日志的交付指标:每张卡多久、时间花在哪一段、打回多少、被什么打断。只读整个历史(归档 + 在用),不写任何东西。\n\
 --since / --until:只算这段时间内派出的卡(YYYY-MM-DD 或 RFC 3339,UTC;--until 不含当刻)。\n\
---by:按单元、实现方或派出的周分组。--cards:列出每张卡的明细。\n\
+--by:按单元、实现方、派出的周或下级集群(事件自报的 who.cluster)分组。--cards:列出每张卡的明细。\n\
 时长给中位数和 90 分位。外环的裁决(采认、打回、作废、搁置)都算介入,按事件自报的 who 分成人、agent、工具;没有 who 的旧事件算未标明。这是诊断,不是指标考核。\n\
 退出码:0;2 用法;4 日志读不了";
 
@@ -61,6 +61,9 @@ pub struct Row {
     pub unit: Option<String>,
     #[serde(rename = "impl")]
     pub implementer: Option<String>,
+    /// The lower cluster that worked on it, as its events say (`who.cluster`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
     pub dispatched: String,
     pub outcome: Outcome,
     pub to_claim: Option<i64>,
@@ -198,6 +201,9 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
             title: word(first, "title").to_string(),
             unit: first.unit.clone(),
             implementer: Some(word(first, "impl").to_string()).filter(|s| !s.is_empty()),
+            cluster: about
+                .iter()
+                .find_map(|e| e.who.as_ref().and_then(|who| who.cluster.clone())),
             dispatched: first.ts.clone(),
             outcome: Outcome::Open,
             to_claim: None,
@@ -603,7 +609,7 @@ pub fn run(argv: &[String]) -> i32 {
             "--by" => {
                 by = words
                     .next()
-                    .filter(|v| matches!(v.as_str(), "unit" | "impl" | "week"))
+                    .filter(|v| matches!(v.as_str(), "unit" | "impl" | "week" | "cluster"))
                     .cloned();
                 by.is_some()
             }
@@ -653,6 +659,7 @@ pub fn run(argv: &[String]) -> i32 {
         match by.as_deref() {
             Some("unit") => row.unit.clone().unwrap_or_else(|| "-".to_string()),
             Some("impl") => row.implementer.clone().unwrap_or_else(|| "-".to_string()),
+            Some("cluster") => row.cluster.clone().unwrap_or_else(|| "-".to_string()),
             _ => match DateTime::parse_from_rfc3339(&row.dispatched) {
                 Ok(t) => {
                     let week = t.with_timezone(&Utc).iso_week();

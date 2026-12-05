@@ -433,3 +433,82 @@ fn the_outer_watcher_compacts_a_log_that_grew_large() {
     // Small again: the next round does not try.
     assert!(!watch("1").contains("已压缩日志"));
 }
+
+/// Scenario: 属于上级卡的本地卡在交付之前不归档
+#[test]
+fn local_cards_of_an_upper_card_stay_until_it_is_delivered() {
+    let hub = Hub::new();
+    let log = hub.log();
+    for title in ["本地卡甲", "本地卡乙"] {
+        hub.ok(
+            &[
+                "relay",
+                "open",
+                "5",
+                "m07",
+                "--log",
+                &log,
+                "--title",
+                title,
+                "--skip-health",
+                "--allow-busy",
+            ],
+            "正文\n",
+        );
+    }
+    hub.settle(1, "m07");
+    hub.settle(2, "m07");
+    // Settled and old enough, but the delivery upward still has to read them.
+    let done = hub.compact(&["--keep-days", "0", "--keep", "0"]);
+    assert_eq!(done["cards_archived"], serde_json::json!([]), "{done}");
+
+    // Deliver (no code: neither card pushed a branch), from a work clone.
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    };
+    let (work, bare) = (hub.path("work"), hub.path("r.git"));
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(
+        hub.dir.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    for remote in ["low", "hub"] {
+        git(&work, &["remote", "add", remote, bare.to_str().unwrap()]);
+    }
+    git(&work, &["push", "-q", "hub", "main"]);
+    let said = hub.ok(
+        &[
+            "relay",
+            "deliver",
+            "5",
+            "--log",
+            &log,
+            "--repo",
+            work.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(said.contains("回执由主持发"), "{said}");
+
+    // Delivered: the cards go, the record that they were delivered stays.
+    let done = hub.compact(&["--keep-days", "0", "--keep", "0"]);
+    assert_eq!(done["cards_archived"], serde_json::json!([1, 2]), "{done}");
+    let kept: Vec<String> = std::fs::read_dir(hub.path("log"))
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+        .collect();
+    assert!(kept.concat().contains("\"kind\":\"relayed\""), "{kept:?}");
+}

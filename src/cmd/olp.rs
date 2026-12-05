@@ -408,6 +408,12 @@ const COMMANDS: &[Entry] = &[
         help: "随使用调整的阈值:list / set / revert / replay(换个值历史会怎样)/ auto(按症状试改,变差自动撤回)",
     },
     Entry {
+        group: "relay",
+        action: None,
+        target: Target::Rust(crate::olp::relay::run),
+        help: "下级集群的 hub:open 把上级的卡拆成本地卡 / status 看对应 / deliver 合成上级的分支并回执 / watch 值守 / init 建只跟上级 main 的仓库",
+    },
+    Entry {
         group: "board",
         action: Some("render"),
         target: Target::Rust(crate::olp::render::run),
@@ -730,6 +736,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("log", Some("metrics")) => meta_of(Hub, no, no),
         ("log", Some("symptoms")) => meta_of(Hub, None, no),
         ("tune", None) => meta_of(Hub, None, None),
+        ("relay", None) => meta_of(Hub, None, None),
         ("unit", None) | ("keepalive", None) | ("ask", None) => meta_of(Any, None, None),
         ("remote", None) => meta_of(Unit, None, no),
         ("repo", Some("init")) => meta_of(Hub, yes, no),

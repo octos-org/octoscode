@@ -28,6 +28,7 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号> --log <日�
   --review A[,B…]     单元里由哪些内环对抗复验
   --avoid 文本        这张卡不许碰的东西(文件、目录、接口);可重复
   --verify-of M       这是 #M 的回测卡:不能派给做 #M 的那台单元
+  --parent P          这张卡是上级卡 #P 拆出来的本地卡(下级 hub 上用,通常经 olp relay open)
   --wake 窗格         卡送到这台单元的这个窗格(进它的收件箱,由单元值守唤醒)
   --key K             幂等键;不给时由单元号、标题、正文与分工算出
   --by 署名           默认 hub
@@ -54,6 +55,8 @@ struct Args {
     review: Vec<String>,
     avoid: Vec<String>,
     verify_of: Option<u64>,
+    /// The upper cluster's card this local card is a part of (`olp relay`).
+    parent: Option<u64>,
     pane: Option<String>,
     stale_after: u64,
     skip_health: bool,
@@ -112,6 +115,16 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
                         .ok()
                         .filter(|n| *n > 0)
                         .ok_or("--verify-of 要一个卡号")?,
+                );
+            }
+            "--parent" => {
+                args.parent = Some(
+                    value()?
+                        .trim_start_matches('#')
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--parent 要一个上级卡号")?,
                 );
             }
             "--stale-after" => {
@@ -177,6 +190,9 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         if !ok {
             return Err("--key 只允许 [A-Za-z0-9._:/@+=-],最长 200".to_string());
         }
+    }
+    if args.board.is_some() && args.parent.is_some() {
+        return Err("--parent 只用于事件日志(--log)".to_string());
     }
     if args.board.is_some() {
         // On a Markdown board the signature is the whole `外环(…)` text.
@@ -462,6 +478,10 @@ pub fn run(argv: &[String]) -> i32 {
         for avoid in &args.avoid {
             said.push_str(&format!("\navoid={avoid}"));
         }
+        // The same text under another upper card is another card.
+        if let Some(parent) = args.parent {
+            said.push_str(&format!("\nparent={parent}"));
+        }
         let digest = Sha256::digest(said.as_bytes());
         let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
         format!("dispatch:{target}:{hex}")
@@ -482,6 +502,9 @@ pub fn run(argv: &[String]) -> i32 {
     }
     if let Some(original) = args.verify_of {
         data["verify_of"] = json!(original);
+    }
+    if let Some(parent) = args.parent {
+        data["parent"] = json!({ "card": parent });
     }
     let today = chrono::Local::now().date_naive();
     let mut reused: Option<u64> = None;
@@ -523,6 +546,17 @@ pub fn run(argv: &[String]) -> i32 {
                     "单元 {target} 现在不能接卡:{},{}",
                     unit::state_zh(health.state),
                     health.reasons.join(";")
+                ));
+            }
+            // A unit that is a whole cluster decides its own division of
+            // work: the upper card constrains the result only.
+            let is_cluster = health
+                .beat
+                .as_ref()
+                .is_some_and(|beat| beat.get("cluster").is_some_and(|c| c.is_object()));
+            if is_cluster && (args.implementer.is_some() || !args.review.is_empty()) {
+                return Err(format!(
+                    "单元 {target} 是一个下级集群:实现方和复验方由它的主持在拆卡时定,去掉 --impl 和 --review"
                 ));
             }
             if !args.allow_reviewers {

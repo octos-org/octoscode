@@ -43,6 +43,10 @@ const USAGE: &str = "用法: octoscode olp unit <动作>
     where <单元号>                       输出 local 或 remote
   单元上:
     heartbeat --unit <单元号> [--require agent,disk,full] [--disk-min-free 百分比]
+              [--cluster <本集群的日志目录> [--duty-project <项目目录>]]
+        --cluster:这台单元是一整个下级集群的 hub(docs/OLP_FEDERATION.md)。心跳另报本集群有几台单元、
+        几台可派、在手几张上级卡和本地卡;给了 --duty-project 时再报主审权锁有没有人持有(主持在不在)。
+        上级据此派卡:没有可派的本地单元、或主持不在时不派。
     host --pane <窗格> | --label <标签> … -- <主持的启动命令>   主持的保活,另见它的 --help
 退出码:0 成功;1 check 未通过;2 用法或输入错误;3 心跳被拒绝";
 
@@ -838,10 +842,51 @@ fn run_plugin_checks() -> Vec<Value> {
         .collect()
 }
 
+/// What a lower cluster's hub says about the cluster as a whole: its own
+/// units from its registry, the cards in hand from its log, and whether
+/// its outer-duty lock is held.
+fn cluster_report(log: &str, duty_project: Option<&str>) -> Result<Value, Fail> {
+    let events = super::log::Log::at(log)
+        .read()
+        .map_err(|e| Fail(USAGE_CODE, format!("读不了 --cluster 的日志: {e}")))?;
+    let units = report(DEFAULT_STALE);
+    let dispatchable = units
+        .iter()
+        .filter(|u| u["dispatchable"] == Value::Bool(true))
+        .count();
+    let today = chrono::Local::now().date_naive();
+    let mut scan = super::cards::scan(&events);
+    let local_cards = super::inbox::items(&mut scan, today, |_| true)
+        .into_iter()
+        .filter(|i| i.partition != super::inbox::Partition::Settled)
+        .count();
+    let upper_cards = super::relay::parents(&events)
+        .iter()
+        .filter(|p| p.in_hand())
+        .count();
+    let mut out = json!({
+        "units": units.len(),
+        "dispatchable": dispatchable,
+        "upper_cards": upper_cards,
+        "local_cards": local_cards,
+    });
+    if let Some(project) = duty_project {
+        out["host"] = json!(super::outer::duty_state(project) == "HELD");
+    }
+    Ok(out)
+}
+
 fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
     let args = parse(
         argv,
-        &["--unit", "--require", "--disk-min-free", "--ps-output"],
+        &[
+            "--unit",
+            "--require",
+            "--disk-min-free",
+            "--ps-output",
+            "--cluster",
+            "--duty-project",
+        ],
         &[],
     )?;
     if !args.rest.is_empty() {
@@ -895,7 +940,14 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         })
         .collect();
     checks.extend(run_plugin_checks());
-    let beat = json!({
+    let cluster = match args.get("--cluster") {
+        Some(log) => Some(cluster_report(log, args.get("--duty-project"))?),
+        None if args.get("--duty-project").is_some() => {
+            return usage_err("--duty-project 要和 --cluster 一起给");
+        }
+        None => None,
+    };
+    let mut beat = json!({
         "v": 1,
         "unit": unit,
         "hostname": this_host(),
@@ -912,6 +964,9 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         }).collect::<Vec<Value>>(),
         "reviewers": reviewer_status(),
     });
+    if let Some(cluster) = cluster {
+        beat["cluster"] = cluster;
+    }
     println!("{beat}");
     Ok(0)
 }
@@ -1043,7 +1098,21 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
         })
         .take(16)
         .collect();
-    let stored = json!({
+    // A lower cluster's own count of itself: small numbers and one flag.
+    let cluster = beat.get("cluster").filter(|c| c.is_object()).map(|c| {
+        let count = |key: &str| c.get(key).and_then(Value::as_u64).unwrap_or(0).min(100_000);
+        let mut out = json!({
+            "units": count("units"),
+            "dispatchable": count("dispatchable"),
+            "upper_cards": count("upper_cards"),
+            "local_cards": count("local_cards"),
+        });
+        if let Some(host) = c.get("host").and_then(Value::as_bool) {
+            out["host"] = json!(host);
+        }
+        out
+    });
+    let mut stored = json!({
         "v": 1,
         "unit": unit,
         "permission": permission,
@@ -1057,6 +1126,9 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
         // The hub's clock: staleness is judged by it alone.
         "received_at": now_seconds(),
     });
+    if let Some(cluster) = cluster {
+        stored["cluster"] = cluster;
+    }
     write_atomic(&heartbeat_path(unit), &format!("{stored}\n"))
         .map_err(|e| io_fail("写心跳失败", e))?;
     println!("received {unit}");
@@ -1132,6 +1204,19 @@ fn evaluate(row: &Row, now: f64, stale_after: u64) -> Health {
             ));
         }
     }
+    // A unit that is a whole cluster cannot take a card with nobody to
+    // give it to, or with nobody hosting.
+    if let Some(cluster) = beat.get("cluster").filter(|c| c.is_object()) {
+        if cluster["dispatchable"].as_u64() == Some(0) {
+            reasons.push(format!(
+                "下级集群没有可派的本地单元(共 {} 台)",
+                cluster["units"].as_u64().unwrap_or(0)
+            ));
+        }
+        if cluster["host"].as_bool() == Some(false) {
+            reasons.push("下级集群的主持不在(主审权锁没有人持有)".to_string());
+        }
+    }
     let state = if reasons.is_empty() {
         "healthy"
     } else {
@@ -1204,7 +1289,7 @@ pub fn report(stale_after: u64) -> Vec<Value> {
                     .cloned()
                     .unwrap_or_else(|| json!([]))
             };
-            json!({
+            let mut record = json!({
                 "unit": unit,
                 "state": h.state,
                 "dispatchable": h.state == "healthy",
@@ -1222,7 +1307,11 @@ pub fn report(stale_after: u64) -> Vec<Value> {
                 "backends": of("backends"),
                 "agents": of("agents"),
                 "reviewers": of("reviewers"),
-            })
+            });
+            if let Some(cluster) = beat.and_then(|b| b.get("cluster")) {
+                record["cluster"] = cluster.clone();
+            }
+            record
         })
         .collect()
 }
@@ -1282,6 +1371,21 @@ fn status(argv: &[String]) -> Result<i32, Fail> {
             reviewers_text(r),
             word("hostname"),
         );
+        if let Some(cluster) = r.get("cluster").filter(|c| c.is_object()) {
+            let n = |key: &str| cluster[key].as_u64().unwrap_or(0);
+            line.push_str(&format!(
+                "\t集群 {}/{} 台可派,在手上级 {} 张、本地 {} 张{}",
+                n("dispatchable"),
+                n("units"),
+                n("upper_cards"),
+                n("local_cards"),
+                match cluster["host"].as_bool() {
+                    Some(true) => ",主持在",
+                    Some(false) => ",主持不在",
+                    None => "",
+                }
+            ));
+        }
         let reasons: Vec<&str> = list(r, "reasons")
             .iter()
             .filter_map(Value::as_str)

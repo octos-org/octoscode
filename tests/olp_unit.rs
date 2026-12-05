@@ -919,3 +919,171 @@ fn unit_heartbeat_reports_reviewer_logins_without_judging_health() {
     let hb: serde_json::Value = serde_json::from_str(&beat_with(&missing, &missing)).unwrap();
     assert_eq!(hb["reviewers"][0]["installed"], false, "{hb}");
 }
+
+/// Scenario: 下级集群的 hub 以集群的身份上报,没有可派的本地单元或主持不在时上级不派卡
+#[test]
+fn a_lower_cluster_reports_itself_and_is_judged_as_a_whole() {
+    let (up, low) = (Hub::new(), Hub::new());
+    up.register("city-b", "hostb", "aa:bb:cc:dd:ee:0b");
+    // The lower hub's own log: one card of its own, one under upper card 7.
+    let log = low.dir.path().join("log");
+    let log = log.to_str().unwrap();
+    for words in [
+        vec!["card", "dispatch", "b1"],
+        vec!["relay", "open", "7", "b1"],
+    ] {
+        let mut cmd = Command::new(tool());
+        cmd.arg("olp").args(&words).args([
+            "--log",
+            log,
+            "--title",
+            words[1],
+            "--skip-health",
+            "--allow-busy",
+        ]);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all("正文\n".as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let said = |extra: &[&str]| -> serde_json::Value {
+        let mut args = vec![
+            "heartbeat",
+            "--unit",
+            "city-b",
+            "--require",
+            "disk",
+            "--cluster",
+            log,
+        ];
+        args.extend_from_slice(extra);
+        let out = low.run(&args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_str(&stdout(&out)).unwrap()
+    };
+    // What the upper hub makes of city-b when it says this about itself.
+    let judged = |cluster: serde_json::Value| -> (String, String) {
+        let mut beat = beat("city-b", "hostb", &["aa:bb:cc:dd:ee:0b"], &[("disk", true)]);
+        beat["cluster"] = cluster;
+        let out = up.receive(&beat);
+        assert!(out.status.success(), "{}", stderr(&out));
+        up.state_of("city-b", &[])
+    };
+
+    // No unit of its own yet: nobody to give a card to.
+    let cluster = said(&[])["cluster"].clone();
+    assert_eq!(
+        cluster,
+        serde_json::json!({"units": 0, "dispatchable": 0, "upper_cards": 1, "local_cards": 2})
+    );
+    let (state, why) = judged(cluster);
+    assert_eq!(state, "degraded");
+    assert!(why.contains("下级集群没有可派的本地单元(共 0 台)"), "{why}");
+    let refused = up.run(&["check", "city-b"]);
+    assert_eq!(refused.status.code(), Some(1));
+
+    // One healthy unit below: the cluster can take cards.
+    low.register("b1", "b1h", "aa:bb:cc:dd:ee:b1");
+    assert!(
+        low.receive(&beat(
+            "b1",
+            "b1h",
+            &["aa:bb:cc:dd:ee:b1"],
+            &[("disk", true)]
+        ))
+        .status
+        .success()
+    );
+    let cluster = said(&[])["cluster"].clone();
+    assert_eq!(cluster["units"], 1);
+    assert_eq!(cluster["dispatchable"], 1);
+    assert_eq!(judged(cluster.clone()).0, "healthy");
+    assert!(up.run(&["check", "city-b"]).status.success());
+    let text = stdout(&up.run(&["status"]));
+    assert!(
+        text.contains("集群 1/1 台可派,在手上级 1 张、本地 2 张"),
+        "{text}"
+    );
+    assert_eq!(up.status(&[])["units"][0]["cluster"]["upper_cards"], 1);
+    // A card for a whole cluster does not say who implements or reviews.
+    let dispatch = |extra: &[&str]| {
+        let upper_log = up.dir.path().join("log");
+        let mut cmd = Command::new(tool());
+        cmd.args([
+            "olp",
+            "card",
+            "dispatch",
+            "city-b",
+            "--title",
+            "给下级集群",
+            "--log",
+        ])
+        .arg(&upper_log)
+        .args(extra)
+        .env("OLP_UNITS_DIR", up.units_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all("正文\n".as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let roles = dispatch(&[
+        "--impl",
+        "octoscode",
+        "--review",
+        "codex",
+        "--allow-reviewers",
+    ]);
+    assert_eq!(roles.status.code(), Some(1), "{}", stderr(&roles));
+    assert!(
+        stderr(&roles).contains("是一个下级集群"),
+        "{}",
+        stderr(&roles)
+    );
+    assert!(dispatch(&[]).status.success());
+
+    // With a project named, the heartbeat says whether the outer-duty lock
+    // is held; nobody holds this one.
+    let project = low.dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let with_duty = said(&["--duty-project", project.to_str().unwrap()])["cluster"].clone();
+    assert_eq!(with_duty["host"], false, "{with_duty}");
+    let (state, why) = judged(with_duty);
+    assert_eq!(state, "degraded");
+    assert!(why.contains("下级集群的主持不在"), "{why}");
+    let mut hosted = cluster.clone();
+    hosted["host"] = serde_json::json!(true);
+    assert_eq!(judged(hosted).0, "healthy");
+    assert!(stdout(&up.run(&["status"])).contains(",主持在"));
+
+    // Only small numbers and the one flag are kept.
+    judged(serde_json::json!({
+        "units": 9_999_999u64, "dispatchable": "many", "host": "yes", "note": "<script>"
+    }));
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(up.heartbeat_file("city-b")).unwrap())
+            .unwrap();
+    assert_eq!(
+        stored["cluster"],
+        serde_json::json!({"units": 100_000, "dispatchable": 0, "upper_cards": 0, "local_cards": 0})
+    );
+
+    let bare = low.run(&["heartbeat", "--unit", "city-b", "--duty-project", "x"]);
+    assert_eq!(bare.status.code(), Some(2), "{}", stderr(&bare));
+}

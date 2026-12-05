@@ -112,7 +112,7 @@ stdin 给它(`OLP_NOTIFY_KIND` 是 `new`/`returned`/`quiet`,`OLP_NOTIFY_CARDS` �
 | `olp log compact <日志目录> [--keep-days 14] [--keep 10] [--if-over MiB] [--dry-run] [--json]` | Rust(`src/olp/compact.rs`) | hub |
 | `olp log history <日志目录> [--card N] [--json]` | Rust(`src/olp/compact.rs`) | hub |
 | `olp remote usage <N> [--in N] [--out N] [--cost 美元] [--seconds 秒] [--model M]` | Rust(`src/olp/client.rs`) | 单元 |
-| `olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit\|impl\|week] [--cards] [--json]` | Rust(`src/olp/metrics.rs`) | hub |
+| `olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit\|impl\|week\|cluster] [--cards] [--json]` | Rust(`src/olp/metrics.rs`) | hub |
 | `olp log symptoms <日志目录> [--window 7] [--min-cards 5] [--now 时刻] [--record] [--json]` | Rust(`src/olp/symptom.rs`) | hub |
 | `olp tune list\|set\|revert\|replay\|auto <日志目录> … [--unit 单元]` | Rust(`src/olp/tune.rs`) | hub |
 
@@ -171,11 +171,45 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 |---|---|---|
 | `olp unit register\|set-state\|status\|check\|where …` | Rust(`src/olp/unit.rs`),原 `olp-unit.py` 同名子命令 | hub |
 | `olp unit receive [--unit U]` | Rust,原 `olp-unit.py receive` | hub(ssh 强制命令) |
-| `olp unit heartbeat --unit U [--require …]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
+| `olp unit heartbeat --unit U [--require …] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
 | `olp unit host --pane <窗格> \| --label <标签> … -- <主持的启动命令>` | Rust(`src/olp/unithost.rs`,新增):主持的窗格里没有程序时重新启动它并送接班提示 | 单元 |
 
 登记文件与心跳文件的格式不变,hub 换二进制不用重新登记。`OCTOSCODE_OLP_LEGACY=1` 改跑原脚本。
 还没迁移的脚本(派卡、汇总、提问、体检、保活)仍直接调用 `olp-unit.py`,所以脚本暂时保留。
+
+### 2.4b 下级集群(relay)——把上级的一张卡拆成本地卡再交回
+
+| 新命令 | 现在的入口 | 在哪运行 |
+|---|---|---|
+| `olp relay open <上级卡号> <单元> --log <日志目录> --title <标题> [派卡选项]` | Rust(`src/olp/relay.rs`) | 下级 hub |
+| `olp relay status [<上级卡号>] --log <日志目录> [--json]` | Rust(`src/olp/relay.rs`) | 下级 hub |
+| `olp relay deliver <上级卡号> --log <日志目录> [--repo <工作克隆>] [--from low] [--to hub] [--base main] [--verified-by 署名] [--ack] [--dry-run]` | Rust(`src/olp/relay.rs`) | 下级 hub |
+| `olp relay watch --log <日志目录> [--notify <命令>] [--auto-ack] [--once] [--interval 秒]` | Rust(`src/olp/relay.rs`) | 下级 hub |
+| `olp relay init <裸仓库> --board <日志目录> --from <上级仓库地址> [--base main] [--ssh-command <命令>]` | Rust(`src/olp/relay.rs`) | 下级 hub |
+
+一个集群可以整体登记成另一个集群的一台单元(`docs/OLP_FEDERATION.md`,`specs/task-olp-relay.spec.md`)。
+下级 hub 的主持用 `relay open` 把上级的卡拆成本地卡:就是一次 `card dispatch`,事件里多记一项
+`parent`(上级卡号)。对应关系只在下级的日志里,上级不需要知道。`relay status` 按上级卡列出本地卡
+各自到哪一步:本地卡(作废的不算)全部采认即可交付;有回执 `blocked` / `wontdo` 的等主持判断。
+
+`relay deliver` 在一个工作克隆里(远程 `--from` 是下级 hub 的仓库,`--to` 是上级的)把本地卡的
+`task/<本地卡号>` 依次合进上级的 `task/<上级卡号>`,不压缩提交,经 `repo push` 推上去——两边的卡号
+各管各的,不靠人改分支名。上级已有这条分支(被打回后再交付)时接着它合,所以推送总是快进。带 `--ack`
+时再把本地卡的用量逐条转报到上级的卡上,并回执 `done`,证据由本地卡的回执拼成,写明每张是哪台单元、
+谁回执的。交付在下级日志里记一条 `relayed` 事件;同一批本地卡不交付两次,上级打回后本地卡有了新动静
+(打回、重做、新卡)才能再交付。没有本地卡推过分支时只回执,不推分支。合并冲突时撤销合并、退出码 1。
+压缩日志(`log compact`)不归档还没交付的本地卡。
+
+`relay watch` 是值守:上级卡可以交付时通知主持一次(`--notify`,短句从 stdin,`OLP_NOTIFY_KIND=ready`,
+`OLP_NOTIFY_CARDS` 是上级卡号),本地卡回执了 `blocked` / `wontdo` 时通知一次(`held`);带 `--auto-ack`
+时可以交付就直接交付并回执,失败时通知(`failed`)。`relay init` 建下级 hub 的仓库:同 `repo init`,
+另加远程 `up`,只跟上级的 `--base` 分支,不带上级的 `task/*`。
+
+下级 hub 的心跳带 `--cluster <本集群的日志目录>` 时另报集群的情况:几台本地单元、几台可派、在手几张
+上级卡和本地卡;给了 `--duty-project` 时再报主审权锁有没有人持有。上级的 `unit status` 显示这些,
+派卡检查据此拒绝:没有可派的本地单元、或主持不在时不派。派给这样的单元的卡不能带 `--impl` / `--review`
+(内部分工由下级的主持定)。下级的单元配置里写 `cluster = <名字>`(或环境变量 `OLP_ACTOR_CLUSTER`)后,
+它写到上级日志的事件在 `who` 里带 `cluster`,`log metrics --by cluster` 按它分组。
 
 ### 2.5 远程写板(remote)——单元写 hub 的黑板
 
@@ -295,7 +329,7 @@ git 钩子、单元工作仓库的 receivepack/uploadpack、保活任务、ssh �
 ## 5. 怎么运行(第一步)
 
 二进制里打包了全部 `scripts/olp-*`、skill 正文,以及 skill 与上岗卡引用到的全部文档
-(上岗卡、BOOT、协议、集群与单机文档等,`docs/` 下 16 份;某份文档提到的 `docs/*.md`
+(上岗卡、BOOT、协议、集群与单机文档等,`docs/` 下 18 份;某份文档提到的 `docs/*.md`
 没打包时单元测试失败)。第一次运行时把它们解到
 `~/.octos/outer/olp-bundle/<内容哈希>/`(环境变量 `OCTOSCODE_OLP_BUNDLE` 可改根目录),
 之后复用;同一版本的二进制总是同一个目录,不同版本互不覆盖。脚本之间的相对关系(同目录

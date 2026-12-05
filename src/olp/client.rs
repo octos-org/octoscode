@@ -106,7 +106,9 @@ fn send(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
         request.first().map(String::as_str),
         Some("ack" | "progress" | "usage" | "question" | "alert")
     );
-    if let Some(who) = super::who::word().filter(|_| writes) {
+    // A unit that is a whole cluster says so in its conf (`cluster = …`).
+    let cluster = conf().get("cluster").cloned();
+    if let Some(who) = super::who::word(cluster.as_deref()).filter(|_| writes) {
         let mut said = vec![who];
         said.extend(request.iter().cloned());
         let reply = send_words(link, &said, stdin)?;

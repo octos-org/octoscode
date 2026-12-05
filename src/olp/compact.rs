@@ -92,11 +92,15 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
         .flat_map(|unit| cards::pending_for(events, unit))
         .map(|pending| pending.number)
         .collect();
+    let relaying = super::relay::undelivered(events);
     let mut going: BTreeSet<u64> = settled
         .iter()
         .copied()
         .filter(|card| !recent.contains(card) && first.contains_key(card))
         .filter(|card| !undelivered.contains(card))
+        // A local card of an upper card not delivered since: the delivery
+        // still has to read it (`olp relay`).
+        .filter(|card| !relaying.contains(card))
         .filter(|card| last.get(card).is_some_and(|e| old(e)))
         .collect();
     // A card that stays keeps the card it is a re-test of.
@@ -128,8 +132,10 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
                     .and_then(|v| v.as_str())
                     .is_some_and(|id| open_questions.contains(id));
             // A knob's value is its last change, however old; so is a
-            // unit's state.
-            asks_open || matches!(event.kind.as_str(), "tuned" | "unit_state") || !old(event)
+            // unit's state, and that an upper card was delivered.
+            asks_open
+                || matches!(event.kind.as_str(), "tuned" | "unit_state" | "relayed")
+                || !old(event)
         }
     };
     let gone = going

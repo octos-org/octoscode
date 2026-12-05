@@ -32,6 +32,10 @@ pub struct Who {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The lower cluster the writer belongs to, when the unit is a whole
+    /// cluster (docs/OLP_FEDERATION.md). Its own word, like the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
 }
 
 const KINDS: [&str; 3] = ["human", "agent", "tool"];
@@ -70,6 +74,7 @@ pub fn speak_as_tool() {
         kind: "tool".to_string(),
         agent: None,
         model: None,
+        cluster: from_env("OLP_ACTOR_CLUSTER"),
     }));
 }
 
@@ -83,12 +88,14 @@ pub fn here() -> Option<Who> {
 
 fn find() -> Option<Who> {
     let model = from_env("OLP_ACTOR_MODEL");
+    let cluster = from_env("OLP_ACTOR_CLUSTER");
     if let Ok(kind) = std::env::var("OLP_ACTOR_KIND") {
         let kind = kind.trim().to_string();
         return KINDS.contains(&kind.as_str()).then(|| Who {
             agent: from_env("OLP_ACTOR_AGENT").filter(|_| kind == "agent"),
             model: model.filter(|_| kind == "agent"),
             kind,
+            cluster,
         });
     }
     // In this crate's own unit tests nothing is looked up: what runs the
@@ -101,12 +108,14 @@ fn find() -> Option<Who> {
             kind: "agent".to_string(),
             agent: Some(agent),
             model,
+            cluster,
         });
     }
     (std::io::stdin().is_terminal() || std::io::stderr().is_terminal()).then(|| Who {
         kind: "human".to_string(),
         agent: None,
         model: None,
+        cluster,
     })
 }
 
@@ -180,17 +189,22 @@ fn agent_above() -> Option<String> {
     None
 }
 
-/// The first word of a unit's request, when the writer is known.
-pub fn word() -> Option<String> {
+/// The first word of a unit's request, when the writer is known:
+/// `who=<kind>[,<agent>[,<model>[,<cluster>]]]`. `cluster` is this unit's
+/// own (its conf), for a writer that did not say one.
+pub fn word(cluster: Option<&str>) -> Option<String> {
     let who = here()?;
+    let cluster = who.cluster.clone().or_else(|| cluster.and_then(clean));
+    let fields = [
+        who.agent.as_deref(),
+        who.model.as_deref(),
+        cluster.as_deref(),
+    ];
+    let last = fields.iter().rposition(Option::is_some);
     let mut word = format!("{WORD}{}", who.kind);
-    if who.agent.is_some() || who.model.is_some() {
+    for field in &fields[..last.map_or(0, |at| at + 1)] {
         word.push(',');
-        word.push_str(who.agent.as_deref().unwrap_or(""));
-    }
-    if let Some(model) = &who.model {
-        word.push(',');
-        word.push_str(model);
+        word.push_str(field.unwrap_or(""));
     }
     Some(word)
 }
@@ -210,6 +224,7 @@ pub fn from_word(word: &str) -> Option<Who> {
     }
     let agent = parts.next().and_then(clean);
     let model = parts.next().and_then(clean);
+    let cluster = parts.next().and_then(clean);
     if parts.next().is_some() {
         return None;
     }
@@ -217,6 +232,7 @@ pub fn from_word(word: &str) -> Option<Who> {
         agent: agent.filter(|_| kind == "agent"),
         model: model.filter(|_| kind == "agent"),
         kind,
+        cluster,
     })
 }
 
@@ -245,14 +261,26 @@ mod tests {
             kind: "agent".to_string(),
             agent: Some("codex".to_string()),
             model: Some("gpt-5.2".to_string()),
+            cluster: None,
         };
         assert_eq!(from_word("who=agent,codex,gpt-5.2"), Some(who));
+        // A person in a lower cluster: the empty fields keep their places.
+        assert_eq!(
+            from_word("who=human,,,city-b"),
+            Some(Who {
+                kind: "human".to_string(),
+                agent: None,
+                model: None,
+                cluster: Some("city-b".to_string()),
+            })
+        );
         assert_eq!(
             from_word("who=human,codex"),
             Some(Who {
                 kind: "human".to_string(),
                 agent: None,
-                model: None
+                model: None,
+                cluster: None,
             })
         );
         assert_eq!(from_word("who=root"), None);
@@ -261,10 +289,11 @@ mod tests {
             Some(Who {
                 kind: "agent".to_string(),
                 agent: None,
-                model: None
+                model: None,
+                cluster: None,
             })
         );
-        assert_eq!(from_word("who=agent,a,b,c"), None);
+        assert_eq!(from_word("who=agent,a,b,c,d"), None);
         assert_eq!(from_word("ack"), None);
     }
 }
