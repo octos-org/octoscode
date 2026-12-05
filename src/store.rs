@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
-use octos_core::app_ui::{AppUiError, AppUiEvent, AppUiSnapshot};
-use octos_core::ui_protocol::{
+use octos_core::{Message, MessageRole, SessionKey, TaskId, ThreadId};
+use octos_ui_protocol::app_ui::{AppUiError, AppUiEvent, AppUiSnapshot};
+use octos_ui_protocol::ui_protocol::{
     ApprovalAutoResolvedEvent, ApprovalCancelledEvent, ApprovalDecidedEvent, ApprovalId,
     ApprovalRespondParams, DiffPreviewGetParams, EnvelopeToolEndStatus, EnvelopeV2,
     EnvelopeV2Notification, HydratedMessage, InputItem, MessageDeltaEvent, PayloadV2,
@@ -13,7 +14,6 @@ use octos_core::ui_protocol::{
     TurnTerminalOutcome, UiContextState, UiNotification, UiProgressEvent,
     UserQuestionRequestedEvent,
 };
-use octos_core::{Message, MessageRole, SessionKey, TaskId, ThreadId};
 use serde_json::Value;
 
 use crate::{
@@ -1383,16 +1383,18 @@ impl Store {
                         created: std::time::Instant::now(),
                     },
                 );
-                let open = AppUiCommand::OpenSession(octos_core::ui_protocol::SessionOpenParams {
-                    client_commands: None,
-                    session_id,
-                    topic: None,
-                    profile_id: Some(entry.profile_id.clone()),
-                    cwd: Some(entry.cwd.clone()),
-                    sandbox: None,
-                    after: None,
-                    session_ref: None,
-                });
+                let open =
+                    AppUiCommand::OpenSession(octos_ui_protocol::ui_protocol::SessionOpenParams {
+                        client_commands: None,
+                        session_id,
+                        topic: None,
+                        profile_id: Some(entry.profile_id.clone()),
+                        cwd: Some(entry.cwd.clone()),
+                        sandbox: None,
+                        after: None,
+                        session_ref: None,
+                        work_mode: None,
+                    });
                 if first_open.is_none() {
                     first_open = Some(open);
                 } else {
@@ -1431,7 +1433,7 @@ impl Store {
         )
         .into_owned();
         Some(AppUiCommand::OpenSession(
-            octos_core::ui_protocol::SessionOpenParams {
+            octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id,
                 topic: None,
@@ -1440,6 +1442,7 @@ impl Store {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             },
         ))
     }
@@ -1497,7 +1500,7 @@ impl Store {
         );
         self.state.status = t!("status.peer_staged_by_agent", slug = display_name).into_owned();
         Some(AppUiCommand::OpenSession(
-            octos_core::ui_protocol::SessionOpenParams {
+            octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id,
                 topic: None,
@@ -1506,6 +1509,7 @@ impl Store {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             },
         ))
     }
@@ -1710,7 +1714,7 @@ impl Store {
             });
         }
         let prompt = Self::peer_kickoff_prompt(&kickoff.brief, &kickoff.brief_path);
-        let turn_id = octos_core::ui_protocol::TurnId::new();
+        let turn_id = octos_ui_protocol::ui_protocol::TurnId::new();
         self.state.record_submitted_user_prompt(
             session_id.clone(),
             turn_id.clone(),
@@ -2576,7 +2580,7 @@ impl Store {
     fn cached_goal_for_transition(
         &self,
         session_id: &SessionKey,
-    ) -> Result<octos_core::ui_protocol::UiGoalRecord, Option<String>> {
+    ) -> Result<octos_ui_protocol::ui_protocol::UiGoalRecord, Option<String>> {
         let goal = self
             .state
             .session_autonomy_for(session_id)
@@ -2874,9 +2878,9 @@ impl Store {
             LocalAction::SetThinking => self.dispatch_set_thinking(inline_args.unwrap_or_default()),
             LocalAction::Btw => self.dispatch_btw(inline_args.unwrap_or_default()),
             LocalAction::OpenProfilesSurface => {
-                self.refresh_profiles();
+                let cmd = self.refresh_profiles();
                 self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
-                None
+                cmd
             }
             LocalAction::CreateNewProfile => {
                 self.reset_onboarding_for_new_profile();
@@ -2888,10 +2892,7 @@ impl Store {
                 self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_ACTIONS));
                 None
             }
-            LocalAction::SetProfileDefault(id) => {
-                self.dispatch_set_profile_default(&id);
-                None
-            }
+            LocalAction::SetProfileDefault(id) => self.dispatch_set_profile_default(&id),
             LocalAction::SwitchToProfile(id) => self.dispatch_switch_to_profile(&id),
             LocalAction::RequestDeleteProfile(id) => {
                 self.state.onboarding.selected_profile = Some(id);
@@ -2900,10 +2901,7 @@ impl Store {
                 ));
                 None
             }
-            LocalAction::ConfirmDeleteProfile(id) => {
-                self.dispatch_delete_profile(&id);
-                None
-            }
+            LocalAction::ConfirmDeleteProfile(id) => self.dispatch_delete_profile(&id),
             LocalAction::RequestRemoveModel(request) => {
                 self.state.onboarding.pending_model_removal = Some(*request);
                 self.open_menu(MenuId::from(
@@ -2971,6 +2969,7 @@ impl Store {
                         cursor: None,
                         limit: None,
                         workspace_id: None,
+                        work_mode: None,
                     }))
                 } else if !self.state.resume_list_loaded {
                     // `/resume <query>` before the list ever loaded: the local
@@ -2995,6 +2994,7 @@ impl Store {
                         cursor: None,
                         limit: None,
                         workspace_id: None,
+                        work_mode: None,
                     }))
                 } else {
                     // `/resume <query>` shortcut: resolve to a session id
@@ -3115,19 +3115,34 @@ impl Store {
         )
     }
 
-    /// Re-read the on-disk profile ids + `default-profile` pointer into state so
-    /// the profiles surface renders current truth (on open, and after a
-    /// set-default / delete). No-op for a remote launch (no local data dir).
-    fn refresh_profiles(&mut self) {
-        // Reopening the surface ends any in-progress "create new" intent.
+    fn server_supports_method(&self, method: &str) -> bool {
+        self.state
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.supports_method(method))
+    }
+
+    /// Refresh profile ids + default pointer. When the connected server
+    /// advertises OUP `profile/list`, also emits `AppUiCommand::ProfileList`
+    /// so remote and local servers both converge on server-owned truth; falls
+    /// back cleanly to local disk enumeration on legacy servers.
+    fn refresh_profiles(&mut self) -> Option<AppUiCommand> {
         self.state.onboarding.creating_new_profile = false;
-        let Some(data_dir) = self.state.onboarding.profiles_data_dir.clone() else {
-            return;
-        };
-        let data_dir = std::path::Path::new(&data_dir);
-        self.state.onboarding.available_profiles =
-            crate::profiles::enumerate_profile_ids(&data_dir.join("profiles"));
-        self.state.onboarding.default_profile = crate::profiles::read_default_profile(data_dir);
+        if let Some(data_dir) = self.state.onboarding.profiles_data_dir.clone() {
+            let data_dir = std::path::Path::new(&data_dir);
+            self.state.onboarding.available_profiles =
+                crate::profiles::enumerate_profile_ids(&data_dir.join("profiles"));
+            self.state.onboarding.default_profile = crate::profiles::read_default_profile(data_dir);
+        }
+        if self.server_supports_method(octos_ui_protocol::ui_protocol::methods::PROFILE_LIST) {
+            Some(AppUiCommand::ProfileList(
+                octos_ui_protocol::ui_protocol::ProfileListParams {
+                    include_sub_accounts: false,
+                },
+            ))
+        } else {
+            None
+        }
     }
 
     /// "Use this profile" from the profiles surface: switch the active session to
@@ -3151,7 +3166,7 @@ impl Store {
         );
         self.state.status = t!("status.switching_profile", profile = id.to_string()).into_owned();
         Some(AppUiCommand::OpenSession(
-            octos_core::ui_protocol::SessionOpenParams {
+            octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id,
                 topic: None,
@@ -3160,6 +3175,7 @@ impl Store {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             },
         ))
     }
@@ -3175,29 +3191,36 @@ impl Store {
             .or_else(|| self.launch_workspace_cwd())
     }
 
-    /// Set the given profile as the machine default (writes the `default-profile`
-    /// pointer), refreshes, and returns to the profiles list.
-    fn dispatch_set_profile_default(&mut self, id: &str) {
+    /// Set the given profile as the default via OUP `profile/set_default` when
+    /// advertised by the server, falling back to local disk on legacy servers.
+    fn dispatch_set_profile_default(&mut self, id: &str) -> Option<AppUiCommand> {
+        if self.server_supports_method(octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT)
+        {
+            self.state.onboarding.selected_profile = None;
+            self.close_all_menus();
+            self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
+            return Some(AppUiCommand::ProfileSetDefault(
+                octos_ui_protocol::ui_protocol::ProfileSetDefaultParams {
+                    profile_id: id.to_owned(),
+                },
+            ));
+        }
         let Some(data_dir) = self.state.onboarding.profiles_data_dir.clone() else {
             self.state.status = t!("status.profiles_no_data_dir").into_owned();
-            return;
+            return None;
         };
         let data_dir_path = std::path::Path::new(&data_dir);
-        // Guard against a stale menu (or a concurrent instance) making a
-        // since-deleted profile the machine default: only write the pointer to a
-        // profile that still exists on disk. On a miss, refresh so the surface
-        // reflects reality.
         if !crate::profiles::enumerate_profile_ids(&data_dir_path.join("profiles"))
             .iter()
             .any(|existing| existing == id)
         {
             self.state.status =
                 t!("status.profile_default_failed", error = id.to_string()).into_owned();
-            self.refresh_profiles();
+            let _ = self.refresh_profiles();
             self.state.onboarding.selected_profile = None;
             self.close_all_menus();
             self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
-            return;
+            return None;
         }
         match crate::profiles::set_default_profile(data_dir_path, id) {
             Ok(()) => {
@@ -3209,21 +3232,16 @@ impl Store {
                     t!("status.profile_default_failed", error = error.to_string()).into_owned();
             }
         }
-        self.refresh_profiles();
+        let _ = self.refresh_profiles();
         self.state.onboarding.selected_profile = None;
         self.close_all_menus();
         self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
+        None
     }
 
-    /// Delete the given profile from disk (guarding the profile the current
-    /// session is using), refresh, and return to the profiles list.
-    fn dispatch_delete_profile(&mut self, id: &str) {
-        // Never delete a profile that ANY open session is running on — the
-        // backend may have it loaded and removing its files under a live session
-        // is unsafe. Checks every open session (they accumulate across switches),
-        // by each session's runtime/own profile — NOT `current_profile_for_
-        // onboarding` (which falls back through loaded llm/skills state and would
-        // wrongly block a profile whose data merely happens to be loaded).
+    /// Delete the given profile (guarding any profile with an open session)
+    /// via OUP `profile/delete` when advertised, else legacy local disk.
+    fn dispatch_delete_profile(&mut self, id: &str) -> Option<AppUiCommand> {
         if self.profile_has_open_session(id) {
             self.state.status = t!(
                 "status.profile_delete_active_blocked",
@@ -3233,11 +3251,21 @@ impl Store {
             self.state.onboarding.selected_profile = None;
             self.close_all_menus();
             self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
-            return;
+            return None;
+        }
+        if self.server_supports_method(octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE) {
+            self.state.onboarding.selected_profile = None;
+            self.close_all_menus();
+            self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
+            return Some(AppUiCommand::ProfileDelete(
+                octos_ui_protocol::ui_protocol::ProfileDeleteParams {
+                    profile_id: id.to_owned(),
+                },
+            ));
         }
         let Some(data_dir) = self.state.onboarding.profiles_data_dir.clone() else {
             self.state.status = t!("status.profiles_no_data_dir").into_owned();
-            return;
+            return None;
         };
         match crate::profiles::delete_profile(std::path::Path::new(&data_dir), id) {
             Ok(()) => {
@@ -3249,10 +3277,11 @@ impl Store {
                     t!("status.profile_delete_failed", error = error.to_string()).into_owned();
             }
         }
-        self.refresh_profiles();
+        let _ = self.refresh_profiles();
         self.state.onboarding.selected_profile = None;
         self.close_all_menus();
         self.open_menu(MenuId::from(crate::menu::registry::MENU_PROFILE_PICKER));
+        None
     }
 
     /// Resolve a `/resume <query>` argument to a known session id, in priority
@@ -3382,12 +3411,14 @@ impl Store {
             // section only one of them asks for is lost whenever the other
             // wins the race.
             include: vec![
-                octos_core::ui_protocol::hydrate_sections::MESSAGES.into(),
-                octos_core::ui_protocol::hydrate_sections::THREADS.into(),
-                octos_core::ui_protocol::hydrate_sections::TURNS.into(),
-                octos_core::ui_protocol::hydrate_sections::PENDING_APPROVALS.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::MESSAGES.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::THREADS.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::TURNS.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::PENDING_APPROVALS.into(),
                 "pending_questions".into(),
             ],
+            session_ref: None,
+            message_cursor: None,
         }))
     }
 
@@ -3713,7 +3744,7 @@ impl Store {
         self.state.status = t!("status.btw_answering").into_owned();
         self.state.scroll_transcript_to_latest();
         Some(AppUiCommand::SessionBtw(
-            octos_core::ui_protocol::SessionBtwParams {
+            octos_ui_protocol::ui_protocol::SessionBtwParams {
                 session_id,
                 topic: None,
                 question,
@@ -3722,7 +3753,7 @@ impl Store {
     }
 
     fn dispatch_set_thinking(&mut self, inline_args: &str) -> Option<AppUiCommand> {
-        use octos_core::ui_protocol::ReasoningEffortLevel as L;
+        use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
         let arg = inline_args.trim().to_ascii_lowercase();
         if arg.is_empty() {
             self.open_menu(MenuId::from(crate::menu::registry::MENU_THINKING));
@@ -3747,9 +3778,9 @@ impl Store {
     /// `/thinking` selection menu.
     fn dispatch_set_thinking_level(
         &mut self,
-        level: Option<octos_core::ui_protocol::ReasoningEffortLevel>,
+        level: Option<octos_ui_protocol::ui_protocol::ReasoningEffortLevel>,
     ) -> Option<AppUiCommand> {
-        use octos_core::ui_protocol::ReasoningEffortLevel as L;
+        use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
         let Some(session_id) = self.active_session().map(|s| s.id.clone()) else {
             self.state.status = t!("thinking.no_session").to_string();
             return None;
@@ -5354,6 +5385,7 @@ impl Store {
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         }))
     }
 
@@ -6903,7 +6935,7 @@ impl Store {
     ///
     /// Extension set mirrors the server's `vision::is_image` — attaching
     /// anything else would be silently dropped by the vision filter.
-    fn image_media_from_prompt(prompt: &str) -> Vec<octos_core::ui_protocol::FileRef> {
+    fn image_media_from_prompt(prompt: &str) -> Vec<octos_ui_protocol::ui_protocol::FileRef> {
         /// Bound the attach count so a payload cannot balloon.
         const MAX_TURN_IMAGES: usize = 4;
         /// Bound the candidate scan independently of successes: a prompt with
@@ -6987,7 +7019,7 @@ impl Store {
             if !seen.insert(abs_str.clone()) {
                 continue;
             }
-            media.push(octos_core::ui_protocol::FileRef {
+            media.push(octos_ui_protocol::ui_protocol::FileRef {
                 path: abs_str,
                 mime: mime.to_owned(),
                 size_bytes: meta.len(),
@@ -7018,7 +7050,7 @@ impl Store {
         // finished/failed sub-agent chips right away (the linger sweep would
         // get them within AGENT_TERMINAL_LINGER anyway).
         self.prune_terminal_agents_on_submit(&session_id);
-        let turn_id = octos_core::ui_protocol::TurnId::new();
+        let turn_id = octos_ui_protocol::ui_protocol::TurnId::new();
         self.state.record_submitted_user_prompt(
             session_id.clone(),
             turn_id.clone(),
@@ -7865,7 +7897,7 @@ impl Store {
             .capabilities
             .as_ref()
             .is_some_and(|capabilities| {
-                capabilities.supports_method(octos_core::ui_protocol::methods::TASK_CANCEL)
+                capabilities.supports_method(octos_ui_protocol::ui_protocol::methods::TASK_CANCEL)
             });
         if !task_control_supported {
             self.state.status = t!("status.task_control_unavailable").into_owned();
@@ -7877,7 +7909,7 @@ impl Store {
             .map(|session| session.id.clone());
         self.state.status = t!("status.requested_cancel", title = title).into_owned();
         Some(AppUiCommand::CancelTask(
-            octos_core::ui_protocol::TaskCancelParams {
+            octos_ui_protocol::ui_protocol::TaskCancelParams {
                 task_id,
                 session_id,
                 profile_id: None,
@@ -7932,7 +7964,10 @@ impl Store {
                 self.state.focus = FocusPane::Transcript;
                 return None;
             }
-            let request_id = format!("diff-{}", octos_core::ui_protocol::PreviewId::new().0);
+            let request_id = format!(
+                "diff-{}",
+                octos_ui_protocol::ui_protocol::PreviewId::new().0
+            );
             self.state.diff_preview = crate::model::DiffPreviewPaneState {
                 active: true,
                 loading: true,
@@ -8126,19 +8161,62 @@ impl Store {
     /// re-running the hydrate matcher would take the unattributed clear-all
     /// fallback on the re-emitted message.
     fn apply_non_hydrate_error(&mut self, code: String, message: String) -> Option<AppUiCommand> {
+        self.apply_attributed_error(code, message, None, None)
+    }
+
+    fn apply_attributed_error(
+        &mut self,
+        code: String,
+        message: String,
+        attributed_method: Option<&str>,
+        attributed_request_id: Option<&str>,
+    ) -> Option<AppUiCommand> {
+        let is_workspace_diff_error = match attributed_method {
+            Some("diff/workspace/get") => {
+                attributed_request_id.is_none()
+                    || self
+                        .state
+                        .diff_preview
+                        .workspace_request_id
+                        .as_deref()
+                        .is_none_or(|id| attributed_request_id == Some(id))
+            }
+            Some(_) => false,
+            None => {
+                message.contains("diff/workspace/get")
+                    && (!message.contains(" request ")
+                        || self
+                            .state
+                            .diff_preview
+                            .workspace_request_id
+                            .as_ref()
+                            .is_some_and(|id| message.contains(id)))
+            }
+        };
         if self.state.diff_preview.workspace
             && self.state.diff_preview.loading
-            && message.contains("diff/workspace/get")
-            && (!message.contains(" request ")
-                || self
-                    .state
-                    .diff_preview
-                    .workspace_request_id
-                    .as_ref()
-                    .is_some_and(|id| message.contains(id)))
+            && is_workspace_diff_error
         {
             self.state.diff_preview.loading = false;
             self.state.diff_preview.error = Some(message.clone());
+        }
+        if matches!(
+            attributed_method,
+            Some(octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT)
+        ) {
+            self.state.status =
+                t!("status.profile_default_failed", error = message.clone()).into_owned();
+            self.refresh_active_menu_if_open();
+            return None;
+        }
+        if matches!(
+            attributed_method,
+            Some(octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE)
+        ) {
+            self.state.status =
+                t!("status.profile_delete_failed", error = message.clone()).into_owned();
+            self.refresh_active_menu_if_open();
+            return None;
         }
         let error = AppUiError { code, message };
         match AppUiEvent::Error(error) {
@@ -8175,22 +8253,28 @@ impl Store {
                 // turn/transport failure — return before the generic path
                 // below flips the run state to error for a perfectly healthy
                 // main turn.
-                let is_btw_error = error.message.starts_with("session/btw ")
-                    || (error.code == "too_many_pending_requests"
-                        && message_is_pending_cap_for_method(
-                            &error.message,
-                            octos_core::ui_protocol::methods::SESSION_BTW,
-                        ))
-                    || (error.code == "invalid_result"
-                        && message_is_invalid_result_for_method(
-                            &error.message,
-                            octos_core::ui_protocol::methods::SESSION_BTW,
-                        ))
-                    || (error.code == "frame_too_large"
-                        && message_is_frame_too_large_for_method(
-                            &error.message,
-                            octos_core::ui_protocol::methods::SESSION_BTW,
-                        ));
+                let is_btw_error = match attributed_method {
+                    Some(octos_ui_protocol::ui_protocol::methods::SESSION_BTW) => true,
+                    Some(_) => false,
+                    None => {
+                        error.message.starts_with("session/btw ")
+                            || (error.code == "too_many_pending_requests"
+                                && message_is_pending_cap_for_method(
+                                    &error.message,
+                                    octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
+                                ))
+                            || (error.code == "invalid_result"
+                                && message_is_invalid_result_for_method(
+                                    &error.message,
+                                    octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
+                                ))
+                            || (error.code == "frame_too_large"
+                                && message_is_frame_too_large_for_method(
+                                    &error.message,
+                                    octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
+                                ))
+                    }
+                };
                 if is_btw_error && self.state.fail_btw_answering(&error.message) > 0 {
                     self.state.status = t!("status.btw_failed").into_owned();
                     return None;
@@ -8209,27 +8293,33 @@ impl Store {
                 // decode: re-staging would submit the text twice, so only
                 // the stash entry is consumed (the optimistic row + the
                 // server's own echo keep the transcript truthful).
-                let is_steer_error = error.message.starts_with("turn/steer ")
-                    || (error.code == "too_many_pending_requests"
-                        && message_is_pending_cap_for_method(
-                            &error.message,
-                            crate::model::APPUI_METHOD_TURN_STEER,
-                        ))
-                    || (error.code == "frame_too_large"
-                        && message_is_frame_too_large_for_method(
-                            &error.message,
-                            crate::model::APPUI_METHOD_TURN_STEER,
-                        ))
-                    || (error.code == "transport_send"
-                        && message_is_transport_send_for_method(
-                            &error.message,
-                            crate::model::APPUI_METHOD_TURN_STEER,
-                        ))
-                    || (error.code == "invalid_result"
-                        && message_is_invalid_result_for_method(
-                            &error.message,
-                            crate::model::APPUI_METHOD_TURN_STEER,
-                        ));
+                let is_steer_error = match attributed_method {
+                    Some(crate::model::APPUI_METHOD_TURN_STEER) => true,
+                    Some(_) => false,
+                    None => {
+                        error.message.starts_with("turn/steer ")
+                            || (error.code == "too_many_pending_requests"
+                                && message_is_pending_cap_for_method(
+                                    &error.message,
+                                    crate::model::APPUI_METHOD_TURN_STEER,
+                                ))
+                            || (error.code == "frame_too_large"
+                                && message_is_frame_too_large_for_method(
+                                    &error.message,
+                                    crate::model::APPUI_METHOD_TURN_STEER,
+                                ))
+                            || (error.code == "transport_send"
+                                && message_is_transport_send_for_method(
+                                    &error.message,
+                                    crate::model::APPUI_METHOD_TURN_STEER,
+                                ))
+                            || (error.code == "invalid_result"
+                                && message_is_invalid_result_for_method(
+                                    &error.message,
+                                    crate::model::APPUI_METHOD_TURN_STEER,
+                                ))
+                    }
+                };
                 if is_steer_error {
                     if let Some(pending) = self.state.pending_turn_steers.pop_front() {
                         if error.code != "invalid_result" {
@@ -8311,7 +8401,7 @@ impl Store {
                     "request_cancelled"
                         if error
                             .message
-                            .starts_with(octos_core::ui_protocol::methods::TURN_START) =>
+                            .starts_with(octos_ui_protocol::ui_protocol::methods::TURN_START) =>
                     {
                         let gates: Vec<(SessionKey, StagedSubmitGate)> =
                             self.state.staged_submit_in_flight.drain().collect();
@@ -8389,8 +8479,10 @@ impl Store {
                         | "request_cancelled"
                 );
                 let attribute_to_local_create = !is_client_synth_error
-                    && (is_local_create_error_code(&error.code)
-                        || error.message.contains("profile/local/create"));
+                    && (attributed_method == Some(crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE)
+                        || (attributed_method.is_none()
+                            && (is_local_create_error_code(&error.code)
+                                || error.message.contains("profile/local/create"))));
 
                 // Of those, only the codes that DEFINITIVELY end the
                 // in-flight local-create request should clear the
@@ -8580,6 +8672,39 @@ impl Store {
             ClientEvent::HydrateError(event) => {
                 self.state.hydrate_in_flight.remove(&event.session_id);
                 self.apply_non_hydrate_error(event.code, event.message)
+            }
+            ClientEvent::RpcError(event) => self.apply_attributed_error(
+                event.code,
+                event.message,
+                Some(&event.method),
+                event.request_id.as_deref(),
+            ),
+            ClientEvent::ProfileList(result) => {
+                self.state.onboarding.available_profiles =
+                    result.profiles.into_iter().map(|p| p.profile_id).collect();
+                self.state.onboarding.default_profile = result.default_profile_id;
+                self.refresh_active_menu_if_open();
+                None
+            }
+            ClientEvent::ProfileSetDefault(result) => {
+                self.state.onboarding.default_profile = Some(result.default_profile_id.clone());
+                self.state.status =
+                    t!("status.profile_default_set", profile = result.profile_id).into_owned();
+                self.refresh_active_menu_if_open();
+                self.refresh_profiles()
+            }
+            ClientEvent::ProfileDelete(result) => {
+                if let Some(default_id) = result.default_profile_id {
+                    self.state.onboarding.default_profile = Some(default_id);
+                }
+                self.state
+                    .onboarding
+                    .available_profiles
+                    .retain(|id| id != &result.profile_id);
+                self.state.status =
+                    t!("status.profile_deleted", profile = result.profile_id).into_owned();
+                self.refresh_active_menu_if_open();
+                self.refresh_profiles()
             }
             ClientEvent::ContextLifecycle(event) => {
                 // First run the ordinary typed lifecycle reducer, then overlay
@@ -9237,7 +9362,7 @@ impl Store {
                         }
                         let mut grouped: std::collections::HashMap<
                             SessionKey,
-                            Vec<octos_core::ui_protocol::UiLoopRecord>,
+                            Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
                         > = std::collections::HashMap::new();
                         for record in result.loops {
                             grouped
@@ -9367,7 +9492,7 @@ impl Store {
     fn consume_pending_goal_transition(
         &mut self,
         session_id: &SessionKey,
-        fresh_goal: Option<&octos_core::ui_protocol::UiGoalRecord>,
+        fresh_goal: Option<&octos_ui_protocol::ui_protocol::UiGoalRecord>,
     ) -> Option<AppUiCommand> {
         let pending = self.state.pending_goal_transition.as_ref()?;
         if &pending.session_id != session_id {
@@ -9503,10 +9628,10 @@ impl Store {
             session_id: session_id.clone(),
             after: None,
             include: vec![
-                octos_core::ui_protocol::hydrate_sections::MESSAGES.into(),
-                octos_core::ui_protocol::hydrate_sections::THREADS.into(),
-                octos_core::ui_protocol::hydrate_sections::TURNS.into(),
-                octos_core::ui_protocol::hydrate_sections::PENDING_APPROVALS.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::MESSAGES.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::THREADS.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::TURNS.into(),
+                octos_ui_protocol::ui_protocol::hydrate_sections::PENDING_APPROVALS.into(),
                 // OUTER_LOOP_REVIEW #12 re-review: the dedupe makes the FIRST
                 // dispatch win, and the open path usually wins — so it must
                 // also carry pending_questions, or a parked question (e.g. a
@@ -9515,6 +9640,8 @@ impl Store {
                 // the literal matches the resume path's include.
                 "pending_questions".into(),
             ],
+            session_ref: None,
+            message_cursor: None,
         }))
     }
 
@@ -9859,17 +9986,17 @@ impl Store {
                     || (error.code == "too_many_pending_requests"
                         && message_is_pending_cap_for_method(
                             &error.message,
-                            octos_core::ui_protocol::methods::SESSION_BTW,
+                            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
                         ))
                     || (error.code == "invalid_result"
                         && message_is_invalid_result_for_method(
                             &error.message,
-                            octos_core::ui_protocol::methods::SESSION_BTW,
+                            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
                         ))
                     || (error.code == "frame_too_large"
                         && message_is_frame_too_large_for_method(
                             &error.message,
-                            octos_core::ui_protocol::methods::SESSION_BTW,
+                            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
                         ));
                 if is_btw_error && self.state.fail_btw_answering(&error.message) > 0 {
                     self.state.status = t!("status.btw_failed").into_owned();
@@ -9991,7 +10118,7 @@ impl Store {
                     "request_cancelled"
                         if error
                             .message
-                            .starts_with(octos_core::ui_protocol::methods::TURN_START) =>
+                            .starts_with(octos_ui_protocol::ui_protocol::methods::TURN_START) =>
                     {
                         let gates: Vec<(SessionKey, StagedSubmitGate)> =
                             self.state.staged_submit_in_flight.drain().collect();
@@ -10513,7 +10640,7 @@ impl Store {
         )
         .into_owned();
         Some(AppUiCommand::OpenSession(
-            octos_core::ui_protocol::SessionOpenParams {
+            octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id,
                 topic: None,
@@ -10522,6 +10649,7 @@ impl Store {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             },
         ))
     }
@@ -11050,14 +11178,14 @@ impl Store {
         if let Some(threads) = result.threads.as_ref()
             && self.state.thread_graph_detail.active
         {
-            self.state
-                .thread_graph_detail
-                .open(&octos_core::ui_protocol::ThreadGraphGetResult {
+            self.state.thread_graph_detail.open(
+                &octos_ui_protocol::ui_protocol::ThreadGraphGetResult {
                     session_id: session_id.clone(),
                     cursor: result.cursor.clone(),
                     threads: threads.clone(),
                     orphans: Vec::new(),
-                });
+                },
+            );
         }
 
         // Re-apply the server's canonical v2 tool projection envelopes so
@@ -11150,9 +11278,8 @@ impl Store {
             if self.state.turn_state_detail.active
                 && let Some(active_turn) = turns.last()
             {
-                self.state
-                    .turn_state_detail
-                    .open(&octos_core::ui_protocol::TurnStateGetResult {
+                self.state.turn_state_detail.open(
+                    &octos_ui_protocol::ui_protocol::TurnStateGetResult {
                         session_id: session_id.clone(),
                         turn_id: active_turn.turn_id.clone(),
                         state: active_turn.state,
@@ -11163,7 +11290,9 @@ impl Store {
                         thread_id: active_turn.thread_id.clone(),
                         committed_seqs: Vec::new(),
                         running: None,
-                    });
+                        completed_at_durable: None,
+                    },
+                );
             }
         }
 
@@ -11267,7 +11396,7 @@ impl Store {
         &mut self,
         session_id: &SessionKey,
         envelope: &EnvelopeV2,
-        hydrated_turns: &[octos_core::ui_protocol::HydratedTurn],
+        hydrated_turns: &[octos_ui_protocol::ui_protocol::HydratedTurn],
         created: &mut std::collections::HashSet<(Option<TurnId>, String)>,
     ) {
         let key = (
@@ -11439,7 +11568,7 @@ impl Store {
     fn apply_hydrated_pending_approvals(
         &mut self,
         session_id: &SessionKey,
-        approvals: Vec<octos_core::ui_protocol::ApprovalRequestedEvent>,
+        approvals: Vec<octos_ui_protocol::ui_protocol::ApprovalRequestedEvent>,
     ) {
         let count = approvals.len();
         let Some(event) = approvals.into_iter().last() else {
@@ -12154,7 +12283,7 @@ impl Store {
         // a delayed/replayed event for any other turn is ignored, so it can
         // never clobber the current word (and no TurnId ordering is assumed,
         // which is not guaranteed across client/server id generators — codex).
-        if event.metadata.kind == octos_core::ui_protocol::progress_kinds::STATUS_WORD {
+        if event.metadata.kind == octos_ui_protocol::ui_protocol::progress_kinds::STATUS_WORD {
             let current_turn = self
                 .find_session(&event.session_id)
                 .and_then(|session| session.live_reply.as_ref())
@@ -12223,7 +12352,7 @@ impl Store {
         // It carries its word in `label`, so it is not bare-kind — exclude it
         // here explicitly or the same word renders on two lines at once.
         let is_status_word =
-            event.metadata.kind == octos_core::ui_protocol::progress_kinds::STATUS_WORD;
+            event.metadata.kind == octos_ui_protocol::ui_protocol::progress_kinds::STATUS_WORD;
         if !is_status_word
             && !is_noisy_progress_status(&status)
             && !progress_metadata_is_bare_kind(&event.metadata)
@@ -12272,6 +12401,50 @@ impl Store {
                     slug: event.slug,
                     profile_id: event.profile_id,
                 })
+            }
+            UiNotification::PeerUpdated(event) => {
+                if event.status == "closed" {
+                    self.apply_peer_closed_event(crate::model::PeerClosedParams {
+                        session_id: event.peer_session_id,
+                        topic: event.topic,
+                        slug: event.slug,
+                        profile_id: event.profile_id,
+                    })
+                } else {
+                    let display_name = Self::peer_display_name(&event.brief_path, &event.slug);
+                    let detail = event
+                        .detail
+                        .as_deref()
+                        .map(|d| format!(" — {d}"))
+                        .unwrap_or_default();
+                    let summary = format!("peer `{display_name}`: {}{detail}", event.status);
+                    self.state.push_activity(
+                        ActivityItem::new(ActivityKind::Progress, "peer/updated", summary.clone())
+                            .with_session(event.peer_session_id.clone()),
+                    );
+                    self.state.status = summary;
+                    None
+                }
+            }
+            UiNotification::PeerTeamMessageReceived(event) => {
+                let sender = if event.peer_message.from_agent.trim().is_empty() {
+                    "peer"
+                } else {
+                    event.peer_message.from_agent.trim()
+                };
+                let body = event.peer_message.text.trim();
+                let preview: String = body.chars().take(120).collect();
+                let summary = format!("peer message from {sender}: {preview}");
+                self.state.push_activity(
+                    ActivityItem::new(
+                        ActivityKind::Progress,
+                        "peer/team/message_received",
+                        summary.clone(),
+                    )
+                    .with_session(event.session_id.clone()),
+                );
+                self.state.status = summary;
+                None
             }
             UiNotification::SessionOpened(event) => {
                 let session_id = event.session_id.clone();
@@ -12469,7 +12642,7 @@ impl Store {
                         )
                     }) {
                         return Some(AppUiCommand::SetPermissionProfile(
-                            octos_core::ui_protocol::PermissionProfileSetParams {
+                            octos_ui_protocol::ui_protocol::PermissionProfileSetParams {
                                 session_id,
                                 update,
                                 runtime_mode: None,
@@ -12997,7 +13170,7 @@ impl Store {
                     .items
                     .iter()
                     .filter(|item| {
-                        item.status == octos_core::ui_protocol::PlanItemStatus::Completed
+                        item.status == octos_ui_protocol::ui_protocol::PlanItemStatus::Completed
                     })
                     .count();
                 self.state.set_session_plan(
@@ -13406,7 +13579,7 @@ impl Store {
     /// terminal's drain (or the idle backstop) sends the re-staged prompt.
     fn apply_turn_steer_dropped(
         &mut self,
-        event: octos_core::ui_protocol::TurnSteerDroppedEvent,
+        event: octos_ui_protocol::ui_protocol::TurnSteerDroppedEvent,
     ) -> Option<AppUiCommand> {
         let session_id = event.session_id.clone();
         let mut restaged: Vec<String> = Vec::new();
@@ -14243,7 +14416,7 @@ impl Store {
                             } else {
                                 ("turn_errored", "Turn errored.")
                             };
-                            octos_core::ui_protocol::TurnTerminalError {
+                            octos_ui_protocol::ui_protocol::TurnTerminalError {
                                 code: code.into(),
                                 message: message.into(),
                                 data: None,
@@ -14317,7 +14490,7 @@ impl Store {
 
     fn apply_turn_spawn_complete(
         &mut self,
-        event: octos_core::ui_protocol::TurnSpawnCompleteEvent,
+        event: octos_ui_protocol::ui_protocol::TurnSpawnCompleteEvent,
     ) -> Option<AppUiCommand> {
         let session_id =
             self.envelope_session_key(event.session_id.clone(), event.topic.as_deref());
@@ -14367,7 +14540,7 @@ impl Store {
 
     fn apply_file_attached(
         &mut self,
-        event: octos_core::ui_protocol::FileAttachedEvent,
+        event: octos_ui_protocol::ui_protocol::FileAttachedEvent,
     ) -> Option<AppUiCommand> {
         self.state.push_activity(
             ActivityItem::new(ActivityKind::Tool, event.path.clone(), "attached")
@@ -14380,7 +14553,7 @@ impl Store {
 
     fn apply_session_event_bridged(
         &mut self,
-        event: octos_core::ui_protocol::SessionEventBridgedEvent,
+        event: octos_ui_protocol::ui_protocol::SessionEventBridgedEvent,
     ) -> Option<AppUiCommand> {
         self.state.push_activity(
             ActivityItem::new(ActivityKind::Progress, event.kind.clone(), "bridged")
@@ -14555,17 +14728,30 @@ impl Store {
             .as_ref()
             .map(|cursor| format!(" (last durable seq {})", cursor.seq))
             .unwrap_or_default();
-        let message = format!(
-            "Replay lossy: {} dropped{cursor_hint}; reconnect to rehydrate",
-            event.dropped_count,
-        );
+        // Clear any stale pre-gap live reply so partial deltas cannot bleed
+        // into the rehydrated transcript once `session/hydrate` lands.
+        if let Some(session) = self.find_session_mut(&event.session_id) {
+            session.live_reply = None;
+        }
+        let rehydrate_cmd = self.hydrate_session_state_command(&event.session_id);
+        let message = if rehydrate_cmd.is_some() {
+            format!(
+                "Replay lossy: {} dropped{cursor_hint}; rehydrating session…",
+                event.dropped_count,
+            )
+        } else {
+            format!(
+                "Replay lossy: {} dropped{cursor_hint}; reconnect to rehydrate",
+                event.dropped_count,
+            )
+        };
         self.state.push_activity(
             ActivityItem::new(ActivityKind::Warning, "replay_lossy", message.clone())
                 .with_detail("durable cursor diverged")
                 .with_session(event.session_id.clone()),
         );
         self.state.status = message;
-        None
+        rehydrate_cmd
     }
 
     /// Reconcile a `session.tasks` entry's lifecycle state from a durable
@@ -14577,7 +14763,7 @@ impl Store {
     fn reconcile_task_from_agent_record(
         &mut self,
         session_id: &SessionKey,
-        agent: &octos_core::ui_protocol::UiAgentRecord,
+        agent: &octos_ui_protocol::ui_protocol::UiAgentRecord,
     ) {
         let Some(terminal_state) = terminal_task_state_from_agent_status(&agent.status) else {
             return;
@@ -14660,7 +14846,7 @@ impl Store {
             session.tasks.push(TaskView {
                 id: task_id.clone(),
                 title: String::new(),
-                state: octos_core::ui_protocol::TaskRuntimeState::Running,
+                state: octos_ui_protocol::ui_protocol::TaskRuntimeState::Running,
                 runtime_detail: None,
                 output_tail: String::new(),
                 turn_id: None,
@@ -15340,6 +15526,7 @@ impl Store {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }));
         self.enqueue_staged_drain_after_switch();
         true
@@ -16248,7 +16435,10 @@ impl Store {
         summary
     }
 
-    fn turn_had_completion_activity(&self, turn_id: &octos_core::ui_protocol::TurnId) -> bool {
+    fn turn_had_completion_activity(
+        &self,
+        turn_id: &octos_ui_protocol::ui_protocol::TurnId,
+    ) -> bool {
         self.state.activity.iter().any(|activity| {
             activity.turn_id.as_ref() == Some(turn_id)
                 && match activity.kind {
@@ -16256,7 +16446,8 @@ impl Store {
                         activity.status == "complete" && activity.success != Some(false)
                     }
                     ActivityKind::Progress => {
-                        activity.title == octos_core::ui_protocol::progress_kinds::FILE_MUTATION
+                        activity.title
+                            == octos_ui_protocol::ui_protocol::progress_kinds::FILE_MUTATION
                             || activity
                                 .detail
                                 .as_deref()
@@ -16427,8 +16618,8 @@ fn provider_failure_reason(
 /// choice.
 fn parse_onboarding_permission_mode(
     raw: &str,
-) -> Result<Option<octos_core::ui_protocol::PermissionProfileUpdate>, String> {
-    use octos_core::ui_protocol::{
+) -> Result<Option<octos_ui_protocol::ui_protocol::PermissionProfileUpdate>, String> {
+    use octos_ui_protocol::ui_protocol::{
         PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate,
     };
     let token = raw.trim().to_ascii_lowercase();
@@ -16477,10 +16668,10 @@ fn parse_onboarding_permission_mode(
 /// mismatch reason when the server clamped or rejected the staged
 /// choice, `None` when the stamp matches what the user asked for.
 fn permission_profile_stamp_mismatch(
-    staged: &octos_core::ui_protocol::PermissionProfileUpdate,
+    staged: &octos_ui_protocol::ui_protocol::PermissionProfileUpdate,
     stamp: &crate::model::RuntimePolicyStamp,
 ) -> Option<String> {
-    use octos_core::ui_protocol::PermissionProfileMode;
+    use octos_ui_protocol::ui_protocol::PermissionProfileMode;
     let mut mismatches: Vec<String> = Vec::new();
     if let Some(mode) = staged.mode {
         let expected = match mode {
@@ -16515,10 +16706,10 @@ fn permission_profile_stamp_mismatch(
         // Accept both spellings so a correctly-applied policy
         // never reads as clamped.
         let expected_aliases: &[&str] = match network {
-            octos_core::ui_protocol::PermissionNetworkPolicy::Allow => {
+            octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Allow => {
                 &["allow", "allowed", "network_allowed", "network-allowed"]
             }
-            octos_core::ui_protocol::PermissionNetworkPolicy::Deny => &[
+            octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Deny => &[
                 "deny",
                 "denied",
                 "blocked",
@@ -17411,7 +17602,9 @@ fn progress_status(event: &UiProgressEvent) -> String {
 /// The fallback string still titles activity-log rows for kinds that record
 /// activity, so this gates only the status-line assignment. Mirrors the
 /// branch order of [`progress_status`].
-fn progress_metadata_is_bare_kind(metadata: &octos_core::ui_protocol::UiProgressMetadata) -> bool {
+fn progress_metadata_is_bare_kind(
+    metadata: &octos_ui_protocol::ui_protocol::UiProgressMetadata,
+) -> bool {
     metadata.message.as_deref().is_none_or(str::is_empty)
         && metadata.retry.is_none()
         && metadata.file_mutation.is_none()
@@ -17436,7 +17629,9 @@ fn should_record_progress_activity(event: &UiProgressEvent) -> bool {
     !is_low_value_progress_metadata(metadata)
 }
 
-fn is_low_value_progress_metadata(metadata: &octos_core::ui_protocol::UiProgressMetadata) -> bool {
+fn is_low_value_progress_metadata(
+    metadata: &octos_ui_protocol::ui_protocol::UiProgressMetadata,
+) -> bool {
     metadata.token_cost.is_some()
         || is_agent_step_telemetry(metadata)
         || is_low_value_progress_name(&metadata.kind)
@@ -17450,7 +17645,7 @@ fn is_low_value_progress_metadata(metadata: &octos_core::ui_protocol::UiProgress
 /// dedicated additive progress kind. Keep its message visible in the status
 /// line, but do not turn every LLM step or private reflection checkpoint into
 /// a counted Activity row.
-fn is_agent_step_telemetry(metadata: &octos_core::ui_protocol::UiProgressMetadata) -> bool {
+fn is_agent_step_telemetry(metadata: &octos_ui_protocol::ui_protocol::UiProgressMetadata) -> bool {
     metadata.kind == "agent_progress"
 }
 
@@ -17491,7 +17686,7 @@ mod tests {
         SessionRunState, SessionStatusReadResult, SessionUsageStatus, ToolConfigMutationResult,
     };
     use octos_core::SessionKey;
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         ApprovalAutoResolvedEvent, ApprovalCancelledEvent, ApprovalDecidedEvent, ApprovalDecision,
         ApprovalDiffDetails, ApprovalId, ApprovalRequestedEvent, ApprovalTypedDetails, EnvelopeV2,
         HydratedMessage, HydratedTurn, OutputCursor, PreviewId, ReplayLossyEvent,
@@ -18064,7 +18259,7 @@ mod tests {
     }
 
     fn peer_session_opened(store: &mut Store, session_id: &SessionKey) -> Option<AppUiCommand> {
-        let opened: octos_core::ui_protocol::SessionOpened =
+        let opened: octos_ui_protocol::ui_protocol::SessionOpened =
             serde_json::from_value(serde_json::json!({
                 "session_id": session_id,
                 "active_profile_id": "coding",
@@ -19174,8 +19369,8 @@ mod tests {
         store.state.selected_session = 1;
         store.state.approval = Some(crate::model::ApprovalModalState {
             session_id: peer.clone(),
-            approval_id: octos_core::ui_protocol::ApprovalId::new(),
-            turn_id: octos_core::ui_protocol::TurnId::new(),
+            approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
             tool_name: "shell".into(),
             title: "Run command".into(),
             body: "approve?".into(),
@@ -19743,7 +19938,7 @@ mod tests {
     /// duplicated), and a replay of the same envelope stays deduped.
     #[test]
     fn steered_true_sets_status_and_echo_does_not_duplicate_row() {
-        use octos_core::ui_protocol::PayloadV2;
+        use octos_ui_protocol::ui_protocol::PayloadV2;
         let mut store = steer_capable_store();
         let session_id = store.state.sessions[0].id.clone();
         let live_turn = start_live_turn(&mut store, "first prompt");
@@ -19851,7 +20046,7 @@ mod tests {
 
     #[test]
     fn steered_true_retains_prompt_until_echo() {
-        use octos_core::ui_protocol::PayloadV2;
+        use octos_ui_protocol::ui_protocol::PayloadV2;
         let mut store = steer_capable_store();
         let session_id = store.state.sessions[0].id.clone();
         let live_turn = start_live_turn(&mut store, "first prompt");
@@ -19952,7 +20147,7 @@ mod tests {
 
     #[test]
     fn echoed_steer_is_not_restaged_on_terminal() {
-        use octos_core::ui_protocol::PayloadV2;
+        use octos_ui_protocol::ui_protocol::PayloadV2;
         let mut store = steer_capable_store();
         let session_id = store.state.sessions[0].id.clone();
         let live_turn = start_live_turn(&mut store, "first prompt");
@@ -20071,6 +20266,8 @@ mod tests {
             source: None,
             media: Vec::new(),
             reasoning_content: None,
+            is_error: None,
+            peer_message: None,
         }
     }
 
@@ -20181,7 +20378,7 @@ mod tests {
         reason: &str,
     ) -> AppUiEvent {
         AppUiEvent::Protocol(UiNotification::TurnSteerDropped(
-            octos_core::ui_protocol::TurnSteerDroppedEvent {
+            octos_ui_protocol::ui_protocol::TurnSteerDroppedEvent {
                 session_id: session_id.clone(),
                 topic: None,
                 turn_id: turn_id.clone(),
@@ -20525,7 +20722,7 @@ mod tests {
 
     #[test]
     fn unconsumed_steer_is_recovered_exactly_once_in_real_server_order() {
-        use octos_core::ui_protocol::PayloadV2;
+        use octos_ui_protocol::ui_protocol::PayloadV2;
         let mut store = steer_dropped_capable_store();
         let session_id = store.state.sessions[0].id.clone();
         let live_turn = start_live_turn(&mut store, "first prompt");
@@ -20659,7 +20856,7 @@ mod tests {
     /// same promotion (pins the shared reconciliation the steer relies on).
     #[test]
     fn user_row_echo_reconciles_optimistic_row_on_normal_submit() {
-        use octos_core::ui_protocol::PayloadV2;
+        use octos_ui_protocol::ui_protocol::PayloadV2;
         let mut store = store_with_empty_session();
         let session_id = store.state.sessions[0].id.clone();
         store.state.composer = "hello world".into();
@@ -20761,7 +20958,7 @@ mod tests {
     /// the still-healthy main turn's run state alone.
     #[test]
     fn steer_error_frame_restages_the_prompt() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = steer_capable_store();
         start_live_turn(&mut store, "first prompt");
         let command = store.queue_or_start_prompt_turn("also do X".into(), "queued".into());
@@ -20865,11 +21062,14 @@ mod tests {
         );
     }
 
-    fn approval_for(session: &str, title: &str) -> octos_core::ui_protocol::ApprovalRequestedEvent {
-        octos_core::ui_protocol::ApprovalRequestedEvent::generic(
+    fn approval_for(
+        session: &str,
+        title: &str,
+    ) -> octos_ui_protocol::ui_protocol::ApprovalRequestedEvent {
+        octos_ui_protocol::ui_protocol::ApprovalRequestedEvent::generic(
             SessionKey(session.into()),
-            octos_core::ui_protocol::ApprovalId::new(),
-            octos_core::ui_protocol::TurnId::new(),
+            octos_ui_protocol::ui_protocol::ApprovalId::new(),
+            octos_ui_protocol::ui_protocol::TurnId::new(),
             "shell",
             title,
             "run: rm -rf target",
@@ -21142,10 +21342,10 @@ mod tests {
         let b = SessionKey("local:b".into());
         let command =
             store.apply_event(AppUiEvent::Protocol(UiNotification::UserQuestionRequested(
-                octos_core::ui_protocol::UserQuestionRequestedEvent::new(
+                octos_ui_protocol::ui_protocol::UserQuestionRequestedEvent::new(
                     b.clone(),
-                    octos_core::ui_protocol::QuestionId::new(),
-                    octos_core::ui_protocol::TurnId::new(),
+                    octos_ui_protocol::ui_protocol::QuestionId::new(),
+                    octos_ui_protocol::ui_protocol::TurnId::new(),
                     "Pick a strategy",
                     "Which approach?",
                     Vec::new(),
@@ -21210,12 +21410,12 @@ mod tests {
         assert!(store.state.session_blocked_reason(&b).is_some());
 
         store.apply_event(AppUiEvent::Protocol(UiNotification::TurnError(
-            octos_core::ui_protocol::TurnErrorEvent {
+            octos_ui_protocol::ui_protocol::TurnErrorEvent {
                 token_usage: None,
                 partial_result: None,
                 session_id: b.clone(),
                 topic: None,
-                turn_id: octos_core::ui_protocol::TurnId::new(),
+                turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
                 code: "interrupted".into(),
                 message: "cancelled".into(),
             },
@@ -21283,8 +21483,8 @@ the final line of the reply"
             .iter_mut()
             .find(|session| session.id == b)
         {
-            session.live_reply = Some(octos_core::app_ui::AppUiLiveReply {
-                turn_id: octos_core::ui_protocol::TurnId::new(),
+            session.live_reply = Some(octos_ui_protocol::app_ui::AppUiLiveReply {
+                turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
                 text: "streaming…
 now analyzing the bus module"
                     .into(),
@@ -21641,6 +21841,8 @@ workspace_root: None,
             ]),
             next_cursor: None,
             scope: None,
+            fork_origins_complete: false,
+            work_mode: None,
         }));
 
         let ids: Vec<&str> = store
@@ -21787,7 +21989,7 @@ workspace_root: None,
             replayed_projection_envelopes: None,
             projection_thread_sequences: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -21801,6 +22003,8 @@ workspace_root: None,
             replayed_envelopes: None,
             replayed_tool_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         }));
 
         let created = store
@@ -22172,7 +22376,7 @@ workspace_root: None,
     /// switch does.
     #[test]
     fn session_opened_switch_persists_outgoing_draft_under_old_session() {
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store = store_with_two_sessions("local:a", "local:b");
         store.state.set_composer_text("draft for A");
@@ -22337,7 +22541,7 @@ workspace_root: None,
         };
         assert!(params.input.iter().any(|item| matches!(
             item,
-            octos_core::ui_protocol::InputItem::Text { text } if text == "second staged"
+            octos_ui_protocol::ui_protocol::InputItem::Text { text } if text == "second staged"
         )));
         assert!(store.state.pending_messages.is_empty());
     }
@@ -22399,7 +22603,7 @@ workspace_root: None,
     /// vanishes without a trace".
     #[test]
     fn transport_death_restages_the_in_flight_staged_prompt() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = store_with_two_sessions("local:a", "local:b");
         let a = SessionKey("local:a".into());
         store.state.switch_selected_session(1);
@@ -22502,7 +22706,9 @@ workspace_root: None,
                 .find_map(|command| match command {
                     AppUiCommand::SubmitPrompt(params) => {
                         params.input.iter().find_map(|item| match item {
-                            octos_core::ui_protocol::InputItem::Text { text } => Some(text.clone()),
+                            octos_ui_protocol::ui_protocol::InputItem::Text { text } => {
+                                Some(text.clone())
+                            }
                             _ => None,
                         })
                     }
@@ -22530,7 +22736,7 @@ workspace_root: None,
     /// ACTIVE session's gate — its in-flight prompt must be re-staged there.
     #[test]
     fn send_failure_restages_only_the_active_sessions_prompt() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = store_with_two_sessions("local:a", "local:b");
         let a = SessionKey("local:a".into());
         let b = SessionKey("local:b".into());
@@ -22874,7 +23080,7 @@ workspace_root: None,
     /// burst stripped the backoff and the next tick retried immediately.
     #[test]
     fn repeat_transport_error_preserves_the_backoff_gate() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = store_with_two_sessions("local:a", "local:b");
         let a = SessionKey("local:a".into());
         store.state.pending_messages = vec!["p1".into()];
@@ -23724,7 +23930,7 @@ workspace_root: None,
                 projection_thread_sequences: None,
                 replayed_tool_envelopes: None,
                 session_id: SessionKey("local:a".into()),
-                cursor: octos_core::ui_protocol::UiCursor {
+                cursor: octos_ui_protocol::ui_protocol::UiCursor {
                     stream: "local:a".into(),
                     seq: 1,
                 },
@@ -23745,6 +23951,8 @@ workspace_root: None,
                     source: None,
                     media: Vec::new(),
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 }]),
                 threads: None,
                 turns: None,
@@ -23752,6 +23960,8 @@ workspace_root: None,
                 pending_questions: None,
                 replayed_envelopes: None,
                 file_mutations: None,
+                message_chunk: None,
+                work_mode: None,
             },
         }));
 
@@ -23791,7 +24001,7 @@ workspace_root: None,
                 projection_thread_sequences: None,
                 replayed_tool_envelopes: None,
                 session_id: session_id.clone(),
-                cursor: octos_core::ui_protocol::UiCursor {
+                cursor: octos_ui_protocol::ui_protocol::UiCursor {
                     stream: session_id.0.clone(),
                     seq: 1,
                 },
@@ -23812,6 +24022,8 @@ workspace_root: None,
                     source: None,
                     media: Vec::new(),
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 }]),
                 threads: None,
                 turns: None,
@@ -23819,6 +24031,8 @@ workspace_root: None,
                 pending_questions: None,
                 replayed_envelopes: None,
                 file_mutations: None,
+                message_chunk: None,
+                work_mode: None,
             },
         }));
 
@@ -23866,7 +24080,7 @@ workspace_root: None,
                 projection_thread_sequences: None,
                 replayed_tool_envelopes: None,
                 session_id: session_id.clone(),
-                cursor: octos_core::ui_protocol::UiCursor {
+                cursor: octos_ui_protocol::ui_protocol::UiCursor {
                     stream: session_id.0.clone(),
                     seq: 1,
                 },
@@ -23887,6 +24101,8 @@ workspace_root: None,
                     source: None,
                     media: Vec::new(),
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 }]),
                 threads: None,
                 turns: None,
@@ -23894,6 +24110,8 @@ workspace_root: None,
                 pending_questions: None,
                 replayed_envelopes: None,
                 file_mutations: None,
+                message_chunk: None,
+                work_mode: None,
             },
         }));
 
@@ -23932,6 +24150,8 @@ workspace_root: None,
             sessions: serde_json::json!([]),
             next_cursor: None,
             scope: None,
+            fork_origins_complete: false,
+            work_mode: None,
         }));
 
         assert!(
@@ -24134,7 +24354,7 @@ workspace_root: None,
 
     #[test]
     fn thinking_command_sets_clears_and_rejects_unknown() {
-        use octos_core::ui_protocol::ReasoningEffortLevel as L;
+        use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
         let mut store = store_with_empty_session();
         let key = store.active_session().expect("active session").id.clone();
         assert!(!store.state.session_reasoning_effort.contains_key(&key));
@@ -24182,7 +24402,7 @@ workspace_root: None,
     #[test]
     fn thinking_menu_action_sets_and_clears_level() {
         // The /thinking selection menu dispatches SetThinkingLevel directly.
-        use octos_core::ui_protocol::ReasoningEffortLevel as L;
+        use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
         let mut store = store_with_empty_session();
         let key = store.active_session().expect("active session").id.clone();
 
@@ -24200,7 +24420,7 @@ workspace_root: None,
 
     #[test]
     fn thinking_level_survives_snapshot_replay() {
-        use octos_core::ui_protocol::ReasoningEffortLevel as L;
+        use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
         let mut store = store_with_empty_session();
         let key = store.active_session().expect("active session").id.clone();
         store.dispatch_set_thinking("max");
@@ -24478,7 +24698,7 @@ workspace_root: None,
         );
 
         store.apply_event(AppUiEvent::Protocol(UiNotification::ToolProgress(
-            octos_core::ui_protocol::ToolProgressEvent {
+            octos_ui_protocol::ui_protocol::ToolProgressEvent {
                 session_id: a,
                 topic: None,
                 turn_id: turn,
@@ -24754,7 +24974,7 @@ workspace_root: None,
             let session_id = SessionKey(key.into());
             store.state.orchestration.insert(
                 session_id.clone(),
-                octos_core::ui_protocol::SessionOrchestrationEvent {
+                octos_ui_protocol::ui_protocol::SessionOrchestrationEvent {
                     session_id,
                     active: true,
                     running_agents: 1,
@@ -24785,7 +25005,7 @@ workspace_root: None,
     /// dead-agent view back to Main.
     #[test]
     fn backend_relaunch_clears_stale_agent_roster() {
-        use octos_core::ui_protocol::{AgentUpdatedEvent, UiAgentRecord};
+        use octos_ui_protocol::ui_protocol::{AgentUpdatedEvent, UiAgentRecord};
         let mut store = store_with_two_sessions("local:a", "local:b");
         let session_id = SessionKey("local:a".into());
         let agent = UiAgentRecord {
@@ -25068,7 +25288,7 @@ workspace_root: None,
         // child's startup continuation -> scoped open -> relaunch reconcile.
         store.apply_client_event(ClientEvent::BackendConnectionEpoch);
         store.apply_event(turn_started_event(&a, &recovered));
-        let opened: octos_core::ui_protocol::SessionOpened =
+        let opened: octos_ui_protocol::ui_protocol::SessionOpened =
             serde_json::from_value(serde_json::json!({
                 "session_id": a,
                 "active_profile_id": "coding",
@@ -26693,7 +26913,7 @@ workspace_root: None,
     /// of the wizard.
     #[test]
     fn local_profile_collision_keeps_user_on_profile_step_and_focuses_username() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -26804,7 +27024,7 @@ workspace_root: None,
     /// new username was rejected.
     #[test]
     fn late_collision_uses_pending_username_snapshot_not_edited_value() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -26937,7 +27157,7 @@ workspace_root: None,
     /// requests must not touch the local-create snapshot.
     #[test]
     fn request_cancelled_during_pending_create_clears_pending_without_misattribution() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -26970,7 +27190,7 @@ workspace_root: None,
     /// (mini5: a 1.1 MB inline send left the session stuck in Error).
     #[test]
     fn frame_too_large_does_not_wedge_session_in_error() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store = store_with_empty_session();
         store.state.set_run_state_in_progress();
@@ -27005,7 +27225,7 @@ workspace_root: None,
     /// user manually resets state.
     #[test]
     fn frame_too_large_for_local_create_clears_pending() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27041,7 +27261,7 @@ workspace_root: None,
     /// sits in "already in progress" indefinitely.
     #[test]
     fn too_many_pending_requests_for_local_create_clears_pending() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27075,7 +27295,7 @@ workspace_root: None,
     /// would misattribute the eventual real response.
     #[test]
     fn unrelated_client_error_does_not_clear_pending_create() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27122,7 +27342,7 @@ workspace_root: None,
     /// readonly status, not a fake username collision.
     #[test]
     fn readonly_with_method_message_is_not_attributed_to_local_create() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27157,7 +27377,7 @@ workspace_root: None,
     /// username field for a wire-level fault.
     #[test]
     fn transport_send_with_method_message_is_not_attributed_to_local_create() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27194,7 +27414,7 @@ workspace_root: None,
     /// recovery.
     #[test]
     fn transport_error_during_pending_create_clears_pending_without_misattribution() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27233,7 +27453,7 @@ workspace_root: None,
     /// recovery state so the next create attempt starts fresh.
     #[test]
     fn editing_username_after_collision_clears_recovery() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27259,7 +27479,7 @@ workspace_root: None,
     /// recovery instead of a generic `Error [...]` status line.
     #[test]
     fn local_profile_unsupported_renders_typed_recovery() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -27559,7 +27779,7 @@ workspace_root: None,
 
     #[test]
     fn profile_unconfigured_session_open_routes_to_model_onboarding() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store = protocol_store_without_sessions();
         store.state.workspace.root = "/tmp/launch-project".into();
@@ -27594,7 +27814,7 @@ workspace_root: None,
 
     #[test]
     fn profile_unconfigured_non_session_error_stays_an_error() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
 
         let mut store = protocol_store_without_sessions();
         store.state.onboarding.profile_id = Some("dev".into());
@@ -28622,7 +28842,7 @@ workspace_root: None,
     /// the provider RPC must clear the pending flag.
     #[test]
     fn provider_rpc_error_clears_pending_flag() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LLM_TEST]);
         store.state.onboarding.provider_pending =
             Some(crate::model::OnboardingProviderPending::Test);
@@ -28656,7 +28876,7 @@ workspace_root: None,
     /// arrive (mirrors the local-create attribution rule).
     #[test]
     fn unrelated_rpc_error_keeps_provider_pending() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LLM_TEST]);
         store.state.onboarding.provider_pending =
             Some(crate::model::OnboardingProviderPending::Test);
@@ -28815,8 +29035,11 @@ workspace_root: None,
         assert!(!store.active_menu_id_is(crate::menu::registry::MENU_MODEL_CONFIG));
     }
 
-    fn terminal_strip_agent(id: &str, status: &str) -> octos_core::ui_protocol::UiAgentRecord {
-        octos_core::ui_protocol::UiAgentRecord {
+    fn terminal_strip_agent(
+        id: &str,
+        status: &str,
+    ) -> octos_ui_protocol::ui_protocol::UiAgentRecord {
+        octos_ui_protocol::ui_protocol::UiAgentRecord {
             agent_id: id.into(),
             parent_agent_id: None,
             session_id: SessionKey("local:a".into()),
@@ -28843,7 +29066,7 @@ workspace_root: None,
     fn seed_strip_agent(store: &mut Store, id: &str, status: &str) {
         let session_id = SessionKey("local:a".into());
         store.apply_event(AppUiEvent::Protocol(UiNotification::AgentUpdated(
-            octos_core::ui_protocol::AgentUpdatedEvent {
+            octos_ui_protocol::ui_protocol::AgentUpdatedEvent {
                 session_id,
                 agent: terminal_strip_agent(id, status),
             },
@@ -29426,7 +29649,7 @@ workspace_root: None,
             .expect("staged permission profile");
         assert_eq!(
             staged.mode,
-            Some(octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite)
+            Some(octos_ui_protocol::ui_protocol::PermissionProfileMode::WorkspaceWrite)
         );
         assert_eq!(staged.approval_policy.as_deref(), Some("never"));
         assert!(store.state.status.contains("staged"));
@@ -29681,7 +29904,7 @@ workspace_root: None,
     #[test]
     fn session_opened_emits_permission_profile_set_when_staged() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate, SessionOpened,
         };
 
@@ -29717,7 +29940,7 @@ workspace_root: None,
     #[test]
     fn session_opened_closes_onboarding_wizard_and_focuses_composer() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store = protocol_store_with_methods(&[
             crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE,
@@ -29750,7 +29973,7 @@ workspace_root: None,
     #[test]
     fn session_opened_leaves_non_onboarding_menu_open() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store = store_with_empty_session();
         store.open_menu(MenuId::from(crate::menu::registry::MENU_THEME));
@@ -29776,7 +29999,7 @@ workspace_root: None,
     #[test]
     fn session_opened_tears_down_workspace_step_menu() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store = store_with_empty_session();
         store.open_menu(MenuId::from(crate::menu::registry::MENU_ONBOARD_WORKSPACE));
@@ -29798,7 +30021,7 @@ workspace_root: None,
 
     #[test]
     fn session_opened_restores_persisted_reasoning_effort() {
-        use octos_core::ui_protocol::{ReasoningEffortLevel as L, SessionOpened};
+        use octos_ui_protocol::ui_protocol::{ReasoningEffortLevel as L, SessionOpened};
         let mut store = store_with_empty_session();
         let sid = SessionKey("alice:local:tui#coding".into());
 
@@ -29832,7 +30055,7 @@ workspace_root: None,
     #[test]
     fn session_opened_without_set_capability_does_not_emit_follow_up() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             PermissionProfileMode, PermissionProfileUpdate, SessionOpened,
         };
 
@@ -29865,7 +30088,7 @@ workspace_root: None,
     #[test]
     fn runtime_policy_stamp_mismatch_populates_typed_reason() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::{PermissionProfileMode, PermissionProfileUpdate};
+        use octos_ui_protocol::ui_protocol::{PermissionProfileMode, PermissionProfileUpdate};
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -29931,7 +30154,7 @@ workspace_root: None,
     #[test]
     fn runtime_policy_stamp_network_aliases_accepted_as_match() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate,
         };
 
@@ -29996,7 +30219,7 @@ workspace_root: None,
     #[test]
     fn permission_profile_set_response_refreshes_session_status() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             PermissionProfileMode, PermissionProfileSelection, PermissionProfileUpdate,
         };
 
@@ -30035,7 +30258,7 @@ workspace_root: None,
     #[test]
     fn runtime_policy_stamp_match_clears_mismatch() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::{PermissionProfileMode, PermissionProfileUpdate};
+        use octos_ui_protocol::ui_protocol::{PermissionProfileMode, PermissionProfileUpdate};
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -30753,9 +30976,9 @@ workspace_root: None,
         loop_id: &str,
         prompt: &str,
         status: &str,
-    ) -> octos_core::ui_protocol::UiLoopRecord {
+    ) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
         let now = chrono::Utc::now().timestamp_millis();
-        octos_core::ui_protocol::UiLoopRecord {
+        octos_ui_protocol::ui_protocol::UiLoopRecord {
             loop_id: loop_id.into(),
             session_id: SessionKey("local:test".into()),
             profile_id: Some("kimi".into()),
@@ -30771,14 +30994,17 @@ workspace_root: None,
         }
     }
 
-    fn apply_loop_list(store: &mut Store, loops: Vec<octos_core::ui_protocol::UiLoopRecord>) {
+    fn apply_loop_list(
+        store: &mut Store,
+        loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
+    ) {
         apply_loop_list_for_scope(store, Some(SessionKey("local:test".into())), loops);
     }
 
     fn apply_loop_list_for_scope(
         store: &mut Store,
         session_id: Option<SessionKey>,
-        loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+        loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     ) {
         store.apply_autonomy_result(crate::client_event::AutonomyClientEvent {
             result: crate::client_event::AutonomyResult::LoopList(crate::model::LoopListResult {
@@ -32618,7 +32844,7 @@ workspace_root: None,
         let session_id = store.state.sessions[0].id.clone();
         store.state.target = Some("ws://example.test/ui-protocol".into());
         store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods([
-            octos_core::ui_protocol::methods::SESSION_BTW,
+            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
         ]));
 
         store.state.composer = "/btw what are you working on?".into();
@@ -32648,7 +32874,7 @@ workspace_root: None,
         let session_id = store.state.sessions[0].id.clone();
         store.state.target = Some("ws://example.test/ui-protocol".into());
         store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods([
-            octos_core::ui_protocol::methods::SESSION_BTW,
+            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
         ]));
 
         store.state.composer = "/btw   ".into();
@@ -32696,7 +32922,7 @@ workspace_root: None,
 
         store.apply_client_event(ClientEvent::SessionBtw(
             crate::client_event::SessionBtwClientEvent {
-                result: octos_core::ui_protocol::SessionBtwResult {
+                result: octos_ui_protocol::ui_protocol::SessionBtwResult {
                     session_id: session_id.clone(),
                     answer: "Refactoring the parser.".into(),
                     model: Some("kimi-k2.5".into()),
@@ -32719,7 +32945,7 @@ workspace_root: None,
             .state
             .set_btw_answering(&session_id, "still there?".into());
 
-        store.apply_event(AppUiEvent::Error(octos_core::app_ui::AppUiError {
+        store.apply_event(AppUiEvent::Error(octos_ui_protocol::app_ui::AppUiError {
             code: "request_cancelled".into(),
             message: "session/btw request r7 cancelled: transport closed".into(),
         }));
@@ -32754,7 +32980,7 @@ workspace_root: None,
         // (e.g. an echoed session key) must not be swallowed by the aside
         // branch — it takes the normal error path and the aside keeps
         // answering.
-        store.apply_event(AppUiEvent::Error(octos_core::app_ui::AppUiError {
+        store.apply_event(AppUiEvent::Error(octos_ui_protocol::app_ui::AppUiError {
             code: "unknown_session".into(),
             message: "turn/start request r9 failed: unknown session dev:x#session/btw".into(),
         }));
@@ -32771,7 +32997,7 @@ workspace_root: None,
 
         // The pre-send pending-cap rejection IS an aside error (fixed trailer
         // names the method) and settles the card.
-        store.apply_event(AppUiEvent::Error(octos_core::app_ui::AppUiError {
+        store.apply_event(AppUiEvent::Error(octos_ui_protocol::app_ui::AppUiError {
             code: "too_many_pending_requests".into(),
             message:
                 "UI protocol has 16 pending request(s); refusing to enqueue session/btw request"
@@ -32798,7 +33024,7 @@ workspace_root: None,
             ),
         ] {
             store.state.set_btw_answering(&session_id, "again?".into());
-            store.apply_event(AppUiEvent::Error(octos_core::app_ui::AppUiError {
+            store.apply_event(AppUiEvent::Error(octos_ui_protocol::app_ui::AppUiError {
                 code: code.into(),
                 message: message.into(),
             }));
@@ -32836,7 +33062,7 @@ workspace_root: None,
 
         store.apply_client_event(ClientEvent::SessionBtw(
             crate::client_event::SessionBtwClientEvent {
-                result: octos_core::ui_protocol::SessionBtwResult {
+                result: octos_ui_protocol::ui_protocol::SessionBtwResult {
                     session_id: background_id.clone(),
                     answer: "yes".into(),
                     model: None,
@@ -33001,7 +33227,7 @@ workspace_root: None,
     #[test]
     fn session_open_enqueues_session_status_read_when_supported() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_SESSION_STATUS_READ]);
@@ -33032,7 +33258,7 @@ workspace_root: None,
     #[test]
     fn session_open_skips_status_read_when_capability_absent() {
         use octos_core::SessionKey;
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store =
             protocol_store_with_methods(&[crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE]);
@@ -33162,7 +33388,7 @@ workspace_root: None,
     /// unrelated pending commands — probes must dedupe against the queue.
     #[test]
     fn status_probes_deduplicate_against_the_pending_queue() {
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         // Session open: the switch-bundle probe and the open-time probe must
         // collapse to ONE queued read.
@@ -33414,7 +33640,7 @@ workspace_root: None,
 
     #[test]
     fn reasoning_delta_populates_committed_message_reasoning_content() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             MessageDeltaEvent, ReasoningDeltaEvent, TurnCompletedEvent, TurnStartedEvent,
         };
         let mut store = protocol_store_with_autonomy();
@@ -33472,7 +33698,7 @@ workspace_root: None,
 
     #[test]
     fn reasoning_without_answer_is_preserved_without_fabricating_answer() {
-        use octos_core::ui_protocol::{ReasoningDeltaEvent, TurnCompletedEvent};
+        use octos_ui_protocol::ui_protocol::{ReasoningDeltaEvent, TurnCompletedEvent};
         let mut store = protocol_store_with_autonomy();
         let session_id = store.state.sessions[0].id.clone();
         let turn_id = TurnId::new();
@@ -35337,12 +35563,12 @@ workspace_root: None,
         session_id: SessionKey,
         seq: u64,
         turn_id: &str,
-        payload: octos_core::ui_protocol::PayloadV2,
+        payload: octos_ui_protocol::ui_protocol::PayloadV2,
     ) -> UiNotification {
-        UiNotification::EnvelopeV2(octos_core::ui_protocol::EnvelopeV2Notification {
+        UiNotification::EnvelopeV2(octos_ui_protocol::ui_protocol::EnvelopeV2Notification {
             session_id,
             topic: None,
-            envelope: octos_core::ui_protocol::EnvelopeV2 {
+            envelope: octos_ui_protocol::ui_protocol::EnvelopeV2 {
                 thread_id: "thread-v2".into(),
                 seq,
                 cursor: Some(UiCursor {
@@ -35361,7 +35587,7 @@ workspace_root: None,
             text: String,
         },
         TurnCompleted {
-            token_usage: octos_core::ui_protocol::EnvelopeTokenUsage,
+            token_usage: octos_ui_protocol::ui_protocol::EnvelopeTokenUsage,
         },
     }
 
@@ -35399,7 +35625,7 @@ workspace_root: None,
 
     #[test]
     fn envelope_v2_turn_segments_once_and_commits_once() {
-        use octos_core::ui_protocol::{MessageMeta, PayloadV2, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{MessageMeta, PayloadV2, TurnTerminalOutcome};
 
         let mut store = store_with_empty_session();
         let session_id = store.state.sessions[0].id.clone();
@@ -35516,7 +35742,7 @@ workspace_root: None,
 
     #[test]
     fn envelope_v2_stage_one_thread_content_aliases_its_terminal_uuid() {
-        use octos_core::ui_protocol::{MessageMeta, PayloadV2, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{MessageMeta, PayloadV2, TurnTerminalOutcome};
 
         let mut store = store_with_empty_session();
         let session_id = store.state.sessions[0].id.clone();
@@ -35591,7 +35817,7 @@ workspace_root: None,
         // and put the live_reply BACK, and the session read as `live` forever —
         // the "done peer stuck at · 1 live" in the Peer Dock pill. The terminal
         // must still release the segment-less live turn.
-        use octos_core::ui_protocol::{PayloadV2, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{PayloadV2, TurnTerminalOutcome};
 
         let live_turn_id = TurnId::new();
         let mut store = store_with_live_reply(live_turn_id.clone(), "peer answer");
@@ -35626,7 +35852,7 @@ workspace_root: None,
 
     #[test]
     fn envelope_v2_terminal_errors_and_interrupts_release_the_live_turn() {
-        use octos_core::ui_protocol::{PayloadV2, TurnTerminalError, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{PayloadV2, TurnTerminalError, TurnTerminalOutcome};
 
         for (turn_id, outcome, code, message) in [
             (
@@ -35686,7 +35912,7 @@ workspace_root: None,
 
     #[test]
     fn envelope_v2_file_attachment_keeps_its_segment_and_tool_owner() {
-        use octos_core::ui_protocol::{AttachmentOwnerV2, PayloadV2};
+        use octos_ui_protocol::ui_protocol::{AttachmentOwnerV2, PayloadV2};
 
         let mut store = store_with_empty_session();
         let session_id = store.state.sessions[0].id.clone();
@@ -35767,7 +35993,7 @@ workspace_root: None,
     /// test end-to-end.
     fn apply_envelope_wire_frame(store: &mut Store, params: serde_json::Value) {
         let notif = UiNotification::from_method_and_params(
-            octos_core::ui_protocol::methods::PROJECTION_ENVELOPE,
+            octos_ui_protocol::ui_protocol::methods::PROJECTION_ENVELOPE,
             params,
         )
         .expect("wire envelope frame must decode");
@@ -36311,7 +36537,7 @@ workspace_root: None,
 
     // ── UPCR-2026-023 AskUserQuestion picker reducer tests ──────────────
 
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         QuestionId, UserQuestion, UserQuestionOption, UserQuestionRequestedEvent,
     };
 
@@ -36825,6 +37051,8 @@ workspace_root: None,
             filesystem: None,
             network: None,
             sandbox_escalation: None,
+            spend: None,
+            mcp_tool: None,
         });
 
         let command = store
@@ -36968,7 +37196,7 @@ workspace_root: None,
             },
         )));
         store.apply_event(AppUiEvent::Protocol(UiNotification::ToolProgress(
-            octos_core::ui_protocol::ToolProgressEvent {
+            octos_ui_protocol::ui_protocol::ToolProgressEvent {
                 session_id: session_id.clone(),
                 topic: None,
                 turn_id: turn_id.clone(),
@@ -37567,7 +37795,7 @@ workspace_root: None,
         // indicator is active and the run reads in-progress.
         store.state.orchestration.insert(
             session_id.clone(),
-            octos_core::ui_protocol::SessionOrchestrationEvent {
+            octos_ui_protocol::ui_protocol::SessionOrchestrationEvent {
                 session_id: session_id.clone(),
                 active: true,
                 running_agents: 1,
@@ -37657,7 +37885,7 @@ workspace_root: None,
         let session_id = store.state.sessions[0].id.clone();
         store.state.orchestration.insert(
             session_id.clone(),
-            octos_core::ui_protocol::SessionOrchestrationEvent {
+            octos_ui_protocol::ui_protocol::SessionOrchestrationEvent {
                 session_id: session_id.clone(),
                 active: true,
                 running_agents: 1,
@@ -37876,7 +38104,7 @@ workspace_root: None,
         let session_id = store.state.sessions[0].id.clone();
         store.state.orchestration.insert(
             session_id.clone(),
-            octos_core::ui_protocol::SessionOrchestrationEvent {
+            octos_ui_protocol::ui_protocol::SessionOrchestrationEvent {
                 session_id: session_id.clone(),
                 active: true,
                 running_agents: 1,
@@ -38037,7 +38265,7 @@ workspace_root: None,
         let mut store = store_with_live_reply(turn_id.clone(), "streamed, then parked");
         let session_id = store.state.sessions[0].id.clone();
         // Parked on an approval, THEN interrupted (P3 keeps it Blocked).
-        let approval_id = octos_core::ui_protocol::ApprovalId::new();
+        let approval_id = octos_ui_protocol::ui_protocol::ApprovalId::new();
         let mut approval = approval_for("test", "rm -rf target");
         approval.session_id = session_id.clone();
         approval.approval_id = approval_id.clone();
@@ -38178,7 +38406,7 @@ workspace_root: None,
             },
         )));
         store.apply_event(AppUiEvent::Protocol(UiNotification::ToolProgress(
-            octos_core::ui_protocol::ToolProgressEvent {
+            octos_ui_protocol::ui_protocol::ToolProgressEvent {
                 session_id: session_id.clone(),
                 topic: None,
                 turn_id,
@@ -38288,7 +38516,7 @@ workspace_root: None,
             tool_progress,
         )));
         let mut status_word =
-            UiProgressMetadata::new(octos_core::ui_protocol::progress_kinds::STATUS_WORD);
+            UiProgressMetadata::new(octos_ui_protocol::ui_protocol::progress_kinds::STATUS_WORD);
         status_word.label = Some("Synthesizing".into());
         store.apply_event(AppUiEvent::Progress(UiProgressEvent::new(
             session_id.clone(),
@@ -38302,7 +38530,7 @@ workspace_root: None,
         session_id: &SessionKey,
         turn_id: &TurnId,
     ) {
-        use octos_core::ui_protocol::PayloadV2;
+        use octos_ui_protocol::ui_protocol::PayloadV2;
         let wire = turn_id.0.to_string();
         store.apply_event(AppUiEvent::Protocol(envelope_v2_notification(
             session_id.clone(),
@@ -39115,7 +39343,7 @@ workspace_root: None,
             projection_thread_sequences: None,
             replayed_tool_envelopes: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -39129,11 +39357,14 @@ workspace_root: None,
                 started_at: None,
                 completed_at: None,
                 thread_id: None,
+                completed_at_durable: None,
             }]),
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -40099,7 +40330,7 @@ workspace_root: None,
     /// summary without poking back into the raw event stream.
     #[test]
     fn context_compaction_event_writes_lifecycle_ledger_entry() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, UiContextCompactionRecord, UiContextState,
         };
 
@@ -40182,14 +40413,14 @@ workspace_root: None,
 
     #[test]
     fn context_cache_diagnostics_are_stored_outside_the_transcript() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextNormalizationReportedEvent, UiContextNormalizationReport, UiContextState,
         };
 
         let mut store = store_with_empty_session();
         let session_id = store.state.sessions[0].id.clone();
         store.state.set_capabilities(
-            octos_core::ui_protocol::UiProtocolCapabilities::new(&[], &[])
+            octos_ui_protocol::ui_protocol::UiProtocolCapabilities::new(&[], &[])
                 .with_supported_features([crate::model::APPUI_FEATURE_CONTEXT_SEMANTIC_CACHE_V1]),
         );
         let original_messages = serde_json::to_value(&store.state.sessions[0].messages)
@@ -40263,7 +40494,7 @@ workspace_root: None,
 
     #[test]
     fn unnegotiated_context_cache_diagnostics_are_ignored() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextNormalizationReportedEvent, UiContextNormalizationReport, UiContextState,
         };
 
@@ -40485,7 +40716,7 @@ workspace_root: None,
     /// overwrites — so the user actually sees that the context was compacted.
     #[test]
     fn context_compaction_pushes_persistent_activity_notice() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, UiContextCompactionRecord, UiContextState,
         };
 
@@ -40594,7 +40825,7 @@ workspace_root: None,
     /// archived. The session's next TurnStarted must ADOPT it into the turn.
     #[test]
     fn turnless_compaction_notice_is_adopted_and_archived_with_next_turn() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, UiContextCompactionRecord, UiContextState,
         };
 
@@ -40714,7 +40945,7 @@ workspace_root: None,
     /// meant it painted ZERO frames. Completed must settle it in place.
     #[test]
     fn compaction_completed_settles_live_block_in_place() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, ContextCompactionStartedEvent,
             UiContextCompactionRecord, UiContextState,
         };
@@ -40797,7 +41028,7 @@ workspace_root: None,
     /// main-reconcile merge).
     #[test]
     fn errored_compaction_completed_drops_live_block_without_success_dwell() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, ContextCompactionStartedEvent,
             UiContextCompactionRecord, UiContextState,
         };
@@ -40927,7 +41158,7 @@ workspace_root: None,
     /// compaction state (so the status surface can render both at once).
     #[test]
     fn context_normalization_event_preserves_prior_compaction_entry() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, ContextNormalizationReportedEvent,
             UiContextCompactionRecord, UiContextNormalizationReport, UiContextState,
         };
@@ -41026,7 +41257,7 @@ workspace_root: None,
     /// and previously overwrote the user-visible status string.
     #[test]
     fn context_normalization_event_does_not_overwrite_status_line() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ContextNormalizationReportedEvent, UiContextNormalizationReport, UiContextState,
         };
 
@@ -41089,7 +41320,7 @@ workspace_root: None,
     /// the wire but previously ignored.
     #[test]
     fn progress_retry_metadata_populates_session_retry() {
-        use octos_core::ui_protocol::UiRetryBackoff;
+        use octos_ui_protocol::ui_protocol::UiRetryBackoff;
 
         let mut store = store_with_empty_session();
         let session_id = store.state.sessions[0].id.clone();
@@ -41133,7 +41364,7 @@ workspace_root: None,
     /// f588b6f.)
     #[test]
     fn turn_completed_clears_stale_session_retry() {
-        use octos_core::ui_protocol::UiRetryBackoff;
+        use octos_ui_protocol::ui_protocol::UiRetryBackoff;
 
         let turn_id = TurnId::new();
         let mut store = store_with_live_reply(turn_id.clone(), "hello");
@@ -41167,7 +41398,7 @@ workspace_root: None,
     /// (RED on f588b6f.)
     #[test]
     fn turn_error_clears_stale_session_retry() {
-        use octos_core::ui_protocol::UiRetryBackoff;
+        use octos_ui_protocol::ui_protocol::UiRetryBackoff;
 
         let turn_id = TurnId::new();
         let mut store = store_with_live_reply(turn_id.clone(), "hello");
@@ -41202,7 +41433,7 @@ workspace_root: None,
     /// (RED on 4022a7c.)
     #[test]
     fn stale_terminal_does_not_clear_live_retry() {
-        use octos_core::ui_protocol::UiRetryBackoff;
+        use octos_ui_protocol::ui_protocol::UiRetryBackoff;
 
         let live_turn = TurnId::new();
         let stale_turn = TurnId::new();
@@ -41243,7 +41474,7 @@ workspace_root: None,
     /// regardless. (RED on 4022a7c.)
     #[test]
     fn stale_terminal_error_does_not_clear_live_retry() {
-        use octos_core::ui_protocol::UiRetryBackoff;
+        use octos_ui_protocol::ui_protocol::UiRetryBackoff;
 
         let live_turn = TurnId::new();
         let stale_turn = TurnId::new();
@@ -41397,7 +41628,7 @@ workspace_root: None,
         match command {
             AppUiCommand::SubmitPrompt(params) => {
                 let text = match params.input.first().expect("input has text") {
-                    octos_core::ui_protocol::InputItem::Text { text } => text.clone(),
+                    octos_ui_protocol::ui_protocol::InputItem::Text { text } => text.clone(),
                     other => panic!("expected Text input item, got {other:?}"),
                 };
                 assert!(
@@ -41888,10 +42119,11 @@ workspace_root: None,
                 assert_eq!(
                     params.include,
                     vec![
-                        octos_core::ui_protocol::hydrate_sections::MESSAGES.to_string(),
-                        octos_core::ui_protocol::hydrate_sections::THREADS.to_string(),
-                        octos_core::ui_protocol::hydrate_sections::TURNS.to_string(),
-                        octos_core::ui_protocol::hydrate_sections::PENDING_APPROVALS.to_string(),
+                        octos_ui_protocol::ui_protocol::hydrate_sections::MESSAGES.to_string(),
+                        octos_ui_protocol::ui_protocol::hydrate_sections::THREADS.to_string(),
+                        octos_ui_protocol::ui_protocol::hydrate_sections::TURNS.to_string(),
+                        octos_ui_protocol::ui_protocol::hydrate_sections::PENDING_APPROVALS
+                            .to_string(),
                         // OUTER_LOOP_REVIEW #12 re-review: the dedupe makes the
                         // first dispatch win, so the open path must also carry
                         // pending_questions or a parked question's modal is
@@ -41998,7 +42230,7 @@ workspace_root: None,
         let session_id = SessionKey("local:test".into());
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "ongoing work".into(),
@@ -42050,7 +42282,7 @@ workspace_root: None,
         let session_id = SessionKey("local:test".into());
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "g1".into(),
                 objective: "done work".into(),
@@ -42078,7 +42310,7 @@ workspace_root: None,
         let session_id = SessionKey("local:test".into());
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "g1".into(),
                 objective: "done work".into(),
@@ -42106,7 +42338,7 @@ workspace_root: None,
         let session_id = SessionKey("local:test".into());
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "ongoing work".into(),
@@ -42144,7 +42376,7 @@ workspace_root: None,
         let session_id = SessionKey("local:test".into());
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "stuck work".into(),
@@ -42176,7 +42408,7 @@ workspace_root: None,
         // with status=complete and the SERVER objective.
         let command = store.consume_pending_goal_transition(
             &session_id,
-            Some(&octos_core::ui_protocol::UiGoalRecord {
+            Some(&octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "server truth".into(),
@@ -42205,7 +42437,7 @@ workspace_root: None,
     fn goal_resume_over_budget_hints_budget_raise() {
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
-        let over_budget = octos_core::ui_protocol::UiGoalRecord {
+        let over_budget = octos_ui_protocol::ui_protocol::UiGoalRecord {
             profile_id: Some("coding".into()),
             goal_id: "goal_01".into(),
             objective: "big refactor".into(),
@@ -42237,7 +42469,7 @@ workspace_root: None,
     /// unnoticed. Same-status updates keep the generic message.
     #[test]
     fn goal_status_transitions_toast_distinctly() {
-        use octos_core::ui_protocol::{SessionGoalUpdatedEvent, UiGoalRecord};
+        use octos_ui_protocol::ui_protocol::{SessionGoalUpdatedEvent, UiGoalRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let goal = |status: &str| UiGoalRecord {
@@ -42304,7 +42536,7 @@ workspace_root: None,
         let session_id = SessionKey("local:test".into());
 
         // Cache holds the stale "X".
-        let stale_goal = octos_core::ui_protocol::UiGoalRecord {
+        let stale_goal = octos_ui_protocol::ui_protocol::UiGoalRecord {
             profile_id: Some("coding".into()),
             goal_id: "goal_01".into(),
             objective: "X (stale cache)".into(),
@@ -42329,7 +42561,7 @@ workspace_root: None,
 
         // Server responds with the FRESH objective "Y" (the cache has
         // drifted — what the server actually has on file).
-        let fresh_goal = octos_core::ui_protocol::UiGoalRecord {
+        let fresh_goal = octos_ui_protocol::ui_protocol::UiGoalRecord {
             profile_id: Some("coding".into()),
             goal_id: "goal_01".into(),
             objective: "Y (server truth)".into(),
@@ -42378,7 +42610,7 @@ workspace_root: None,
 
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "g".into(),
                 objective: "ongoing".into(),
@@ -42400,7 +42632,7 @@ workspace_root: None,
             result: AutonomyResult::GoalGet(crate::model::SessionGoalGetResult {
                 session_id: session_id.clone(),
                 profile_id: Some("coding".into()),
-                goal: Some(octos_core::ui_protocol::UiGoalRecord {
+                goal: Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                     profile_id: Some("coding".into()),
                     goal_id: "g".into(),
                     objective: "ongoing".into(),
@@ -42436,7 +42668,7 @@ workspace_root: None,
 
         store.state.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "g".into(),
                 objective: "ongoing".into(),
@@ -42584,9 +42816,12 @@ workspace_root: None,
         assert!(decoded.session_id.is_none(), "null decodes to None");
     }
 
-    fn loop_for_session(loop_id: &str, session: &str) -> octos_core::ui_protocol::UiLoopRecord {
+    fn loop_for_session(
+        loop_id: &str,
+        session: &str,
+    ) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
         let now = chrono::Utc::now().timestamp_millis();
-        octos_core::ui_protocol::UiLoopRecord {
+        octos_ui_protocol::ui_protocol::UiLoopRecord {
             loop_id: loop_id.into(),
             session_id: SessionKey(session.into()),
             profile_id: Some("kimi".into()),
@@ -42605,7 +42840,7 @@ workspace_root: None,
     fn apply_list_result(
         store: &mut Store,
         session_id: Option<&str>,
-        loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+        loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     ) {
         store.apply_autonomy_result(crate::client_event::AutonomyClientEvent {
             result: crate::client_event::AutonomyResult::LoopList(crate::model::LoopListResult {
@@ -42984,7 +43219,7 @@ workspace_root: None,
 
     #[test]
     fn agent_updated_notification_upserts_session_mirror() {
-        use octos_core::ui_protocol::{AgentUpdatedEvent, UiAgentRecord};
+        use octos_ui_protocol::ui_protocol::{AgentUpdatedEvent, UiAgentRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let agent = UiAgentRecord {
@@ -43030,7 +43265,7 @@ workspace_root: None,
     /// An update for a DIFFERENT (or no) viewed agent must NOT trigger a fetch.
     #[test]
     fn agent_update_for_viewed_agent_refetches_output() {
-        use octos_core::ui_protocol::AgentUpdatedEvent;
+        use octos_ui_protocol::ui_protocol::AgentUpdatedEvent;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
 
@@ -43068,7 +43303,7 @@ workspace_root: None,
     /// so the chip flips. This pins that reconcile.
     #[test]
     fn terminal_agent_update_reconciles_stuck_running_task() {
-        use octos_core::ui_protocol::{AgentUpdatedEvent, TaskRuntimeState, UiAgentRecord};
+        use octos_ui_protocol::ui_protocol::{AgentUpdatedEvent, TaskRuntimeState, UiAgentRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let task_id: TaskId = "01900000-0000-7000-8000-0000000000fc"
@@ -43137,7 +43372,7 @@ workspace_root: None,
 
     #[test]
     fn agent_output_delta_appends_to_session_mirror() {
-        use octos_core::ui_protocol::AgentOutputDeltaEvent;
+        use octos_ui_protocol::ui_protocol::AgentOutputDeltaEvent;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         store.apply_event(AppUiEvent::Protocol(UiNotification::AgentOutputDelta(
@@ -43172,7 +43407,7 @@ workspace_root: None,
     /// it too.
     #[test]
     fn session_scoped_turnless_events_stamp_their_owning_session() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             AgentArtifactUpdatedEvent, AgentOutputDeltaEvent, LoopFiredEvent, LoopUpdatedEvent,
             RouterFailoverEvent, SessionEventBridgedEvent, TurnSpawnCompleteEvent, UiLoopRecord,
             WarningEvent,
@@ -43319,7 +43554,7 @@ workspace_root: None,
         // its rows — the runtime-status line, the permission-profile
         // mismatch warning, the unhealthy-cursor warning — belong to the
         // PROBED session, not the focused one.
-        use octos_core::ui_protocol::{PermissionProfileMode, PermissionProfileUpdate};
+        use octos_ui_protocol::ui_protocol::{PermissionProfileMode, PermissionProfileUpdate};
         store.state.onboarding.staged_permission_profile = Some(PermissionProfileUpdate {
             mode: Some(PermissionProfileMode::DangerFullAccess),
             network: None,
@@ -43383,7 +43618,9 @@ workspace_root: None,
     /// their OWN session's — routed, not dropped.
     #[test]
     fn background_session_activity_renders_only_in_its_own_session() {
-        use octos_core::ui_protocol::{AgentOutputDeltaEvent, LoopUpdatedEvent, UiLoopRecord};
+        use octos_ui_protocol::ui_protocol::{
+            AgentOutputDeltaEvent, LoopUpdatedEvent, UiLoopRecord,
+        };
         let mut store = store_with_two_sessions("local:focused", "local:background");
         let background_id = SessionKey("local:background".into());
         // An empty session renders the welcome hero instead of the
@@ -43447,7 +43684,7 @@ workspace_root: None,
 
     #[test]
     fn session_goal_updated_notification_replaces_mirror_goal() {
-        use octos_core::ui_protocol::{SessionGoalUpdatedEvent, UiGoalRecord};
+        use octos_ui_protocol::ui_protocol::{SessionGoalUpdatedEvent, UiGoalRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let goal = UiGoalRecord {
@@ -43486,7 +43723,7 @@ workspace_root: None,
         // THREE stacked "session goal" rows and inflated the "N active" count.
         // Each SessionGoalUpdated must REPLACE the single goal activity row, not
         // append a fresh one.
-        use octos_core::ui_protocol::{SessionGoalUpdatedEvent, UiGoalRecord};
+        use octos_ui_protocol::ui_protocol::{SessionGoalUpdatedEvent, UiGoalRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let goal_label = rust_i18n::t!("status.activity_session_goal").into_owned();
@@ -43559,7 +43796,7 @@ workspace_root: None,
 
     #[test]
     fn session_goal_cleared_notification_clears_mirror_goal() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             SessionGoalClearedEvent, SessionGoalUpdatedEvent, UiGoalRecord,
         };
         let mut store = protocol_store_with_autonomy();
@@ -43606,7 +43843,7 @@ workspace_root: None,
     // order is not atomic) must be dropped by generation, not resurrect the chip.
     #[test]
     fn session_goal_stale_generation_update_is_dropped_after_clear() {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             SessionGoalClearedEvent, SessionGoalUpdatedEvent, UiGoalRecord,
         };
         let mut store = protocol_store_with_autonomy();
@@ -43689,7 +43926,7 @@ workspace_root: None,
 
     #[test]
     fn loop_updated_notification_upserts_mirror_loop() {
-        use octos_core::ui_protocol::{LoopUpdatedEvent, UiLoopRecord};
+        use octos_ui_protocol::ui_protocol::{LoopUpdatedEvent, UiLoopRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let loop_record = UiLoopRecord {
@@ -43727,7 +43964,7 @@ workspace_root: None,
 
     #[test]
     fn loop_updated_with_deleted_flag_removes_mirror_loop() {
-        use octos_core::ui_protocol::{LoopUpdatedEvent, UiLoopRecord};
+        use octos_ui_protocol::ui_protocol::{LoopUpdatedEvent, UiLoopRecord};
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         // Seed first.
@@ -43770,7 +44007,7 @@ workspace_root: None,
     #[test]
     fn autonomy_agent_list_result_replaces_mirror_agents() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::UiAgentRecord;
+        use octos_ui_protocol::ui_protocol::UiAgentRecord;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         let agent = UiAgentRecord {
@@ -43817,7 +44054,7 @@ workspace_root: None,
     #[test]
     fn agent_list_result_pushes_no_activity_chips() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::UiAgentRecord;
+        use octos_ui_protocol::ui_protocol::UiAgentRecord;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
 
@@ -43878,7 +44115,7 @@ workspace_root: None,
     #[test]
     fn agent_list_count_goes_to_zero_when_all_terminal() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::UiAgentRecord;
+        use octos_ui_protocol::ui_protocol::UiAgentRecord;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
 
@@ -43935,7 +44172,7 @@ workspace_root: None,
     #[test]
     fn agent_list_count_treats_unmapped_statuses_as_active() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::UiAgentRecord;
+        use octos_ui_protocol::ui_protocol::UiAgentRecord;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
 
@@ -43984,7 +44221,7 @@ workspace_root: None,
     #[test]
     fn autonomy_agent_artifact_read_opens_detail_modal() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::UiAgentArtifact;
+        use octos_ui_protocol::ui_protocol::UiAgentArtifact;
         use std::collections::BTreeMap;
 
         let mut store = protocol_store_with_autonomy();
@@ -44016,7 +44253,7 @@ workspace_root: None,
     #[test]
     fn autonomy_task_artifact_read_opens_detail_modal() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::{TaskArtifactReadResult, TaskArtifactRecord};
+        use octos_ui_protocol::ui_protocol::{TaskArtifactReadResult, TaskArtifactRecord};
         use std::collections::BTreeMap;
 
         let mut store = protocol_store_with_autonomy();
@@ -44063,7 +44300,7 @@ workspace_root: None,
     #[test]
     fn autonomy_thread_graph_opens_detail_modal() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::{ThreadGraphEntry, ThreadGraphGetResult, UiCursor};
+        use octos_ui_protocol::ui_protocol::{ThreadGraphEntry, ThreadGraphGetResult, UiCursor};
 
         let mut store = protocol_store_with_autonomy();
         store.apply_client_event(ClientEvent::Autonomy(AutonomyClientEvent {
@@ -44108,7 +44345,7 @@ workspace_root: None,
     #[test]
     fn autonomy_turn_state_opens_detail_modal() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::{TurnStateGetResult, UiContextState};
+        use octos_ui_protocol::ui_protocol::{TurnStateGetResult, UiContextState};
 
         let mut store = protocol_store_with_autonomy();
         let turn_id = TurnId::new();
@@ -44138,6 +44375,7 @@ workspace_root: None,
                 completed_at: None,
                 thread_id: Some("thread-1".into()),
                 committed_seqs: vec![1, 2],
+                completed_at_durable: None,
             }),
         }));
 
@@ -44202,6 +44440,8 @@ workspace_root: None,
             source: None,
             media: Vec::new(),
             reasoning_content: None,
+            is_error: None,
+            peer_message: None,
         };
         assert!(hydrated_row_is_displayable(&row(
             "user",
@@ -44236,7 +44476,7 @@ workspace_root: None,
             projection_thread_sequences: None,
             replayed_tool_envelopes: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -44257,6 +44497,8 @@ workspace_root: None,
                 source: None,
                 media: Vec::new(),
                 reasoning_content: None,
+                is_error: None,
+                peer_message: None,
             }]),
             threads: None,
             turns: None,
@@ -44264,6 +44506,8 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -44304,7 +44548,7 @@ workspace_root: None,
             replayed_projection_envelopes: None,
             projection_thread_sequences: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 7,
             },
@@ -44318,6 +44562,8 @@ workspace_root: None,
             replayed_envelopes: None,
             replayed_tool_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         }));
 
         assert!(
@@ -44368,6 +44614,8 @@ workspace_root: None,
                         source: None,
                         media: Vec::new(),
                         reasoning_content: None,
+                        is_error: None,
+                        peer_message: None,
                     })
                     .collect::<Vec<_>>(),
             )
@@ -44390,6 +44638,8 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
 
         let active = SessionKey("local:peer-active".into());
@@ -44716,7 +44966,7 @@ workspace_root: None,
         use crate::cli::ThemeName;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::EnvelopeV2Notification;
+        use octos_ui_protocol::ui_protocol::EnvelopeV2Notification;
 
         let mut store = store_with_empty_session();
         let session = store.state.sessions[0].id.clone();
@@ -45566,14 +45816,14 @@ workspace_root: None,
             PayloadV2::AssistantPersisted {
                 text: "Actual completed answer.".into(),
                 assistant_segment_id: "segment-1".into(),
-                meta: octos_core::ui_protocol::MessageMeta {
+                meta: octos_ui_protocol::ui_protocol::MessageMeta {
                     message_id: "actual-message".into(),
                     persisted_at: chrono::Utc::now(),
                     media: Vec::new(),
                 },
             },
             PayloadV2::TurnTerminal {
-                outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
+                outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
                 error: None,
                 token_usage: None,
             },
@@ -45656,14 +45906,14 @@ workspace_root: None,
             PayloadV2::AssistantPersisted {
                 text: "Actual completed answer.".into(),
                 assistant_segment_id: "segment-1".into(),
-                meta: octos_core::ui_protocol::MessageMeta {
+                meta: octos_ui_protocol::ui_protocol::MessageMeta {
                     message_id: "actual-message".into(),
                     persisted_at: chrono::Utc::now(),
                     media: Vec::new(),
                 },
             },
             PayloadV2::TurnTerminal {
-                outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
+                outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
                 error: None,
                 token_usage: None,
             },
@@ -45779,7 +46029,7 @@ workspace_root: None,
         use crate::cli::ThemeName;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::{MessageMeta, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{MessageMeta, TurnTerminalOutcome};
 
         for later_segment in [false, true] {
             let mut store = store_with_empty_session();
@@ -45907,7 +46157,7 @@ workspace_root: None,
 
     #[test]
     fn trailing_whitespace_native_iteration_is_removed_at_terminal_or_turn_switch() {
-        use octos_core::ui_protocol::TurnTerminalOutcome;
+        use octos_ui_protocol::ui_protocol::TurnTerminalOutcome;
         for switch in [false, true] {
             let mut store = store_with_empty_session();
             let session = store.state.sessions[0].id.clone();
@@ -45949,7 +46199,9 @@ workspace_root: None,
         use crate::cli::ThemeName;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::{EnvelopeToolEndStatus, MessageMeta, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{
+            EnvelopeToolEndStatus, MessageMeta, TurnTerminalOutcome,
+        };
 
         const PROMPT: &str = "WHITESPACEPEERINPUT gather actual output";
         const PREAMBLE: &str = "  Meaningful indented preamble.\n";
@@ -46133,7 +46385,9 @@ workspace_root: None,
         use crate::cli::ThemeName;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::{EnvelopeToolEndStatus, MessageMeta, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{
+            EnvelopeToolEndStatus, MessageMeta, TurnTerminalOutcome,
+        };
 
         const PROMPT: &str = "LOCALPARENTROUND1 create and gather one peer";
         const PARTS: [&str; 5] = [
@@ -46344,7 +46598,9 @@ workspace_root: None,
         use crate::client_event::ClientEvent;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::{MessageMeta, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2};
+        use octos_ui_protocol::ui_protocol::{
+            MessageMeta, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+        };
 
         const WIRE_TURN: &str = "9b510fb5-232c-4e9a-910e-409f07415962";
         const SEGMENT: &str = "9b510fb5-232c-4e9a-910e-409f07415962:assistant:1";
@@ -46352,7 +46608,7 @@ workspace_root: None,
 
         let mut store = store_with_empty_session();
         store.state.set_capabilities(
-            octos_core::ui_protocol::UiProtocolCapabilities::new(&[], &[])
+            octos_ui_protocol::ui_protocol::UiProtocolCapabilities::new(&[], &[])
                 .with_supported_features([UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2]),
         );
         let session_id = store.state.sessions[0].id.clone();
@@ -46408,7 +46664,7 @@ workspace_root: None,
             3,
             WIRE_TURN,
             PayloadV2::TurnTerminal {
-                outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
+                outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
                 error: None,
                 token_usage: None,
             },
@@ -46417,7 +46673,7 @@ workspace_root: None,
         assert_eq!(visible.matches("Fleet Synthesis Report").count(), 1);
 
         store.apply_client_event(ClientEvent::BackendRelaunched);
-        let opened: octos_core::ui_protocol::SessionOpened =
+        let opened: octos_ui_protocol::ui_protocol::SessionOpened =
             serde_json::from_value(serde_json::json!({
                 "session_id": session_id,
                 "active_profile_id": "dev",
@@ -46451,6 +46707,8 @@ workspace_root: None,
                 source: None,
                 media: Vec::new(),
                 reasoning_content: None,
+                is_error: None,
+                peer_message: None,
             }]),
             threads: None,
             turns: None,
@@ -46458,6 +46716,8 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         }));
 
         assert!(
@@ -46529,6 +46789,8 @@ workspace_root: None,
                     source: Some("user".into()),
                     media: Vec::new(),
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 },
                 HydratedMessage {
                     tool_call_id: None,
@@ -46545,6 +46807,8 @@ workspace_root: None,
                     source: Some("background".into()),
                     media: vec!["companion.md".into()],
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 },
                 HydratedMessage {
                     tool_call_id: None,
@@ -46561,6 +46825,8 @@ workspace_root: None,
                     source: Some("background".into()),
                     media: Vec::new(),
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 },
             ]),
             threads: Some(vec![ThreadGraphEntry {
@@ -46577,6 +46843,7 @@ workspace_root: None,
                 started_at: None,
                 completed_at: None,
                 thread_id: Some("thread-1".into()),
+                completed_at_durable: None,
             }]),
             pending_approvals: Some(vec![approval]),
             pending_questions: None,
@@ -46602,6 +46869,8 @@ workspace_root: None,
                 },
             }]),
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
 
         store.apply_client_event(ClientEvent::SessionHydrate(result));
@@ -46656,7 +46925,7 @@ workspace_root: None,
             projection_thread_sequences: None,
             replayed_tool_envelopes: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -46670,11 +46939,14 @@ workspace_root: None,
                 started_at: None,
                 completed_at: None,
                 thread_id: Some("thread-1".into()),
+                completed_at_durable: None,
             }]),
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -46707,7 +46979,7 @@ workspace_root: None,
             replayed_projection_envelopes: None,
             projection_thread_sequences: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 2,
             },
@@ -46729,6 +47001,8 @@ workspace_root: None,
                     source: None,
                     media: vec![],
                     reasoning_content: None,
+                    is_error: None,
+                    peer_message: None,
                 },
                 HydratedMessage {
                     tool_call_id: None,
@@ -46745,6 +47019,8 @@ workspace_root: None,
                     source: None,
                     media: vec![],
                     reasoning_content: Some("compare 0.9 vs 0.11".into()),
+                    is_error: None,
+                    peer_message: None,
                 },
             ]),
             threads: None,
@@ -46754,6 +47030,8 @@ workspace_root: None,
             replayed_envelopes: None,
             replayed_tool_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -46900,6 +47178,7 @@ workspace_root: None,
             started_at: None,
             completed_at: None,
             thread_id: None,
+            completed_at_durable: None,
         });
         store.apply_client_event(ClientEvent::SessionHydrate(hydrate));
         let log = store
@@ -46984,6 +47263,7 @@ workspace_root: None,
                     state: TurnLifecycleState::Completed,
                     started_at: None,
                     completed_at: None,
+                    completed_at_durable: None,
                 }),
                 "conflict" => {
                     rows[0].turn_id = Some(hydrate.turns.as_ref().unwrap()[1].turn_id.clone())
@@ -46994,6 +47274,7 @@ workspace_root: None,
                     state: TurnLifecycleState::Completed,
                     started_at: None,
                     completed_at: None,
+                    completed_at_durable: None,
                 }),
                 "userless" => rows[0].role = "assistant".into(),
                 "two-users" => rows[1].role = "user".into(),
@@ -47041,7 +47322,7 @@ workspace_root: None,
             replayed_projection_envelopes: None,
             projection_thread_sequences: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 9,
             },
@@ -47055,6 +47336,7 @@ workspace_root: None,
                 started_at: None,
                 completed_at: None,
                 thread_id: None,
+                completed_at_durable: None,
             }]),
             pending_approvals: None,
             pending_questions: None,
@@ -47089,6 +47371,8 @@ workspace_root: None,
                 ),
             ]),
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -47150,7 +47434,7 @@ workspace_root: None,
             replayed_projection_envelopes: None,
             projection_thread_sequences: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 9,
             },
@@ -47164,6 +47448,7 @@ workspace_root: None,
                 started_at: None,
                 completed_at: None,
                 thread_id: Some("thread-replay-2".into()),
+                completed_at_durable: None,
             }]),
             pending_approvals: None,
             pending_questions: None,
@@ -47191,6 +47476,8 @@ workspace_root: None,
                 ),
             ]),
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
 
         store.apply_client_event(ClientEvent::SessionHydrate(make_result()));
@@ -47239,7 +47526,7 @@ workspace_root: None,
             projection_thread_sequences: None,
             replayed_tool_envelopes: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -47253,11 +47540,14 @@ workspace_root: None,
                 started_at: None,
                 completed_at: None,
                 thread_id: Some("thread-1".into()),
+                completed_at_durable: None,
             }]),
             pending_approvals: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -47294,7 +47584,7 @@ workspace_root: None,
                 projection_thread_sequences: None,
                 replayed_tool_envelopes: None,
                 session_id: session_id.clone(),
-                cursor: octos_core::ui_protocol::UiCursor {
+                cursor: octos_ui_protocol::ui_protocol::UiCursor {
                     stream: session_id.0.clone(),
                     seq: 1,
                 },
@@ -47308,11 +47598,14 @@ workspace_root: None,
                     started_at: None,
                     completed_at: None,
                     thread_id: Some("thread-1".into()),
+                    completed_at_durable: None,
                 }]),
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
                 file_mutations: None,
+                message_chunk: None,
+                work_mode: None,
             };
             store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -47356,7 +47649,7 @@ workspace_root: None,
 
     fn orchestration_settled(store: &mut Store, session_id: &SessionKey) {
         store.apply_event(AppUiEvent::Protocol(UiNotification::SessionOrchestration(
-            octos_core::ui_protocol::SessionOrchestrationEvent {
+            octos_ui_protocol::ui_protocol::SessionOrchestrationEvent {
                 session_id: session_id.clone(),
                 active: false,
                 running_agents: 0,
@@ -47452,7 +47745,7 @@ workspace_root: None,
             projection_thread_sequences: None,
             replayed_tool_envelopes: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -47465,6 +47758,8 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         }
     }
 
@@ -47474,6 +47769,7 @@ workspace_root: None,
             state,
             started_at: None,
             completed_at: None,
+            completed_at_durable: None,
             thread_id: None,
         }
     }
@@ -47858,7 +48154,7 @@ workspace_root: None,
                 projection_thread_sequences: None,
                 replayed_tool_envelopes: None,
                 session_id: session_id.clone(),
-                cursor: octos_core::ui_protocol::UiCursor {
+                cursor: octos_ui_protocol::ui_protocol::UiCursor {
                     stream: session_id.0.clone(),
                     seq: 1,
                 },
@@ -47872,11 +48168,14 @@ workspace_root: None,
                     started_at: None,
                     completed_at: None,
                     thread_id: Some("thread-1".into()),
+                    completed_at_durable: None,
                 }]),
                 pending_approvals: None,
                 pending_questions: None,
                 replayed_envelopes: None,
                 file_mutations: None,
+                message_chunk: None,
+                work_mode: None,
             };
             store.apply_client_event(ClientEvent::SessionHydrate(result));
 
@@ -47908,7 +48207,7 @@ workspace_root: None,
     #[test]
     fn autonomy_loop_list_result_replaces_mirror_loops() {
         use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
-        use octos_core::ui_protocol::UiLoopRecord;
+        use octos_ui_protocol::ui_protocol::UiLoopRecord;
         let mut store = protocol_store_with_autonomy();
         let session_id = SessionKey("local:test".into());
         store.state.status = "before hydration".into();
@@ -47942,7 +48241,7 @@ workspace_root: None,
 
     #[test]
     fn session_open_enqueues_autonomy_hydration_when_advertised() {
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
         let mut store = protocol_store_with_autonomy();
         // Drop the live session so SessionOpened pushes a new one.
         store.state.sessions.clear();
@@ -47967,7 +48266,7 @@ workspace_root: None,
 
     #[test]
     fn session_open_enqueues_session_hydrate_when_advertised() {
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store = protocol_store_with_autonomy();
         store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
@@ -48003,7 +48302,7 @@ workspace_root: None,
     #[test]
     fn startup_double_hydrate_dedupes_to_one_request_and_one_apply() {
         use crate::client_event::ClientEvent;
-        use octos_core::ui_protocol::SessionOpened;
+        use octos_ui_protocol::ui_protocol::SessionOpened;
 
         let mut store = protocol_store_with_autonomy();
         store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
@@ -48051,7 +48350,7 @@ workspace_root: None,
             projection_thread_sequences: None,
             replayed_tool_envelopes: None,
             session_id: session_id.clone(),
-            cursor: octos_core::ui_protocol::UiCursor {
+            cursor: octos_ui_protocol::ui_protocol::UiCursor {
                 stream: session_id.0.clone(),
                 seq: 1,
             },
@@ -48072,6 +48371,8 @@ workspace_root: None,
                 source: None,
                 media: Vec::new(),
                 reasoning_content: None,
+                is_error: None,
+                peer_message: None,
             }]),
             threads: None,
             turns: None,
@@ -48079,6 +48380,8 @@ workspace_root: None,
             pending_questions: None,
             replayed_envelopes: None,
             file_mutations: None,
+            message_chunk: None,
+            work_mode: None,
         };
         store.apply_client_event(ClientEvent::SessionHydrate(hydrate));
         let session = store
@@ -48151,7 +48454,7 @@ workspace_root: None,
             "whichever producer wins the dedupe must fetch the same sections"
         );
         assert!(
-            resume_sections.contains(octos_core::ui_protocol::hydrate_sections::THREADS),
+            resume_sections.contains(octos_ui_protocol::ui_protocol::hydrate_sections::THREADS),
             "threads is part of the shared include set"
         );
     }
@@ -48513,18 +48816,18 @@ workspace_root: None,
             .state
             .active_session()
             .and_then(|s| s.live_reply.as_ref().map(|l| l.turn_id.clone()))
-            .unwrap_or_else(octos_core::ui_protocol::TurnId::new);
+            .unwrap_or_else(octos_ui_protocol::ui_protocol::TurnId::new);
 
-        let question = octos_core::ui_protocol::UserQuestionRequestedEvent::new(
+        let question = octos_ui_protocol::ui_protocol::UserQuestionRequestedEvent::new(
             session_id.clone(),
-            octos_core::ui_protocol::QuestionId::new(),
+            octos_ui_protocol::ui_protocol::QuestionId::new(),
             turn_id,
             "Parked question",
             "Answer me after restart",
-            Vec::<octos_core::ui_protocol::UserQuestion>::new(),
+            Vec::<octos_ui_protocol::ui_protocol::UserQuestion>::new(),
         );
         let hydrate = hydrate_result_with_turns(&session_id, vec![]);
-        let hydrate = octos_core::ui_protocol::SessionHydrateResult {
+        let hydrate = octos_ui_protocol::ui_protocol::SessionHydrateResult {
             replayed_projection_envelopes: None,
             projection_thread_sequences: None,
             pending_questions: Some(vec![question]),
@@ -48744,7 +49047,7 @@ workspace_root: None,
                 PayloadV2::AssistantPersisted {
                     text: text.into(),
                     assistant_segment_id: segment.clone(),
-                    meta: octos_core::ui_protocol::MessageMeta {
+                    meta: octos_ui_protocol::ui_protocol::MessageMeta {
                         message_id: format!("msg-{segment}"),
                         persisted_at: chrono::Utc::now(),
                         media: vec![],
@@ -48816,7 +49119,7 @@ workspace_root: None,
             PayloadV2::AssistantPersisted {
                 text: CANONICAL.into(),
                 assistant_segment_id: SEGMENT.into(),
-                meta: octos_core::ui_protocol::MessageMeta {
+                meta: octos_ui_protocol::ui_protocol::MessageMeta {
                     message_id: "msg-raced-persist".into(),
                     persisted_at: chrono::Utc::now(),
                     media: vec![],
@@ -48852,7 +49155,9 @@ workspace_root: None,
         use crate::cli::ThemeName;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::{EnvelopeToolEndStatus, MessageMeta, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{
+            EnvelopeToolEndStatus, MessageMeta, TurnTerminalOutcome,
+        };
 
         const WIRE_TURN: &str = "01a06fcd-c27d-70d1-bd1e-71e1d5af2f36";
         const FIRST: &str = "The peer is staged and running (it has a 15-second sleep first). Gathering now — this waits for the completed result:";
@@ -48986,7 +49291,7 @@ workspace_root: None,
         use crate::cli::ThemeName;
         use crate::theme::Palette;
         use crate::viewport::ScrollbackTracker;
-        use octos_core::ui_protocol::{MessageMeta, TurnTerminalOutcome};
+        use octos_ui_protocol::ui_protocol::{MessageMeta, TurnTerminalOutcome};
 
         const WIRE_TURN: &str = "repeat-answer-turn";
         const SEGMENT: &str = "repeat-answer-turn:assistant:1";
@@ -49105,9 +49410,10 @@ workspace_root: None,
 
         let mut store = store_with_empty_session();
         store.state.set_capabilities(
-            octos_core::ui_protocol::UiProtocolCapabilities::new(&[], &[]).with_supported_features(
-                [octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2],
-            ),
+            octos_ui_protocol::ui_protocol::UiProtocolCapabilities::new(&[], &[])
+                .with_supported_features([
+                    octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+                ]),
         );
         let session_id = store.state.sessions[0].id.clone();
         let mut tracker = ScrollbackTracker::new();
@@ -49147,7 +49453,7 @@ workspace_root: None,
                 PayloadV2::AssistantPersisted {
                     text: text.into(),
                     assistant_segment_id: segment,
-                    meta: octos_core::ui_protocol::MessageMeta {
+                    meta: octos_ui_protocol::ui_protocol::MessageMeta {
                         message_id: format!("msg-{seq}"),
                         persisted_at: chrono::Utc::now(),
                         media: vec![],
@@ -49171,7 +49477,7 @@ workspace_root: None,
             5,
             WIRE_TURN,
             LegacyPayload::TurnCompleted {
-                token_usage: octos_core::ui_protocol::EnvelopeTokenUsage::default(),
+                token_usage: octos_ui_protocol::ui_protocol::EnvelopeTokenUsage::default(),
             },
         )));
         sync(&mut tracker, &store, &mut emitted);
@@ -49254,9 +49560,10 @@ workspace_root: None,
 
         // The capabilities response arrives: this connection speaks v2.
         store.state.set_capabilities(
-            octos_core::ui_protocol::UiProtocolCapabilities::new(&[], &[]).with_supported_features(
-                [octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2],
-            ),
+            octos_ui_protocol::ui_protocol::UiProtocolCapabilities::new(&[], &[])
+                .with_supported_features([
+                    octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+                ]),
         );
         sync(&mut tracker, &store, &mut emitted);
 
@@ -49272,7 +49579,7 @@ workspace_root: None,
                 PayloadV2::AssistantPersisted {
                     text: text.into(),
                     assistant_segment_id: segment,
-                    meta: octos_core::ui_protocol::MessageMeta {
+                    meta: octos_ui_protocol::ui_protocol::MessageMeta {
                         message_id: format!("msg-{seq}"),
                         persisted_at: chrono::Utc::now(),
                         media: vec![],
@@ -49296,7 +49603,7 @@ workspace_root: None,
             5,
             WIRE_TURN,
             LegacyPayload::TurnCompleted {
-                token_usage: octos_core::ui_protocol::EnvelopeTokenUsage::default(),
+                token_usage: octos_ui_protocol::ui_protocol::EnvelopeTokenUsage::default(),
             },
         )));
         sync(&mut tracker, &store, &mut emitted);
@@ -49327,7 +49634,7 @@ workspace_root: None,
             PayloadV2::AssistantPersisted {
                 text: CANONICAL.into(),
                 assistant_segment_id: format!("{WIRE_TURN}:assistant:1"),
-                meta: octos_core::ui_protocol::MessageMeta {
+                meta: octos_ui_protocol::ui_protocol::MessageMeta {
                     message_id: "msg-v2-first".into(),
                     persisted_at: chrono::Utc::now(),
                     media: vec![],
@@ -49684,7 +49991,7 @@ workspace_root: None,
         );
 
         store.apply_event(AppUiEvent::Protocol(UiNotification::TurnStarted(
-            octos_core::ui_protocol::TurnStartedEvent {
+            octos_ui_protocol::ui_protocol::TurnStartedEvent {
                 session_id: a.clone(),
                 turn_id: TurnId::new(),
                 timestamp: chrono::Utc::now(),
@@ -49788,7 +50095,7 @@ workspace_root: None,
     /// tail so the dock shows live output instead of the empty placeholder.
     #[test]
     fn background_agent_output_falls_back_to_task_tail() {
-        use octos_core::ui_protocol::{AgentUpdatedEvent, UiAgentRecord};
+        use octos_ui_protocol::ui_protocol::{AgentUpdatedEvent, UiAgentRecord};
         let task_id = TaskId::new();
         let session_id = SessionKey("local:test".into());
         let mut store = store_with_task(task_id.clone());
@@ -50192,7 +50499,7 @@ workspace_root: None,
     /// then report a misleading timeout.
     #[test]
     fn lane_upsert_error_frame_unwedges_pending_save() {
-        use octos_core::app_ui::AppUiError;
+        use octos_ui_protocol::app_ui::AppUiError;
         let mut store = store_with_empty_session();
         store.state.onboarding.research_lane_intent = true;
         store.state.onboarding.provider_pending =
@@ -50631,6 +50938,210 @@ mod activity_line_width_tests {
         assert_eq!(
             state.session_activity_line(&session_id).as_deref(),
             Some(text)
+        );
+    }
+    #[test]
+    fn replay_lossy_auto_rehydrates_and_clears_stale_live_reply() {
+        let session_id = SessionKey("local:lossy".into());
+        let mut store = Store::from_snapshot(AppUiSnapshot {
+            sessions: vec![SessionView {
+                id: session_id.clone(),
+                title: "lossy".into(),
+                profile_id: Some("coding".into()),
+                messages: Vec::new(),
+                tasks: Vec::new(),
+                live_reply: Some(LiveReply {
+                    turn_id: TurnId::new(),
+                    text: "partial pre-gap text".into(),
+                }),
+            }],
+            selected_session: 0,
+            target: Some("local".into()),
+            readonly: false,
+            status: String::new(),
+        });
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [crate::model::APPUI_METHOD_SESSION_HYDRATE],
+            [crate::model::APPUI_FEATURE_SESSION_HYDRATE_V1],
+        ));
+        let event = ReplayLossyEvent {
+            session_id: session_id.clone(),
+            dropped_count: 7,
+            last_durable_cursor: Some(octos_ui_protocol::ui_protocol::UiCursor {
+                stream: session_id.0.clone(),
+                seq: 42,
+            }),
+        };
+        let cmd = store.apply_notification(UiNotification::ReplayLossy(event.clone()));
+        assert!(
+            matches!(
+                cmd,
+                Some(AppUiCommand::HydrateSession(ref params)) if params.session_id == session_id
+            ),
+            "replay_lossy must emit HydrateSession automatically"
+        );
+        assert!(
+            store.state.sessions[0].live_reply.is_none(),
+            "stale pre-gap live_reply must be cleared before rehydrate"
+        );
+        assert!(store.state.hydrate_in_flight.contains(&session_id));
+
+        // Second replay_lossy while hydrate is already in flight must be deduped.
+        assert!(
+            store
+                .apply_notification(UiNotification::ReplayLossy(event))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn typed_rpc_error_routes_workspace_diff_without_message_substring() {
+        let session_id = SessionKey("local:typed-err".into());
+        let mut store = Store::from_snapshot(AppUiSnapshot {
+            sessions: vec![SessionView {
+                id: session_id.clone(),
+                title: "typed".into(),
+                profile_id: Some("coding".into()),
+                messages: Vec::new(),
+                tasks: Vec::new(),
+                live_reply: None,
+            }],
+            selected_session: 0,
+            target: Some("local".into()),
+            readonly: false,
+            status: String::new(),
+        });
+        store.state.diff_preview.workspace = true;
+        store.state.diff_preview.loading = true;
+        store.state.diff_preview.workspace_request_id = Some("req-99".into());
+
+        // Mismatched request id must NOT clear current loading diff.
+        store.apply_client_event(ClientEvent::RpcError(
+            crate::client_event::RpcErrorClientEvent {
+                code: "internal".into(),
+                message: "opaque failure with no method name".into(),
+                method: "diff/workspace/get".into(),
+                request_id: Some("req-old".into()),
+                session_id: Some(session_id.clone()),
+            },
+        ));
+        assert!(store.state.diff_preview.loading);
+
+        // Matching request id clears loading and sets error without substring matching.
+        store.apply_client_event(ClientEvent::RpcError(
+            crate::client_event::RpcErrorClientEvent {
+                code: "internal".into(),
+                message: "opaque failure with no method name".into(),
+                method: "diff/workspace/get".into(),
+                request_id: Some("req-99".into()),
+                session_id: Some(session_id),
+            },
+        ));
+        assert!(!store.state.diff_preview.loading);
+        assert_eq!(
+            store.state.diff_preview.error.as_deref(),
+            Some("opaque failure with no method name")
+        );
+    }
+
+    #[test]
+    fn oup_profile_list_set_default_and_delete_dispatch_and_apply() {
+        let session_id = SessionKey("local:prof".into());
+        let mut store = Store::from_snapshot(AppUiSnapshot {
+            sessions: vec![SessionView {
+                id: session_id,
+                title: "prof".into(),
+                profile_id: Some("coding".into()),
+                messages: Vec::new(),
+                tasks: Vec::new(),
+                live_reply: None,
+            }],
+            selected_session: 0,
+            target: Some("local".into()),
+            readonly: false,
+            status: String::new(),
+        });
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods([
+            octos_ui_protocol::ui_protocol::methods::PROFILE_LIST,
+            octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT,
+            octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE,
+        ]));
+
+        let list_cmd = store.refresh_profiles();
+        assert!(matches!(list_cmd, Some(AppUiCommand::ProfileList(_))));
+
+        store.apply_client_event(ClientEvent::ProfileList(
+            octos_ui_protocol::ui_protocol::ProfileListResult {
+                profiles: vec![
+                    octos_ui_protocol::ui_protocol::ProfileListEntry {
+                        profile_id: "coding".into(),
+                        name: "Coding".into(),
+                        enabled: true,
+                        is_default: true,
+                        has_llm: true,
+                        provider: None,
+                        model: None,
+                        parent_id: None,
+                    },
+                    octos_ui_protocol::ui_protocol::ProfileListEntry {
+                        profile_id: "research".into(),
+                        name: "Research".into(),
+                        enabled: true,
+                        is_default: false,
+                        has_llm: true,
+                        provider: None,
+                        model: None,
+                        parent_id: None,
+                    },
+                ],
+                default_profile_id: Some("coding".into()),
+            },
+        ));
+        assert_eq!(
+            store.state.onboarding.available_profiles,
+            vec!["coding".to_string(), "research".to_string()]
+        );
+        assert_eq!(
+            store.state.onboarding.default_profile.as_deref(),
+            Some("coding")
+        );
+
+        let set_cmd = store.dispatch_set_profile_default("research");
+        assert!(matches!(
+            set_cmd,
+            Some(AppUiCommand::ProfileSetDefault(ref p)) if p.profile_id == "research"
+        ));
+        let follow_up = store.apply_client_event(ClientEvent::ProfileSetDefault(
+            octos_ui_protocol::ui_protocol::ProfileSetDefaultResult {
+                profile_id: "research".into(),
+                default_profile_id: "research".into(),
+            },
+        ));
+        assert!(matches!(follow_up, Some(AppUiCommand::ProfileList(_))));
+        assert_eq!(
+            store.state.onboarding.default_profile.as_deref(),
+            Some("research")
+        );
+
+        let del_cmd = store.dispatch_delete_profile("research");
+        assert!(matches!(
+            del_cmd,
+            Some(AppUiCommand::ProfileDelete(ref p)) if p.profile_id == "research"
+        ));
+        store.apply_client_event(ClientEvent::ProfileDelete(
+            octos_ui_protocol::ui_protocol::ProfileDeleteResult {
+                profile_id: "research".into(),
+                deleted: true,
+                default_profile_id: Some("coding".into()),
+            },
+        ));
+        assert_eq!(
+            store.state.onboarding.available_profiles,
+            vec!["coding".to_string()]
+        );
+        assert_eq!(
+            store.state.onboarding.default_profile.as_deref(),
+            Some("coding")
         );
     }
 }

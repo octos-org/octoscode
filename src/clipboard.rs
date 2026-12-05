@@ -171,8 +171,8 @@ mod tests {
     use super::*;
     use octos_core::Message;
     use octos_core::SessionKey;
-    use octos_core::app_ui::{AppUiLiveReply, AppUiSession};
-    use octos_core::ui_protocol::TurnId;
+    use octos_ui_protocol::app_ui::{AppUiLiveReply, AppUiSession};
+    use octos_ui_protocol::ui_protocol::TurnId;
 
     fn base_session() -> AppUiSession {
         AppUiSession {

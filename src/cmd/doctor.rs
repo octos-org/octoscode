@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use eyre::Result;
 use futures::{SinkExt, StreamExt};
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     JSON_RPC_VERSION, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
     UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1, UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
     UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1, UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
@@ -1594,10 +1594,10 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octos_core::ui_protocol::UiProtocolCapabilities;
+    use octos_ui_protocol::ui_protocol::UiProtocolCapabilities;
 
     fn server_caps() -> UiProtocolCapabilities {
-        UiProtocolCapabilities::full_protocol()
+        UiProtocolCapabilities::first_server_slice()
     }
 
     #[test]

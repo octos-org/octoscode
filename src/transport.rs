@@ -3,15 +3,17 @@ use std::collections::{HashMap, VecDeque};
 use chrono::Utc;
 use eyre::{Result, WrapErr, eyre};
 use futures::{SinkExt, StreamExt};
-use octos_core::app_ui::{
+use octos_core::{Message, SessionKey, TaskId};
+use octos_ui_protocol::app_ui::{
     AppUiError, AppUiEvent, AppUiSession, AppUiSnapshot, AppUiStatus, AppUiTask,
 };
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ApprovalCommandDetails, ApprovalDiffDetails, ApprovalFilesystemDetails, ApprovalNetworkDetails,
     ApprovalRequestedEvent, ApprovalSandboxDetails, ApprovalSandboxEscalationDetails,
     ApprovalSandboxEscalationEndpoint, ApprovalScopesListResult, ApprovalTypedDetails,
     HydratedMessage, MessageDeltaEvent, OutputCursor, PermissionProfileListResult,
-    PermissionProfileSelection, PermissionProfileSetResult, PreviewId, SessionHydrateResult,
+    PermissionProfileSelection, PermissionProfileSetResult, PreviewId, ProfileDeleteResult,
+    ProfileListResult, ProfileSetDefaultResult, ProgressUpdatedEvent, SessionHydrateResult,
     SessionListResult, SessionOpenParams, SessionOpenResult, SessionOpened, SessionRollbackResult,
     TaskArtifactReadResult, TaskOutputDeltaEvent, TaskOutputReadResult, TaskRuntimeState,
     TaskUpdatedEvent, ThreadGraphGetResult, ToolCompletedEvent, ToolProgressEvent,
@@ -19,7 +21,7 @@ use octos_core::ui_protocol::{
     UiNotification, UiPaneSnapshot, UiProtocolCapabilities, WarningEvent, approval_kinds, methods,
     rpc_error_codes,
 };
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     JSON_RPC_VERSION, MAX_TEXT_FRAME_BYTES, RpcRequest, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1, UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
     UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1, UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
@@ -29,7 +31,6 @@ use octos_core::ui_protocol::{
     UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1, UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
     UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
 };
-use octos_core::{Message, SessionKey, TaskId};
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -259,12 +260,53 @@ impl AppUiEndpoint {
 
 /// Preserve locally-known hydrate attribution even when no RPC was admitted
 /// (size gates and commands waiting behind a scoped-open barrier).
+/// Methods whose errors drive typed control-flow in the store reducer
+/// (diff preview loading state, `/btw` aside card failure, `turn/steer`
+/// prompt restaging, profile create/default/delete recovery). Emitting
+/// `ClientEvent::RpcError` for these avoids fragile error-message substring
+/// parsing in `store.rs`.
+fn is_typed_attributed_error_method(method: &str) -> bool {
+    matches!(
+        method,
+        "diff/workspace/get"
+            | octos_ui_protocol::ui_protocol::methods::SESSION_BTW
+            | crate::model::APPUI_METHOD_TURN_STEER
+            | crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE
+            | octos_ui_protocol::ui_protocol::methods::PROFILE_LIST
+            | octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT
+            | octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE
+    )
+}
+
+fn command_target_session(command: &AppUiCommand) -> Option<SessionKey> {
+    match command {
+        AppUiCommand::HydrateSession(params) => Some(params.session_id.clone()),
+        AppUiCommand::SessionBtw(params) => Some(params.session_id.clone()),
+        AppUiCommand::TurnSteer(params) => Some(params.session_id.clone()),
+        AppUiCommand::GetWorkspaceDiff { session_id, .. } => Some(session_id.clone()),
+        AppUiCommand::ProfileLlmSelect(params) => params.session_id.clone(),
+        _ => None,
+    }
+}
+
 fn command_error_event(command: &AppUiCommand, code: &str, message: String) -> ClientEvent {
     if let AppUiCommand::HydrateSession(params) = command {
         ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
             session_id: params.session_id.clone(),
             code: code.to_owned(),
             message,
+        })
+    } else if is_typed_attributed_error_method(command.method()) {
+        let request_id = match command {
+            AppUiCommand::GetWorkspaceDiff { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        };
+        ClientEvent::RpcError(crate::client_event::RpcErrorClientEvent {
+            code: code.to_owned(),
+            message,
+            method: command.method().to_owned(),
+            request_id,
+            session_id: command_target_session(command),
         })
     } else {
         app_error(code, message).into()
@@ -453,6 +495,10 @@ struct SessionOpenBarrier {
 }
 
 /// Delay before the first reconnect retry; doubles per consecutive failure.
+/// Upper bound on queued `ClientEvent`s waiting for the UI thread to drain.
+/// Prevents unbounded memory growth if the TUI is suspended or stalled while a
+/// busy server or multi-agent swarm streams output.
+const MAX_CLIENT_EVENT_QUEUE: usize = 8_192;
 const RECONNECT_BACKOFF_BASE: Duration = Duration::from_millis(500);
 /// Ceiling for the exponential reconnect delay.
 const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(5);
@@ -573,6 +619,9 @@ struct PendingRequest {
     /// local-attribution mechanism as `select_session`; the wire schema is
     /// unchanged.
     hydrate_session: Option<SessionKey>,
+    /// Target session for session-scoped RPCs (`session/btw`, `turn/steer`,
+    /// `diff/workspace/get`, etc.), carried into typed `RpcErrorClientEvent`.
+    target_session: Option<SessionKey>,
 }
 
 #[derive(Debug, Default)]
@@ -588,11 +637,13 @@ struct ProtocolExchange {
 }
 
 struct CancelledRequest {
+    request_id: String,
     method: String,
     event: AppUiEvent,
     /// #22b-r1: hydrate session attribution carried from the pending entry —
     /// the store releases only this session's marker on cancel.
     hydrate_session: Option<SessionKey>,
+    target_session: Option<SessionKey>,
 }
 
 impl CancelledRequest {
@@ -601,14 +652,24 @@ impl CancelledRequest {
     }
 
     fn into_client_event(self) -> ClientEvent {
-        if let Some(session_id) = self.hydrate_session
-            && let AppUiEvent::Error(error) = self.event
-        {
-            return ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
-                session_id,
-                code: error.code,
-                message: error.message,
-            });
+        if let AppUiEvent::Error(error) = self.event {
+            if let Some(session_id) = self.hydrate_session {
+                return ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
+                    session_id,
+                    code: error.code,
+                    message: error.message,
+                });
+            }
+            if is_typed_attributed_error_method(&self.method) {
+                return ClientEvent::RpcError(crate::client_event::RpcErrorClientEvent {
+                    code: error.code,
+                    message: error.message,
+                    method: self.method,
+                    request_id: Some(self.request_id),
+                    session_id: self.target_session,
+                });
+            }
+            return AppUiEvent::Error(error).into();
         }
         self.event.into()
     }
@@ -693,6 +754,7 @@ impl ProtocolExchange {
             AppUiCommand::HydrateSession(params) => Some(params.session_id.clone()),
             _ => None,
         };
+        let target_session = command_target_session(&command);
         let request_id = match &command {
             AppUiCommand::GetWorkspaceDiff { request_id, .. } => request_id.clone(),
             _ => self.next_request_id(),
@@ -705,6 +767,7 @@ impl ProtocolExchange {
                 method,
                 select_session,
                 hydrate_session,
+                target_session,
             },
         );
 
@@ -722,6 +785,7 @@ impl ProtocolExchange {
                 method: APPUI_METHOD_CLIENT_HELLO.to_owned(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         RpcRequest::new(
@@ -799,9 +863,11 @@ impl ProtocolExchange {
                     format!("{method} request {id} cancelled: {reason}"),
                 );
                 CancelledRequest {
+                    request_id: id,
                     method,
                     event,
                     hydrate_session: request.hydrate_session,
+                    target_session: request.target_session,
                 }
             })
             .collect()
@@ -921,36 +987,53 @@ impl WebSocketTransportDriver {
 
         self.disconnect();
 
-        if let Some(shared) = &self.shared {
-            let instance = runtime.block_on(crate::shared_instance::discover(shared))?;
-            self.endpoint = instance.endpoint;
-            self.auth_token = Some(instance.auth_token);
-        }
-        let request = websocket_request(
-            &self.endpoint,
-            self.auth_token.as_deref(),
-            self.profile_id.as_deref(),
-        )?;
-        // `connect` runs on the UI thread (block_on), so the TCP connect +
-        // WS handshake must be time-bounded: a blackholed endpoint would
-        // otherwise freeze the interface for the OS TCP timeout.
-        let (stream, _) = runtime
-            .block_on(async {
-                tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request))
-                    .await
-                    .map_err(|_| {
-                        eyre!("connect timed out after {}s", WS_CONNECT_TIMEOUT.as_secs())
-                    })?
-                    .map_err(eyre::Report::from)
-            })
-            .wrap_err_with(|| {
-                format!("failed to connect UI protocol endpoint {}", self.endpoint)
-            })?;
+        let (stream, buffered_frames) = if let Some(shared) = &self.shared {
+            let ui_features = appui_feature_header_value();
+            let verified = runtime.block_on(crate::shared_instance::discover_and_connect(
+                shared,
+                self.profile_id.as_deref(),
+                Some(ui_features.as_str()),
+            ))?;
+            self.endpoint = verified.instance.endpoint;
+            self.auth_token = Some(verified.instance.auth_token);
+            (verified.stream, verified.buffered_frames)
+        } else {
+            let request = websocket_request(
+                &self.endpoint,
+                self.auth_token.as_deref(),
+                self.profile_id.as_deref(),
+            )?;
+            // `connect` runs on the UI thread (block_on), so the TCP connect +
+            // WS handshake must be time-bounded: a blackholed endpoint would
+            // otherwise freeze the interface for the OS TCP timeout.
+            let (stream, _) = runtime
+                .block_on(async {
+                    tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request))
+                        .await
+                        .map_err(|_| {
+                            eyre!("connect timed out after {}s", WS_CONNECT_TIMEOUT.as_secs())
+                        })?
+                        .map_err(eyre::Report::from)
+                })
+                .wrap_err_with(|| {
+                    format!("failed to connect UI protocol endpoint {}", self.endpoint)
+                })?;
+            (stream, Vec::new())
+        };
         let (mut sink, mut stream) = stream.split();
         let (command_tx, mut command_rx) = mpsc::channel(PROTOCOL_TRANSPORT_QUEUE_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(PROTOCOL_TRANSPORT_QUEUE_CAPACITY);
 
         let task = runtime.spawn(async move {
+            for text in buffered_frames {
+                if event_tx
+                    .send(TransportEvent::Frame(TransportFrame::Text(text)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             loop {
                 tokio::select! {
                     command = command_rx.recv() => {
@@ -1766,6 +1849,40 @@ impl ProtocolAppUiBackend {
         }
     }
 
+    /// Enqueue a `ClientEvent` while enforcing `MAX_CLIENT_EVENT_QUEUE`.
+    /// When at capacity, drops the oldest coalescable low-priority streaming
+    /// event so control/terminal/error events are preserved and memory stays
+    /// strictly bounded.
+    fn enqueue_event(&mut self, event: ClientEvent) {
+        if self.queue.len() >= MAX_CLIENT_EVENT_QUEUE {
+            let drop_pos = self.queue.iter().position(Self::is_droppable_delta);
+            if let Some(idx) = drop_pos {
+                self.queue.remove(idx);
+            } else {
+                self.queue.pop_front();
+            }
+        }
+        self.queue.push_back(event);
+    }
+
+    fn is_droppable_delta(event: &ClientEvent) -> bool {
+        matches!(
+            event,
+            ClientEvent::App(inner)
+                if matches!(
+                    inner.as_ref(),
+                    AppUiEvent::Progress(_)
+                        | AppUiEvent::Protocol(
+                            UiNotification::MessageDelta(_)
+                                | UiNotification::ReasoningDelta(_)
+                                | UiNotification::TaskOutputDelta(_)
+                                | UiNotification::AgentOutputDelta(_)
+                                | UiNotification::ToolProgress(_)
+                        )
+                )
+        )
+    }
+
     fn endpoint_label(&self) -> Result<String> {
         self.launch
             .endpoint
@@ -1912,7 +2029,7 @@ impl ProtocolAppUiBackend {
         self.disconnected_status_reported = false;
 
         if should_report_reconnect {
-            self.queue.push_back(
+            self.enqueue_event(
                 AppUiEvent::Status(AppUiStatus {
                     message: format!("UI protocol reconnected to {endpoint}."),
                 })
@@ -1935,14 +2052,14 @@ impl ProtocolAppUiBackend {
                 // queue first), so the store can tell the dead child's
                 // latched turns from turns the new child starts itself
                 // (a resumed continuation announced before the scoped open).
-                self.queue.push_back(ClientEvent::BackendConnectionEpoch);
+                self.enqueue_event(ClientEvent::BackendConnectionEpoch);
             }
         }
     }
 
     fn queue_pending_backend_relaunch_reconcile(&mut self) {
         if std::mem::take(&mut self.backend_relaunch_reconcile_pending) {
-            self.queue.push_back(ClientEvent::BackendRelaunched);
+            self.enqueue_event(ClientEvent::BackendRelaunched);
         }
     }
 
@@ -1965,7 +2082,7 @@ impl ProtocolAppUiBackend {
                  To run two at once, start this one in a workspace with its own data directory."
                     .to_string();
             self.fatal_error = Some(explanation.clone());
-            self.queue.push_back(
+            self.enqueue_event(
                 AppUiEvent::Error(AppUiError {
                     code: DATA_DIR_LOCKED_CODE.to_string(),
                     message: explanation,
@@ -1991,18 +2108,16 @@ impl ProtocolAppUiBackend {
         // own relaunch re-stage — a duplicate `turn/start`) or, worse, it
         // would ride an unrelated child. Cancel it explicitly like a timed-out
         // barrier does; the store re-stages a dead `turn/start` from its gate.
-        for command in self.deferred_until_reconnect_open.drain(..) {
-            self.queue.push_back(
-                command_error_event(
-                    &command,
-                    "request_cancelled",
-                    format!(
-                        "{} request cancelled because the connection was lost before the scoped session opened: {message}",
-                        command.method()
-                    ),
-                )
-                ,
-            );
+        let deferred: Vec<_> = self.deferred_until_reconnect_open.drain(..).collect();
+        for command in deferred {
+            self.enqueue_event(command_error_event(
+                &command,
+                "request_cancelled",
+                format!(
+                    "{} request cancelled because the connection was lost before the scoped session opened: {message}",
+                    command.method()
+                ),
+            ));
         }
         let cancelled_requests = self.protocol.cancel_pending_requests(&message);
 
@@ -2047,6 +2162,7 @@ impl ProtocolAppUiBackend {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             })
         })
     }
@@ -2123,6 +2239,7 @@ impl ProtocolAppUiBackend {
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         }))
     }
 
@@ -2242,7 +2359,7 @@ impl ProtocolAppUiBackend {
     /// `session/open` (see [`Self::launch_session_open_command`] and
     /// `bootstrap`), so `/resume` and the `/sessions` picker scope to the
     /// current project. Only fills when the caller left `cwd` unset — the
-    /// store always constructs `SessionListParams { cwd: None }`, and an
+    /// store always constructs `SessionListParams { cwd: None, work_mode: None }`, and an
     /// explicit cwd (e.g. a test) is preserved.
     ///
     /// Backward compatible with old servers: when `launch.cwd` is `None` the
@@ -2285,7 +2402,7 @@ impl ProtocolAppUiBackend {
             self.protocol.pending_requests.remove(&request_id);
             let negotiated = matches!(event, Some(ClientEvent::Capabilities(_)));
             if !negotiated {
-                self.queue.push_back(
+                self.enqueue_event(
                     AppUiEvent::Status(AppUiStatus {
                         message: "Server does not support stdio client feature negotiation; using legacy defaults."
                             .into(),
@@ -2366,7 +2483,7 @@ impl ProtocolAppUiBackend {
         waiting_on: &str,
     ) -> Result<()> {
         if self.deferred_until_reconnect_open.len() >= MAX_PENDING_REQUESTS {
-            self.queue.push_back(
+            self.enqueue_event(
                 command_error_event(&command,
                     "protocol_barrier_queue_full",
                     format!(
@@ -2385,7 +2502,7 @@ impl ProtocolAppUiBackend {
         while let Some(command) = self.deferred_until_reconnect_open.pop_front() {
             if let Err(error) = self.send(command.clone()) {
                 self.deferred_until_reconnect_open.push_front(command);
-                self.queue.push_back(
+                self.enqueue_event(
                     AppUiEvent::Error(AppUiError {
                         code: "reconnect_followup_deferred".into(),
                         message: format!(
@@ -2408,7 +2525,7 @@ impl ProtocolAppUiBackend {
             command.method()
         );
         if matches!(command, AppUiCommand::HydrateSession(_)) {
-            self.queue.push_back(command_error_event(
+            self.enqueue_event(command_error_event(
                 &command,
                 "session_open_rejected",
                 message,
@@ -2420,7 +2537,7 @@ impl ProtocolAppUiBackend {
             // in the store. Use its typed terminal to settle exactly this
             // submission, retain its prompt/error, and avoid a retry loop.
             AppUiCommand::SubmitPrompt(params) => AppUiEvent::Protocol(UiNotification::TurnError(
-                octos_core::ui_protocol::TurnErrorEvent {
+                octos_ui_protocol::ui_protocol::TurnErrorEvent {
                     token_usage: None,
                     partial_result: None,
                     session_id: params.session_id,
@@ -2432,7 +2549,7 @@ impl ProtocolAppUiBackend {
             )),
             _ => app_error("session_open_rejected", message),
         };
-        self.queue.push_back(event.into());
+        self.enqueue_event(event.into());
     }
 
     /// Tear down the scoped-open barrier when scope establishment is
@@ -2448,8 +2565,9 @@ impl ProtocolAppUiBackend {
         if let Some(request_id) = request_id {
             self.protocol.pending_requests.remove(&request_id);
         }
-        for command in self.deferred_until_reconnect_open.drain(..) {
-            self.queue.push_back(command_error_event(
+        let deferred: Vec<_> = self.deferred_until_reconnect_open.drain(..).collect();
+        for command in deferred {
+            self.enqueue_event(command_error_event(
                 &command,
                 "request_cancelled",
                 format!(
@@ -2509,7 +2627,7 @@ impl ProtocolAppUiBackend {
             if let Some(barrier) = self.client_hello_barrier.take() {
                 self.protocol.pending_requests.remove(&barrier.request_id);
             }
-            self.queue.push_back(
+            self.enqueue_event(
                 AppUiEvent::Status(AppUiStatus {
                     message: "Stdio feature negotiation timed out; using legacy server defaults."
                         .into(),
@@ -2545,6 +2663,7 @@ impl ProtocolAppUiBackend {
                 | AppUiCommand::ReadTaskArtifact(_)
                 | AppUiCommand::HydrateSession(_)
                 | AppUiCommand::ListSessions(_)
+                | AppUiCommand::ProfileList(_)
                 | AppUiCommand::LaunchResolve(_)
                 | AppUiCommand::ListTasks(_)
                 | AppUiCommand::GetThreadGraph(_)
@@ -2629,7 +2748,7 @@ impl ProtocolAppUiBackend {
                 self.mark_disconnected(
                     "UI protocol disconnected while reading; reconnect will retry on next send/read.",
                 );
-                self.queue.push_back(
+                self.enqueue_event(
                     AppUiEvent::Error(AppUiError {
                         code: "transport_read".into(),
                         message: format!("failed to read UI protocol transport message: {err}"),
@@ -2715,7 +2834,7 @@ impl ProtocolAppUiBackend {
                     self.mark_disconnected(
                         "UI protocol disconnected while sending pong; reconnect will retry on next send/read.",
                     );
-                    self.queue.push_back(
+                    self.enqueue_event(
                         AppUiEvent::Error(AppUiError {
                             code: "transport_send".into(),
                             message: format!("failed to send UI protocol pong: {err}"),
@@ -2741,7 +2860,7 @@ impl ProtocolAppUiBackend {
         let method = command.method().to_string();
         match command {
             AppUiCommand::SubmitPrompt(params) => {
-                self.queue.push_back(
+                self.enqueue_event(
                     AppUiEvent::Protocol(UiNotification::Warning(WarningEvent {
                         session_id: params.session_id,
                         turn_id: Some(params.turn_id),
@@ -2760,6 +2879,8 @@ impl ProtocolAppUiBackend {
             | AppUiCommand::AuthVerify(_)
             | AppUiCommand::AuthLogout(_)
             | AppUiCommand::ProfileLocalCreate(_)
+            | AppUiCommand::ProfileSetDefault(_)
+            | AppUiCommand::ProfileDelete(_)
             | AppUiCommand::ProfileLlmUpsert(_)
             | AppUiCommand::ProfileLlmDelete(_)
             | AppUiCommand::SnapshotRestore(_)
@@ -2800,7 +2921,7 @@ impl ProtocolAppUiBackend {
             | AppUiCommand::FireLoopNow(_)
             | AppUiCommand::CompactContext(_)
             | AppUiCommand::SetCompactionMode(_) => {
-                self.queue.push_back(
+                self.enqueue_event(
                     AppUiEvent::Error(AppUiError {
                         code: "readonly".into(),
                         message: format!(
@@ -2811,7 +2932,7 @@ impl ProtocolAppUiBackend {
                 );
             }
             _ => {
-                self.queue.push_back(
+                self.enqueue_event(
                     AppUiEvent::Error(AppUiError {
                         code: "readonly_policy".into(),
                         message: format!(
@@ -2851,7 +2972,7 @@ impl AppUiBackend for ProtocolAppUiBackend {
 
         if let Some(session_id) = self.launch.session_id.clone() {
             self.send(AppUiCommand::OpenSession(
-                octos_core::ui_protocol::SessionOpenParams {
+                octos_ui_protocol::ui_protocol::SessionOpenParams {
                     client_commands: None,
                     session_id,
                     topic: None,
@@ -2860,6 +2981,7 @@ impl AppUiBackend for ProtocolAppUiBackend {
                     sandbox: None,
                     after: None,
                     session_ref: None,
+                    work_mode: None,
                 },
             ))?;
         }
@@ -2927,27 +3049,35 @@ impl AppUiBackend for ProtocolAppUiBackend {
                 })
                 .into()
             };
-            self.queue.push_back(event);
+            self.enqueue_event(event);
             return Ok(());
         }
 
-        // Reject intrinsically oversized requests before connecting or
-        // opening a scope. The final tracked-wire gate below still checks
-        // the actual request after reconnect can change cursors/identifiers.
-        let preview_id = format!("tui-{}", self.protocol.next_request_id.saturating_add(1));
-        let preview_command =
-            self.fill_session_open_cwd(self.fill_session_list_cwd(command.clone()));
-        let preview = rpc_request_from_command(preview_id.clone(), preview_command)?;
-        let preview_bytes = serde_json::to_vec(&preview)
-            .wrap_err("failed to encode JSON-RPC request preflight")?
-            .len();
-        if preview_bytes > MAX_TEXT_FRAME_BYTES {
-            self.queue.push_back(command_error_event(
-                &command,
-                "frame_too_large",
-                frame_too_large_message(command.method(), &preview_id, preview_bytes),
-            ));
-            return Ok(());
+        // Only run the pre-connect oversize preflight when disconnected or
+        // behind a handshake/reconnect barrier (so an intrinsically oversized
+        // payload never triggers a reconnect or sits in a barrier queue). On
+        // the steady-state connected path, the tracked-wire serialization
+        // below enforces MAX_TEXT_FRAME_BYTES in a single pass with zero
+        // double serialization.
+        let needs_preflight = self.connection_state != ProtocolConnectionState::Connected
+            || self.client_hello_barrier.is_some()
+            || self.reconnect_open_barrier.is_some();
+        if needs_preflight {
+            let preview_id = format!("tui-{}", self.protocol.next_request_id.saturating_add(1));
+            let preview_command =
+                self.fill_session_open_cwd(self.fill_session_list_cwd(command.clone()));
+            let preview = rpc_request_from_command(preview_id.clone(), preview_command)?;
+            let preview_bytes = serde_json::to_vec(&preview)
+                .wrap_err("failed to encode JSON-RPC request preflight")?
+                .len();
+            if preview_bytes > MAX_TEXT_FRAME_BYTES {
+                self.enqueue_event(command_error_event(
+                    &command,
+                    "frame_too_large",
+                    frame_too_large_message(command.method(), &preview_id, preview_bytes),
+                ));
+                return Ok(());
+            }
         }
 
         // A fresh stdio connection first negotiates its feature set through
@@ -3021,27 +3151,32 @@ impl AppUiBackend for ProtocolAppUiBackend {
         if text.len() > MAX_TEXT_FRAME_BYTES {
             // #22b-r1: recover the hydrate session attribution before dropping
             // the pending entry.
-            let hydrate_session = self
-                .protocol
-                .pending_requests
-                .remove(&request_id)
-                .and_then(|pending| pending.hydrate_session);
+            let removed = self.protocol.pending_requests.remove(&request_id);
+            let hydrate_session = removed.as_ref().and_then(|p| p.hydrate_session.clone());
+            let target_session = removed.and_then(|p| p.target_session);
             let message = frame_too_large_message(method.as_str(), &request_id, text.len());
-            let event: ClientEvent = match hydrate_session {
-                Some(session_id) => {
-                    ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
-                        session_id,
-                        code: "frame_too_large".into(),
-                        message,
-                    })
-                }
-                None => AppUiEvent::Error(AppUiError {
+            let event: ClientEvent = if let Some(session_id) = hydrate_session {
+                ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
+                    session_id,
                     code: "frame_too_large".into(),
                     message,
                 })
-                .into(),
+            } else if is_typed_attributed_error_method(method.as_str()) {
+                ClientEvent::RpcError(crate::client_event::RpcErrorClientEvent {
+                    code: "frame_too_large".into(),
+                    message,
+                    method: method.clone(),
+                    request_id: Some(request_id),
+                    session_id: target_session,
+                })
+            } else {
+                AppUiEvent::Error(AppUiError {
+                    code: "frame_too_large".into(),
+                    message,
+                })
+                .into()
             };
-            self.queue.push_back(event);
+            self.enqueue_event(event);
             return Ok(());
         }
 
@@ -3083,7 +3218,7 @@ impl AppUiBackend for ProtocolAppUiBackend {
                 })
                 .into(),
             };
-            self.queue.push_back(event);
+            self.enqueue_event(event);
         }
 
         Ok(())
@@ -3448,6 +3583,9 @@ fn tui_capabilities() -> UiProtocolCapabilities {
         crate::model::APPUI_METHOD_AUTH_ME,
         crate::model::APPUI_METHOD_AUTH_LOGOUT,
         crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE,
+        methods::PROFILE_LIST,
+        methods::PROFILE_SET_DEFAULT,
+        methods::PROFILE_DELETE,
         crate::model::APPUI_METHOD_PROFILE_LLM_CATALOG,
         crate::model::APPUI_METHOD_PROFILE_LLM_UPSERT,
         crate::model::APPUI_METHOD_PROFILE_LLM_DELETE,
@@ -3536,6 +3674,9 @@ fn rpc_request_from_command(
         AppUiCommand::AuthMe(params) => serde_json::to_value(params),
         AppUiCommand::AuthLogout(params) => serde_json::to_value(params),
         AppUiCommand::ProfileLocalCreate(params) => serde_json::to_value(params),
+        AppUiCommand::ProfileList(params) => serde_json::to_value(params),
+        AppUiCommand::ProfileSetDefault(params) => serde_json::to_value(params),
+        AppUiCommand::ProfileDelete(params) => serde_json::to_value(params),
         AppUiCommand::LaunchResolve(params) => serde_json::to_value(params),
         AppUiCommand::ProfileLlmCatalog(params) => serde_json::to_value(params),
         AppUiCommand::ProfileLlmList(params) => serde_json::to_value(params),
@@ -3595,6 +3736,105 @@ fn rpc_text_to_app_event(text: &str) -> Result<Option<ClientEvent>> {
     rpc_text_to_app_event_with_pending(text, &mut pending_requests)
 }
 
+#[derive(serde::Deserialize)]
+struct RawRpcEnvelope<'a> {
+    #[serde(borrow, default)]
+    jsonrpc: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    id: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    method: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    params: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    result: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    error: Option<&'a serde_json::value::RawValue>,
+}
+
+/// Fast-path single-pass decoder for high-frequency streaming notifications.
+/// Deserializes straight from the borrowed raw JSON slice into the typed OUP
+/// event without building or cloning an intermediate `serde_json::Value` DOM.
+fn decode_hot_notification_fast_path(method: &str, raw_params: &str) -> Option<ClientEvent> {
+    use octos_ui_protocol::ui_protocol::{
+        AgentOutputDeltaEvent, EnvelopeV2, EnvelopeV2Notification, ReasoningDeltaEvent,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct EnvelopeWireV2Mirror {
+        #[serde(default = "empty_session_key")]
+        session_id: SessionKey,
+        #[serde(default)]
+        topic: Option<String>,
+        #[serde(flatten)]
+        envelope: EnvelopeV2,
+    }
+    fn empty_session_key() -> SessionKey {
+        SessionKey(String::new())
+    }
+
+    let decode_err = |err: serde_json::Error| -> ClientEvent {
+        app_error(
+            "invalid_params",
+            format!("failed to decode UI protocol params for {method}: {err}"),
+        )
+        .into()
+    };
+
+    match method {
+        methods::PROJECTION_ENVELOPE => Some(
+            match serde_json::from_str::<EnvelopeWireV2Mirror>(raw_params) {
+                Ok(wire) => {
+                    AppUiEvent::Protocol(UiNotification::EnvelopeV2(EnvelopeV2Notification {
+                        session_id: wire.session_id,
+                        topic: wire.topic,
+                        envelope: wire.envelope,
+                    }))
+                    .into()
+                }
+                Err(err) => decode_err(err),
+            },
+        ),
+        methods::MESSAGE_DELTA => Some(
+            match serde_json::from_str::<MessageDeltaEvent>(raw_params) {
+                Ok(ev) => AppUiEvent::Protocol(UiNotification::MessageDelta(ev)).into(),
+                Err(err) => decode_err(err),
+            },
+        ),
+        methods::MESSAGE_REASONING_DELTA => Some(
+            match serde_json::from_str::<ReasoningDeltaEvent>(raw_params) {
+                Ok(ev) => AppUiEvent::Protocol(UiNotification::ReasoningDelta(ev)).into(),
+                Err(err) => decode_err(err),
+            },
+        ),
+        methods::TOOL_PROGRESS => Some(
+            match serde_json::from_str::<ToolProgressEvent>(raw_params) {
+                Ok(ev) => AppUiEvent::Protocol(UiNotification::ToolProgress(ev)).into(),
+                Err(err) => decode_err(err),
+            },
+        ),
+        methods::TASK_OUTPUT_DELTA => Some(
+            match serde_json::from_str::<TaskOutputDeltaEvent>(raw_params) {
+                Ok(ev) => AppUiEvent::Protocol(UiNotification::TaskOutputDelta(ev)).into(),
+                Err(err) => decode_err(err),
+            },
+        ),
+        methods::AGENT_OUTPUT_DELTA => Some(
+            match serde_json::from_str::<AgentOutputDeltaEvent>(raw_params) {
+                Ok(ev) => AppUiEvent::Protocol(UiNotification::AgentOutputDelta(ev)).into(),
+                Err(err) => decode_err(err),
+            },
+        ),
+        methods::PROGRESS_UPDATED => Some(
+            match serde_json::from_str::<ProgressUpdatedEvent>(raw_params) {
+                Ok(ev) => AppUiEvent::Progress(ev).into(),
+                Err(err) => decode_err(err),
+            },
+        ),
+        _ => None,
+    }
+}
+
 fn rpc_text_to_app_event_with_pending(
     text: &str,
     pending_requests: &mut HashMap<String, PendingRequest>,
@@ -3610,6 +3850,26 @@ fn rpc_text_to_app_event_with_pending(
             )
             .into(),
         ));
+    }
+
+    // Try single-pass borrowed RawValue envelope first for notifications on
+    // the hot streaming path (avoids building a full `serde_json::Value` DOM
+    // on every token/envelope delta).
+    if let Ok(env) = serde_json::from_str::<RawRpcEnvelope<'_>>(text)
+        && env.jsonrpc.is_some_and(|v| v.get() == r#""2.0""#)
+        && let Some(raw_method) = env.method
+        && env.id.is_none()
+        && env.result.is_none()
+        && env.error.is_none()
+        && let Ok(method) = serde_json::from_str::<&str>(raw_method.get())
+    {
+        if method == "server/heartbeat" {
+            return Ok(None);
+        }
+        let raw_params = env.params.map(|p| p.get()).unwrap_or("null");
+        if let Some(event) = decode_hot_notification_fast_path(method, raw_params) {
+            return Ok(Some(event));
+        }
     }
 
     let value = match serde_json::from_str(text) {
@@ -3633,13 +3893,13 @@ fn rpc_value_to_app_event(
     value: Value,
     pending_requests: &mut HashMap<String, PendingRequest>,
 ) -> Result<Option<ClientEvent>> {
-    let Some(frame) = value.as_object() else {
+    let Value::Object(mut frame) = value else {
         return Ok(Some(
             app_error("malformed_frame", "UI protocol frame must be a JSON object").into(),
         ));
     };
 
-    if let Some(error) = validate_jsonrpc_v2(frame) {
+    if let Some(error) = validate_jsonrpc_v2(&frame) {
         return Ok(Some(error.into()));
     }
 
@@ -3659,7 +3919,10 @@ fn rpc_value_to_app_event(
             ));
         }
 
-        let Some(method) = frame.get("method").and_then(Value::as_str) else {
+        let Some(method) = frame.remove("method").and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        }) else {
             return Ok(Some(
                 app_error(
                     "malformed_frame",
@@ -3669,7 +3932,7 @@ fn rpc_value_to_app_event(
             ));
         };
 
-        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+        let params = frame.remove("params").unwrap_or(Value::Null);
         if method == "peer/team/updated" {
             return Ok(Some(match serde_json::from_value(params) {
                 Ok(team) => ClientEvent::WorkspaceTeamUpdated(team),
@@ -3708,7 +3971,7 @@ fn rpc_value_to_app_event(
         if method == crate::model::APPUI_METHOD_JUDGE_DECISION {
             return Ok(Some(judge_decision_notification_to_client_event(params)));
         }
-        return Ok(Some(notification_to_client_event(method, params)));
+        return Ok(Some(notification_to_client_event(&method, params)));
     }
 
     if has_result || has_error || has_id {
@@ -3728,9 +3991,9 @@ fn rpc_value_to_app_event(
         }
 
         return if has_error {
-            Ok(Some(error_response_to_app_event(frame, pending_requests)))
+            Ok(Some(error_response_to_app_event(&frame, pending_requests)))
         } else {
-            success_response_to_app_event(frame, pending_requests)
+            success_response_to_app_event(&mut frame, pending_requests)
         };
     }
 
@@ -3762,7 +4025,7 @@ fn validate_jsonrpc_v2(frame: &serde_json::Map<String, Value>) -> Option<AppUiEv
 }
 
 fn success_response_to_app_event(
-    frame: &serde_json::Map<String, Value>,
+    frame: &mut serde_json::Map<String, Value>,
     pending_requests: &mut HashMap<String, PendingRequest>,
 ) -> Result<Option<ClientEvent>> {
     let id = match response_id(frame) {
@@ -3779,7 +4042,7 @@ fn success_response_to_app_event(
         Err(event) => return Ok(Some((*event).into())),
     };
 
-    let Some(result) = frame.get("result").cloned() else {
+    let Some(result) = frame.remove("result") else {
         return Ok(Some(
             app_error(
                 "malformed_frame",
@@ -3825,26 +4088,27 @@ fn success_response_to_app_event(
             }
         }
         methods::SESSION_OPEN => {
-            let diagnostics = context_cache_diagnostics_from_context_state(
-                result
-                    .get("opened")
-                    .and_then(|opened| opened.get("context_state")),
-            );
-            let semantic_cache_advertised = result
+            let has_explicit_features = result
                 .get("opened")
                 .and_then(|opened| opened.get("capabilities"))
                 .and_then(|capabilities| capabilities.get("supported_features"))
                 .and_then(Value::as_array)
-                .map(|features| {
-                    features.iter().any(|feature| {
-                        feature.as_str()
-                            == Some(crate::model::APPUI_FEATURE_CONTEXT_SEMANTIC_CACHE_V1)
-                    })
-                });
+                .is_some();
             match serde_json::from_value::<SessionOpenResult>(result) {
                 Ok(result) => {
                     let session_id = result.opened.session_id.clone();
                     let has_context_state = result.opened.context_state.is_some();
+                    let diagnostics = result
+                        .opened
+                        .context_state
+                        .as_ref()
+                        .and_then(ContextCacheDiagnostics::from_ui_context_state);
+                    let semantic_cache_advertised = has_explicit_features.then(|| {
+                        result
+                            .opened
+                            .capabilities
+                            .supports_feature(crate::model::APPUI_FEATURE_CONTEXT_SEMANTIC_CACHE_V1)
+                    });
                     let event = AppUiEvent::Protocol(UiNotification::SessionOpened(result.opened));
                     if has_context_state {
                         Ok(Some(ClientEvent::ContextLifecycle(
@@ -3886,15 +4150,19 @@ fn success_response_to_app_event(
                 )),
             }
         }
-        octos_core::ui_protocol::methods::SESSION_BTW => {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionBtwResult>(result) {
+        octos_ui_protocol::ui_protocol::methods::SESSION_BTW => {
+            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionBtwResult>(result)
+            {
                 Ok(result) => Ok(Some(ClientEvent::SessionBtw(SessionBtwClientEvent {
                     result,
                 }))),
                 Err(err) => Ok(Some(
                     app_error(
                         "invalid_result",
-                        invalid_result_message(octos_core::ui_protocol::methods::SESSION_BTW, &err),
+                        invalid_result_message(
+                            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
+                            &err,
+                        ),
                     )
                     .into(),
                 )),
@@ -4002,18 +4270,67 @@ fn success_response_to_app_event(
         crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE => {
             match serde_json::from_value::<ProfileLocalCreateResult>(result) {
                 Ok(result) => Ok(Some(profile_local_create_event(result))),
-                Err(err) => Ok(Some(
-                    app_error(
-                        "invalid_result",
-                        format!(
+                Err(err) => Ok(Some(ClientEvent::RpcError(
+                    crate::client_event::RpcErrorClientEvent {
+                        code: "invalid_result".into(),
+                        message: format!(
                             "failed to decode UI protocol result for {}: {err}",
                             crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE
                         ),
-                    )
-                    .into(),
-                )),
+                        method: crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE.into(),
+                        request_id: Some(id),
+                        session_id: pending_request.target_session,
+                    },
+                ))),
             }
         }
+        methods::PROFILE_LIST => match serde_json::from_value::<ProfileListResult>(result) {
+            Ok(result) => Ok(Some(ClientEvent::ProfileList(result))),
+            Err(err) => Ok(Some(ClientEvent::RpcError(
+                crate::client_event::RpcErrorClientEvent {
+                    code: "invalid_result".into(),
+                    message: format!(
+                        "failed to decode UI protocol result for {}: {err}",
+                        methods::PROFILE_LIST
+                    ),
+                    method: methods::PROFILE_LIST.into(),
+                    request_id: Some(id),
+                    session_id: pending_request.target_session,
+                },
+            ))),
+        },
+        methods::PROFILE_SET_DEFAULT => {
+            match serde_json::from_value::<ProfileSetDefaultResult>(result) {
+                Ok(result) => Ok(Some(ClientEvent::ProfileSetDefault(result))),
+                Err(err) => Ok(Some(ClientEvent::RpcError(
+                    crate::client_event::RpcErrorClientEvent {
+                        code: "invalid_result".into(),
+                        message: format!(
+                            "failed to decode UI protocol result for {}: {err}",
+                            methods::PROFILE_SET_DEFAULT
+                        ),
+                        method: methods::PROFILE_SET_DEFAULT.into(),
+                        request_id: Some(id),
+                        session_id: pending_request.target_session,
+                    },
+                ))),
+            }
+        }
+        methods::PROFILE_DELETE => match serde_json::from_value::<ProfileDeleteResult>(result) {
+            Ok(result) => Ok(Some(ClientEvent::ProfileDelete(result))),
+            Err(err) => Ok(Some(ClientEvent::RpcError(
+                crate::client_event::RpcErrorClientEvent {
+                    code: "invalid_result".into(),
+                    message: format!(
+                        "failed to decode UI protocol result for {}: {err}",
+                        methods::PROFILE_DELETE
+                    ),
+                    method: methods::PROFILE_DELETE.into(),
+                    request_id: Some(id),
+                    session_id: pending_request.target_session,
+                },
+            ))),
+        },
         crate::model::APPUI_METHOD_LAUNCH_RESOLVE => {
             match serde_json::from_value::<crate::model::LaunchResolveResult>(result) {
                 Ok(result) => Ok(Some(ClientEvent::LaunchResolve(result))),
@@ -4250,15 +4567,19 @@ fn success_response_to_app_event(
             }
         }
         methods::SESSION_HYDRATE => {
-            let diagnostics =
-                context_cache_diagnostics_from_context_state(result.get("context_state"));
             match serde_json::from_value::<SessionHydrateResult>(result) {
-                Ok(result) if result.context_state.is_some() => Ok(Some(
-                    ClientEvent::SessionHydrateContext(SessionHydrateContextClientEvent {
-                        result,
-                        diagnostics,
-                    }),
-                )),
+                Ok(result) if result.context_state.is_some() => {
+                    let diagnostics = result
+                        .context_state
+                        .as_ref()
+                        .and_then(ContextCacheDiagnostics::from_ui_context_state);
+                    Ok(Some(ClientEvent::SessionHydrateContext(
+                        SessionHydrateContextClientEvent {
+                            result,
+                            diagnostics,
+                        },
+                    )))
+                }
                 Ok(result) => Ok(Some(ClientEvent::SessionHydrate(result))),
                 Err(err) => {
                     // #22b-r1: decode failure is attributable LOCALLY via the
@@ -5178,7 +5499,11 @@ fn error_response_to_app_event(
     let hydrate_session = pending_request
         .as_ref()
         .and_then(|request| request.hydrate_session.clone());
-    let message = match (pending_request, request_id) {
+    let attributed_method = pending_request
+        .as_ref()
+        .filter(|request| is_typed_attributed_error_method(&request.method))
+        .map(|request| (request.method.clone(), request.target_session.clone()));
+    let message = match (&pending_request, &request_id) {
         (Some(request), Some(id)) => {
             format!("{} request {id} failed: {message}", request.method)
         }
@@ -5186,15 +5511,22 @@ fn error_response_to_app_event(
         (_, None) => message,
     };
 
-    match hydrate_session {
-        Some(session_id) => {
-            ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
-                session_id,
-                code,
-                message,
-            })
-        }
-        None => app_error(code, message).into(),
+    if let Some(session_id) = hydrate_session {
+        ClientEvent::HydrateError(crate::client_event::HydrateErrorClientEvent {
+            session_id,
+            code,
+            message,
+        })
+    } else if let Some((method, session_id)) = attributed_method {
+        ClientEvent::RpcError(crate::client_event::RpcErrorClientEvent {
+            code,
+            message,
+            method,
+            request_id,
+            session_id,
+        })
+    } else {
+        app_error(code, message).into()
     }
 }
 
@@ -5357,84 +5689,37 @@ fn notification_to_app_event(method: &str, params: Value) -> AppUiEvent {
 /// know about. Lifecycle notifications always use the wrapper, including for
 /// an old server with no fields, so a new lifecycle generation can atomically
 /// clear diagnostics from the prior generation.
+/// Decode a notification through `octos-ui-protocol` and extract display-only
+/// semantic-cache diagnostics directly from the typed `UiContextState` fields.
 fn notification_to_client_event(method: &str, params: Value) -> ClientEvent {
-    let diagnostics = context_cache_diagnostics_from_params(method, &params);
     let event = notification_to_app_event(method, params);
-    let session_id = match &event {
-        AppUiEvent::Protocol(UiNotification::ContextCompactionStarted(event)) => {
-            Some(event.session_id.clone())
-        }
-        AppUiEvent::Protocol(UiNotification::ContextCompactionCompleted(event)) => {
-            Some(event.session_id.clone())
-        }
-        AppUiEvent::Protocol(UiNotification::ContextNormalizationReported(event)) => {
-            Some(event.session_id.clone())
-        }
+    let context_info = match &event {
+        AppUiEvent::Protocol(UiNotification::ContextCompactionStarted(event)) => Some((
+            event.session_id.clone(),
+            ContextCacheDiagnostics::from_ui_context_state(&event.context_state),
+        )),
+        AppUiEvent::Protocol(UiNotification::ContextCompactionCompleted(event)) => Some((
+            event.session_id.clone(),
+            ContextCacheDiagnostics::from_ui_context_state(&event.context_state),
+        )),
+        AppUiEvent::Protocol(UiNotification::ContextNormalizationReported(event)) => Some((
+            event.session_id.clone(),
+            ContextCacheDiagnostics::from_ui_context_state(&event.context_state),
+        )),
         _ => None,
     };
 
-    match session_id {
-        Some(session_id) => ClientEvent::ContextLifecycle(ContextLifecycleClientEvent {
-            event: Box::new(event),
-            session_id,
-            diagnostics,
-            semantic_cache_advertised: None,
-        }),
+    match context_info {
+        Some((session_id, diagnostics)) => {
+            ClientEvent::ContextLifecycle(ContextLifecycleClientEvent {
+                event: Box::new(event),
+                session_id,
+                diagnostics,
+                semantic_cache_advertised: None,
+            })
+        }
         None => event.into(),
     }
-}
-
-fn context_cache_diagnostics_from_params(
-    method: &str,
-    params: &Value,
-) -> Option<ContextCacheDiagnostics> {
-    if !matches!(
-        method,
-        methods::CONTEXT_COMPACTION_STARTED
-            | methods::CONTEXT_COMPACTION_COMPLETED
-            | methods::CONTEXT_NORMALIZATION_REPORTED
-    ) {
-        return None;
-    }
-
-    context_cache_diagnostics_from_context_state(params.get("context_state"))
-}
-
-fn context_cache_diagnostics_from_context_state(
-    context_state: Option<&Value>,
-) -> Option<ContextCacheDiagnostics> {
-    let context_state = context_state?;
-    let diagnostics = ContextCacheDiagnostics {
-        cache_epoch_id: bounded_context_diagnostic(context_state, "cache_epoch_id"),
-        last_cache_invalidation_reason: bounded_context_diagnostic(
-            context_state,
-            "last_cache_invalidation_reason",
-        ),
-        semantic_head_id: bounded_context_diagnostic(context_state, "semantic_head_id"),
-        semantic_head_kind: bounded_context_diagnostic(context_state, "semantic_head_kind"),
-    };
-    (!diagnostics.is_empty()).then_some(diagnostics)
-}
-
-/// Diagnostic fields are untrusted wire labels. Strip terminal control
-/// sequences at ingestion and bound them independently so a valid protocol
-/// frame cannot turn the `/context` pane into an unbounded allocation.
-fn bounded_context_diagnostic(context_state: &Value, key: &str) -> Option<String> {
-    const MAX_DIAGNOSTIC_CHARS: usize = 256;
-
-    let raw = context_state.get(key)?.as_str()?;
-    let sanitized = crate::sanitize::strip_terminal_controls(raw);
-    let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    let mut chars = normalized.chars();
-    let bounded: String = chars.by_ref().take(MAX_DIAGNOSTIC_CHARS).collect();
-    Some(if chars.next().is_some() {
-        format!("{bounded}…")
-    } else {
-        bounded
-    })
 }
 
 fn rpc_error_code(error: &Value) -> String {
@@ -5802,7 +6087,7 @@ impl AppUiBackend for MockAppUiBackend {
             AppUiCommand::SessionBtw(params) => {
                 self.queue
                     .push_back(ClientEvent::SessionBtw(SessionBtwClientEvent {
-                        result: octos_core::ui_protocol::SessionBtwResult {
+                        result: octos_ui_protocol::ui_protocol::SessionBtwResult {
                             session_id: params.session_id,
                             answer: "Mock aside answer — the prototype backend has no LLM, \
                                      but the /btw card, busy gate, and dismissal all work."
@@ -5920,6 +6205,41 @@ impl AppUiBackend for MockAppUiBackend {
                         error: None,
                     },
                 ));
+                Ok(())
+            }
+            AppUiCommand::ProfileList(_) => {
+                let id = self.profile_id();
+                self.queue
+                    .push_back(ClientEvent::ProfileList(ProfileListResult {
+                        profiles: vec![octos_ui_protocol::ui_protocol::ProfileListEntry {
+                            profile_id: id.clone(),
+                            name: id.clone(),
+                            enabled: true,
+                            is_default: true,
+                            has_llm: true,
+                            provider: Some("mock".into()),
+                            model: Some("mock-model".into()),
+                            parent_id: None,
+                        }],
+                        default_profile_id: Some(id),
+                    }));
+                Ok(())
+            }
+            AppUiCommand::ProfileSetDefault(params) => {
+                self.queue
+                    .push_back(ClientEvent::ProfileSetDefault(ProfileSetDefaultResult {
+                        profile_id: params.profile_id.clone(),
+                        default_profile_id: params.profile_id,
+                    }));
+                Ok(())
+            }
+            AppUiCommand::ProfileDelete(params) => {
+                self.queue
+                    .push_back(ClientEvent::ProfileDelete(ProfileDeleteResult {
+                        profile_id: params.profile_id,
+                        deleted: true,
+                        default_profile_id: Some(self.profile_id()),
+                    }));
                 Ok(())
             }
             AppUiCommand::AuthStatus(_) => {
@@ -6241,7 +6561,7 @@ impl AppUiBackend for MockAppUiBackend {
                         source: "pending_store".into(),
                         preview: mock_diff_preview(
                             session_id,
-                            octos_core::ui_protocol::PreviewId::new(),
+                            octos_ui_protocol::ui_protocol::PreviewId::new(),
                         ),
                     },
                 });
@@ -6294,6 +6614,8 @@ impl AppUiBackend for MockAppUiBackend {
                         ]),
                         next_cursor: None,
                         scope: None,
+                        fork_origins_complete: false,
+                        work_mode: None,
                     }));
                 Ok(())
             }
@@ -6332,6 +6654,8 @@ impl AppUiBackend for MockAppUiBackend {
                                 message_id: None,
                                 source: None,
                                 media: Vec::new(),
+                                is_error: None,
+                                peer_message: None,
                             }]),
                             threads: None,
                             turns: None,
@@ -6339,6 +6663,8 @@ impl AppUiBackend for MockAppUiBackend {
                             pending_questions: None,
                             replayed_envelopes: None,
                             file_mutations: None,
+                            message_chunk: None,
+                            work_mode: None,
                         },
                     }));
                 Ok(())
@@ -6707,7 +7033,7 @@ fn mock_approval_event(
 
     let mut approval = ApprovalRequestedEvent::generic(
         session_id,
-        octos_core::ui_protocol::ApprovalId::new(),
+        octos_ui_protocol::ui_protocol::ApprovalId::new(),
         turn_id,
         mock_approval_tool_name(kind),
         mock_approval_title(kind),
@@ -6785,6 +7111,8 @@ fn mock_approval_details(kind: &str) -> ApprovalTypedDetails {
             filesystem: None,
             network: None,
             sandbox_escalation: None,
+            spend: None,
+            mcp_tool: None,
         },
         approval_kinds::FILESYSTEM => ApprovalTypedDetails {
             host_tool: None,
@@ -6800,6 +7128,8 @@ fn mock_approval_details(kind: &str) -> ApprovalTypedDetails {
             }),
             network: None,
             sandbox_escalation: None,
+            spend: None,
+            mcp_tool: None,
         },
         approval_kinds::NETWORK => ApprovalTypedDetails {
             host_tool: None,
@@ -6815,6 +7145,8 @@ fn mock_approval_details(kind: &str) -> ApprovalTypedDetails {
                 urls: vec!["https://example.com".into()],
             }),
             sandbox_escalation: None,
+            spend: None,
+            mcp_tool: None,
         },
         approval_kinds::SANDBOX_ESCALATION => ApprovalTypedDetails {
             host_tool: None,
@@ -6837,6 +7169,8 @@ fn mock_approval_details(kind: &str) -> ApprovalTypedDetails {
                 justification: Some("probe a privileged command in the mock fixture".into()),
                 suggested_prefix_rule: vec!["sudo".into(), "true".into()],
             }),
+            spend: None,
+            mcp_tool: None,
         },
         _ => ApprovalTypedDetails::command(
             ApprovalCommandDetails {
@@ -6993,7 +7327,7 @@ mod tests {
         ToolConfigTestParams, ToolConfigUpsertParams, ToolStatusListParams,
     };
     use octos_core::TaskId;
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         ApprovalDecision, ApprovalRespondParams, ApprovalScopesListParams, DiffPreviewGetParams,
         InputItem, PermissionNetworkPolicy, PermissionProfileListParams, PermissionProfileMode,
         PermissionProfileSetParams, PermissionProfileUpdate, PreviewId, SessionHydrateParams,
@@ -7986,7 +8320,7 @@ mod tests {
         );
         let reply = serde_json::json!({"jsonrpc":"2.0", "id":request.id, "result":{
             "status":"ready", "source":"pending_store", "preview":{
-                "session_id":"s", "preview_id":octos_core::ui_protocol::PreviewId::new(), "files":[]
+                "session_id":"s", "preview_id":octos_ui_protocol::ui_protocol::PreviewId::new(), "files":[]
             }
         }});
         let event = exchange
@@ -8009,6 +8343,8 @@ mod tests {
                     seq: 7,
                 }),
                 include: vec!["messages".into(), "pending_approvals".into()],
+                session_ref: None,
+                message_cursor: None,
             }),
         )
         .expect("request encodes");
@@ -8028,6 +8364,8 @@ mod tests {
                 session_id: SessionKey("local:test".into()),
                 after: None,
                 include: Vec::new(),
+                session_ref: None,
+                message_cursor: None,
             }))
             .expect("tracked request");
         let response = json!({
@@ -8908,6 +9246,7 @@ mod tests {
                 select_session: None,
                 method: crate::model::APPUI_METHOD_PROFILE_SKILLS_LIST.into(),
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -8977,6 +9316,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_PEER_PREPARE.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -9044,6 +9384,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_PEER_PREPARE.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -9099,7 +9440,7 @@ mod tests {
             AppUiCommand::TurnSteer(crate::model::TurnSteerParams {
                 session_id: SessionKey("coding:local:tui#coding".into()),
                 expected_turn_id: Some(expected_turn.clone()),
-                input: vec![octos_core::ui_protocol::InputItem::Text {
+                input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
                     text: "also check the tests".into(),
                 }],
             }),
@@ -9118,7 +9459,7 @@ mod tests {
             AppUiCommand::TurnSteer(crate::model::TurnSteerParams {
                 session_id: SessionKey("coding:local:tui#coding".into()),
                 expected_turn_id: None,
-                input: vec![octos_core::ui_protocol::InputItem::Text {
+                input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
                     text: "steer whatever is live".into(),
                 }],
             }),
@@ -9137,6 +9478,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_TURN_STEER.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -9163,6 +9505,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_TURN_STEER.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -9546,6 +9889,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_PEER_GATHER.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -9653,6 +9997,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_SESSION_STATUS_READ.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = json!({
@@ -9809,6 +10154,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }),
             AppUiCommand::ReadSessionStatus(SessionStatusReadParams {
                 session_id: session_id.clone(),
@@ -9838,13 +10184,16 @@ mod tests {
                 session_id: session_id.clone(),
                 after: None,
                 include: Vec::new(),
+                session_ref: None,
+                message_cursor: None,
             }),
-            AppUiCommand::ListSessions(octos_core::ui_protocol::SessionListParams {
+            AppUiCommand::ListSessions(octos_ui_protocol::ui_protocol::SessionListParams {
                 profile_id: None,
                 cwd: None,
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }),
             AppUiCommand::GetThreadGraph(ThreadGraphGetParams {
                 session_id: session_id.clone(),
@@ -9904,7 +10253,7 @@ mod tests {
                 session_id: session_id.clone(),
                 turn_id: TurnId::new(),
             }),
-            AppUiCommand::SessionRollback(octos_core::ui_protocol::SessionRollbackParams {
+            AppUiCommand::SessionRollback(octos_ui_protocol::ui_protocol::SessionRollbackParams {
                 session_id: session_id.clone(),
                 num_turns: 1,
             }),
@@ -9925,7 +10274,7 @@ mod tests {
             }),
             AppUiCommand::RespondApproval(ApprovalRespondParams::new(
                 session_id.clone(),
-                octos_core::ui_protocol::ApprovalId::new(),
+                octos_ui_protocol::ui_protocol::ApprovalId::new(),
                 ApprovalDecision::Deny,
             )),
             AppUiCommand::ProfileLocalCreate(ProfileLocalCreateParams {
@@ -9970,7 +10319,7 @@ mod tests {
             AppUiCommand::TurnSteer(crate::model::TurnSteerParams {
                 session_id: SessionKey("local:test".into()),
                 expected_turn_id: Some(TurnId::new()),
-                input: vec![octos_core::ui_protocol::InputItem::Text {
+                input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
                     text: "steer".into(),
                 }],
             }),
@@ -10004,7 +10353,7 @@ mod tests {
     fn readonly_blocks_m15_mutations_with_proper_label() {
         let session_id = SessionKey("local:test".into());
         let mutations = [
-            AppUiCommand::SessionRollback(octos_core::ui_protocol::SessionRollbackParams {
+            AppUiCommand::SessionRollback(octos_ui_protocol::ui_protocol::SessionRollbackParams {
                 session_id: session_id.clone(),
                 num_turns: 1,
             }),
@@ -10323,16 +10672,20 @@ mod tests {
     #[test]
     fn context_diagnostic_wire_labels_are_sanitized_and_bounded() {
         let long_epoch = format!("\u{1b}[2J{}", "e".repeat(400));
-        let params = json!({
-            "context_state": {
-                "cache_epoch_id": long_epoch,
-                "semantic_head_kind": "tool\u{1b}[31m\ninteraction"
-            }
-        });
+        let state: octos_ui_protocol::ui_protocol::UiContextState = serde_json::from_value(json!({
+            "session_id": "local:diag",
+            "generation": 1,
+            "transcript_hash": "abc",
+            "item_count": 1,
+            "token_estimate": 10,
+            "recovery_state": "healthy",
+            "cache_epoch_id": long_epoch,
+            "semantic_head_kind": "tool\u{1b}[31m\ninteraction"
+        }))
+        .expect("UiContextState decodes");
 
         let diagnostics =
-            context_cache_diagnostics_from_params(methods::CONTEXT_COMPACTION_STARTED, &params)
-                .expect("diagnostics retained");
+            ContextCacheDiagnostics::from_ui_context_state(&state).expect("diagnostics retained");
         let epoch = diagnostics.cache_epoch_id.expect("epoch");
         assert!(!epoch.contains('\u{1b}'));
         assert_eq!(epoch.chars().count(), 257, "256 chars plus ellipsis");
@@ -10351,7 +10704,7 @@ mod tests {
                 "session_id": "local:test",
                 "turn_id": null,
                 "metadata": {
-                    "kind": octos_core::ui_protocol::progress_kinds::STATUS,
+                    "kind": octos_ui_protocol::ui_protocol::progress_kinds::STATUS,
                     "message": "indexing workspace"
                 }
             }
@@ -11297,6 +11650,7 @@ mod tests {
                 select_session: None,
                 method: methods::APPROVAL_SCOPES_LIST.into(),
                 hydrate_session: None,
+                target_session: None,
             })
         );
 
@@ -11357,6 +11711,7 @@ mod tests {
                 cwd: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("request builds");
 
@@ -11647,6 +12002,8 @@ mod tests {
             session_id: SessionKey(session.into()),
             after: None,
             include: vec!["messages".into()],
+            session_ref: None,
+            message_cursor: None,
         })
     }
 
@@ -11721,6 +12078,7 @@ mod tests {
                     select_session: None,
                     method: methods::APPROVAL_SCOPES_LIST.into(),
                     hydrate_session: None,
+                    target_session: None,
                 },
             );
         }
@@ -11843,6 +12201,7 @@ mod tests {
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         });
         // Let the writer task observe the close before we send.
         thread::sleep(Duration::from_millis(200));
@@ -11886,6 +12245,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_SESSION_HYDRATE.into(),
                 select_session: None,
                 hydrate_session: Some(SessionKey("local:hydrate-b".into())),
+                target_session: None,
             },
         );
         let frame = serde_json::json!({
@@ -11913,6 +12273,7 @@ mod tests {
                 method: crate::model::APPUI_METHOD_SESSION_HYDRATE.into(),
                 select_session: None,
                 hydrate_session: None,
+                target_session: None,
             },
         );
         let frame = serde_json::json!({
@@ -11983,9 +12344,9 @@ mod tests {
         let error = unwrap_hydrate_error(event);
         assert_eq!(error.session_id, SessionKey("local:hydrate-d".into()));
         assert_eq!(error.code, "invalid_result");
-        let decode_err = serde_json::from_value::<octos_core::ui_protocol::SessionHydrateResult>(
-            serde_json::json!({"unexpected": true}),
-        )
+        let decode_err = serde_json::from_value::<
+            octos_ui_protocol::ui_protocol::SessionHydrateResult,
+        >(serde_json::json!({"unexpected": true}))
         .expect_err("shape is invalid");
         assert_eq!(
             error.message,
@@ -12109,6 +12470,7 @@ mod tests {
                     select_session: None,
                     method: methods::APPROVAL_SCOPES_LIST.into(),
                     hydrate_session: None,
+                    target_session: None,
                 },
             );
         }
@@ -12191,6 +12553,7 @@ mod tests {
                 select_session: None,
                 method: methods::TURN_START.into(),
                 hydrate_session: None,
+                target_session: None,
             })
         );
 
@@ -12285,6 +12648,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("request builds");
 
@@ -12910,6 +13274,7 @@ mod tests {
                 cwd: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("request builds");
         let request_id = request.id.clone();
@@ -12994,6 +13359,7 @@ mod tests {
                 cwd: Some("/tmp/project".into()),
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("request builds");
 
@@ -13017,12 +13383,13 @@ mod tests {
         });
         let request = backend
             .build_tracked_request(AppUiCommand::ListSessions(
-                octos_core::ui_protocol::SessionListParams {
+                octos_ui_protocol::ui_protocol::SessionListParams {
                     profile_id: None,
                     cwd: None,
                     cursor: None,
                     limit: None,
                     workspace_id: None,
+                    work_mode: None,
                 },
             ))
             .expect("request builds");
@@ -13046,12 +13413,13 @@ mod tests {
         });
         let request = backend
             .build_tracked_request(AppUiCommand::ListSessions(
-                octos_core::ui_protocol::SessionListParams {
+                octos_ui_protocol::ui_protocol::SessionListParams {
                     profile_id: None,
                     cwd: None,
                     cursor: None,
                     limit: None,
                     workspace_id: None,
+                    work_mode: None,
                 },
             ))
             .expect("request builds");
@@ -13090,6 +13458,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             })
         };
 
@@ -13195,6 +13564,7 @@ mod tests {
                 cwd: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("request builds");
 
@@ -13422,6 +13792,7 @@ mod tests {
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         }));
         assert_eq!(
             expect_reopen(&backend).cwd.as_deref(),
@@ -13435,6 +13806,8 @@ mod tests {
             session_id: SessionKey("local:hydrated".into()),
             after: None,
             include: vec!["messages".into(), "turns".into()],
+            session_ref: None,
+            message_cursor: None,
         });
         backend.record_reopen_target(&hydrate);
         assert_eq!(expect_reopen(&backend).cwd.as_deref(), Some("/tmp/other"));
@@ -13704,7 +14077,7 @@ wait
                     ),
                     cwd: Some(cwd.into()),
                     sandbox: (session == "local:master").then(|| {
-                        octos_core::ui_protocol::SessionSandboxParams {
+                        octos_ui_protocol::ui_protocol::SessionSandboxParams {
                             enabled: Some(true),
                             network_access: Some(false),
                             read_allow_paths: vec!["/workspace/master".into()],
@@ -13712,6 +14085,7 @@ wait
                     }),
                     after: None,
                     session_ref: None,
+                    work_mode: None,
                 }))
                 .expect("open original scoped session");
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -13730,6 +14104,8 @@ wait
                     session_id: SessionKey(session.into()),
                     after: None,
                     include: vec!["messages".into()],
+                    session_ref: None,
+                    message_cursor: None,
                 }))
                 .expect("normal hydrate preserves confirmed scope");
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -13842,6 +14218,8 @@ wait
             session_id: SessionKey("local:unknown".into()),
             after: None,
             include: vec!["messages".into()],
+            session_ref: None,
+            message_cursor: None,
         });
         backend.record_reopen_target(&hydrate);
         assert_eq!(
@@ -13879,6 +14257,8 @@ wait
                 session_id: SessionKey("local:resumed".into()),
                 after: None,
                 include: vec!["messages".into()],
+                session_ref: None,
+                message_cursor: None,
             }))
             .expect("resume request");
         let open = server.recv_json();
@@ -14007,6 +14387,7 @@ wait
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("corrective open");
         backend
@@ -14047,6 +14428,7 @@ wait
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("open request");
         let request_id = request.id;
@@ -14065,6 +14447,7 @@ wait
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }));
         (backend, request_id)
     }
@@ -14083,6 +14466,7 @@ wait
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         });
         backend.record_reopen_target(&command);
         let request = backend
@@ -14557,6 +14941,7 @@ done
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }))
             .expect("child launch + deferred list");
 
@@ -14602,6 +14987,7 @@ done
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("open sends");
         assert!(
@@ -14615,6 +15001,7 @@ done
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }))
             .expect("list defers behind the barrier");
         backend.send(prompt()).expect("submit defers");
@@ -14717,6 +15104,7 @@ done
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("corrective open allowed");
         let mut corrected = prompt();
@@ -14805,6 +15193,7 @@ done
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }))
             .expect("open request");
         let context_state = json!({
@@ -14834,6 +15223,8 @@ done
                 session_id: SessionKey("local:context".into()),
                 after: None,
                 include: vec!["context".into()],
+                session_ref: None,
+                message_cursor: None,
             }))
             .expect("hydrate request");
         let hydrate_frame = json!({
@@ -14925,6 +15316,7 @@ done
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         }));
         let reopen = backend
             .reopen_session_open_command()
@@ -15001,6 +15393,7 @@ done
                 seq: 7,
             }),
             session_ref: None,
+            work_mode: None,
         }));
 
         let reopen = backend
@@ -15031,6 +15424,8 @@ done
             session_id: hydrated_session.clone(),
             after: None,
             include: vec!["messages".into(), "turns".into()],
+            session_ref: None,
+            message_cursor: None,
         });
         backend.record_reopen_target(&hydrate);
         assert_eq!(reopen_target(&backend), resumed_session.0);
@@ -15177,7 +15572,7 @@ done
         backend
             .send(AppUiCommand::RespondApproval(ApprovalRespondParams::new(
                 session_id,
-                octos_core::ui_protocol::ApprovalId::new(),
+                octos_ui_protocol::ui_protocol::ApprovalId::new(),
                 ApprovalDecision::Deny,
             )))
             .expect("readonly approval response is local");
@@ -15338,7 +15733,7 @@ done
     fn mock_backend_accepts_approval_response_and_diff_preview_requests() {
         let mut backend = MockAppUiBackend::default();
         let session_id = MockAppUiBackend::mock_session_key("coding", "m9");
-        let approval_id = octos_core::ui_protocol::ApprovalId::new();
+        let approval_id = octos_ui_protocol::ui_protocol::ApprovalId::new();
         let preview_id = PreviewId::new();
 
         backend
@@ -15431,5 +15826,89 @@ done
             notification,
             AppUiEvent::Protocol(UiNotification::Warning(_))
         ));
+    }
+    #[test]
+    fn single_pass_hot_notification_decode_and_queue_cap() {
+        let mut pending = HashMap::new();
+        // Heartbeat drops cleanly with zero DOM work.
+        let hb = r#"{"jsonrpc":"2.0","method":"server/heartbeat","params":{}}"#;
+        assert!(
+            rpc_text_to_app_event_with_pending(hb, &mut pending)
+                .expect("heartbeat ok")
+                .is_none()
+        );
+        // MessageDelta fast-path decodes directly to UiNotification::MessageDelta.
+        let turn_id = TurnId::new();
+        let delta = json!({
+            "jsonrpc": "2.0",
+            "method": methods::MESSAGE_DELTA,
+            "params": {
+                "session_id": "local:fast",
+                "turn_id": turn_id,
+                "text": "hello"
+            }
+        })
+        .to_string();
+        let ev = rpc_text_to_app_event_with_pending(&delta, &mut pending)
+            .expect("delta ok")
+            .expect("event");
+        assert!(matches!(
+            ev,
+            ClientEvent::App(ref inner)
+                if matches!(inner.as_ref(), AppUiEvent::Protocol(UiNotification::MessageDelta(d)) if d.text == "hello")
+        ));
+
+        // Queue cap bounds memory and drops droppable deltas ahead of errors.
+        let mut backend = ProtocolAppUiBackend::new(AppUiLaunch::default());
+        backend.enqueue_event(app_error("keep_me", "important").into());
+        for i in 0..(MAX_CLIENT_EVENT_QUEUE + 32) {
+            backend.enqueue_event(
+                AppUiEvent::Protocol(UiNotification::MessageDelta(MessageDeltaEvent {
+                    session_id: SessionKey("local:fast".into()),
+                    topic: None,
+                    turn_id: TurnId::new(),
+                    text: format!("tok-{i}"),
+                }))
+                .into(),
+            );
+        }
+        assert_eq!(backend.queue.len(), MAX_CLIENT_EVENT_QUEUE);
+        assert!(
+            backend.queue.iter().any(|e| matches!(
+                e,
+                ClientEvent::App(inner)
+                    if matches!(inner.as_ref(), AppUiEvent::Error(err) if err.code == "keep_me")
+            )),
+            "critical error event must be preserved when dropping streaming deltas"
+        );
+    }
+
+    #[test]
+    fn typed_rpc_error_event_emitted_for_attributed_methods() {
+        let mut exchange = ProtocolExchange::default();
+        let req = exchange
+            .build_tracked_request(AppUiCommand::GetWorkspaceDiff {
+                session_id: SessionKey("local:diff".into()),
+                profile_id: None,
+                request_id: "diff-42".into(),
+            })
+            .expect("tracked request");
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": req.id,
+            "error": {"code": -32000, "message": "git diff failed"}
+        });
+        let ev = error_response_to_app_event(
+            frame.as_object().expect("obj"),
+            &mut exchange.pending_requests,
+        );
+        match ev {
+            ClientEvent::RpcError(rpc_err) => {
+                assert_eq!(rpc_err.method, "diff/workspace/get");
+                assert_eq!(rpc_err.request_id.as_deref(), Some("diff-42"));
+                assert_eq!(rpc_err.session_id, Some(SessionKey("local:diff".into())));
+            }
+            other => panic!("expected ClientEvent::RpcError, got {other:?}"),
+        }
     }
 }

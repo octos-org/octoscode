@@ -4,7 +4,7 @@
 //! menu registry, renderer, and store from drifting into parallel type systems.
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ApprovalScopesListParams, PermissionNetworkPolicy, PermissionProfileListParams,
     PermissionProfileMode, PermissionProfileSelection, PermissionProfileSetParams,
     PermissionProfileUpdate, methods,
@@ -441,7 +441,7 @@ fn onboarding_language_row() -> MenuItem {
 }
 
 fn thinking_menu(ctx: &MenuContext<'_>) -> MenuSpec {
-    use octos_core::ui_protocol::ReasoningEffortLevel as L;
+    use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
     let current = ctx.app.reasoning_effort;
     let mut items = [
         (
@@ -1312,7 +1312,7 @@ fn loops_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
         }
     }
 
-    fn cadence_label(record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+    fn cadence_label(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> String {
         match record.interval_seconds {
             Some(secs) if secs >= 3600 => format!("every {}h", secs / 3600),
             Some(secs) if secs >= 60 => format!("every {}m", secs / 60),
@@ -2244,7 +2244,7 @@ fn launch_prompt_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
             ctx.app.workspace_launch_topic.unwrap_or("coding"),
         );
         MenuAction::send_appui(AppUiCommand::OpenSession(
-            octos_core::ui_protocol::SessionOpenParams {
+            octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id,
                 topic: None,
@@ -2253,6 +2253,7 @@ fn launch_prompt_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             },
         ))
     };
@@ -3818,7 +3819,7 @@ fn onboarding_auth_label(state: &OnboardingWizardState) -> String {
 /// vocabulary; when a mismatch has been observed the label calls
 /// it out so the user knows the server clamped the choice.
 fn onboarding_permission_profile_label(state: &OnboardingWizardState) -> String {
-    use octos_core::ui_protocol::PermissionProfileMode;
+    use octos_ui_protocol::ui_protocol::PermissionProfileMode;
     let staged = match state.staged_permission_profile.as_ref() {
         Some(update) => update,
         None => return t!("onboarding.permissions.default_hint").into_owned(),
@@ -3844,10 +3845,10 @@ fn onboarding_permission_profile_label(state: &OnboardingWizardState) -> String 
     let network = staged
         .network
         .map(|n| match n {
-            octos_core::ui_protocol::PermissionNetworkPolicy::Allow => {
+            octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Allow => {
                 t!("onboarding.permissions.network_allowed").into_owned()
             }
-            octos_core::ui_protocol::PermissionNetworkPolicy::Deny => {
+            octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Deny => {
                 t!("onboarding.permissions.network_blocked").into_owned()
             }
         })
@@ -7812,7 +7813,7 @@ mod tests {
         ToolConfigListResult, ToolStatus,
     };
     use octos_core::SessionKey;
-    use octos_core::ui_protocol::{TurnId, UiCursor};
+    use octos_ui_protocol::ui_protocol::{TurnId, UiCursor};
 
     fn appui_command(action: &MenuAction) -> &AppUiCommand {
         let MenuAction::SendAppUi(command) = action else {
@@ -9800,8 +9801,8 @@ mod tests {
         assert_eq!(cost.description.as_deref(), Some("$0.0025"));
     }
 
-    fn loop_record(loop_id: &str, status: &str) -> octos_core::ui_protocol::UiLoopRecord {
-        octos_core::ui_protocol::UiLoopRecord {
+    fn loop_record(loop_id: &str, status: &str) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
+        octos_ui_protocol::ui_protocol::UiLoopRecord {
             loop_id: loop_id.into(),
             session_id: octos_core::SessionKey("local:test".into()),
             profile_id: Some("coding".into()),
@@ -10041,7 +10042,7 @@ mod tests {
         // Revised 2026-08-08 (user request): an empty list answers with a
         // REAL menu carrying a read-only creation hint, not an Unavailable
         // card — the user asked for the loops surface, so it should open.
-        let loops: Vec<octos_core::ui_protocol::UiLoopRecord> = vec![];
+        let loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord> = vec![];
         let ctx = MenuContext {
             availability: AvailabilityContext::local(),
             app: MenuAppSnapshot {
@@ -10066,8 +10067,8 @@ mod tests {
         }
     }
 
-    fn dock_agent(id: &str, status: &str) -> octos_core::ui_protocol::UiAgentRecord {
-        octos_core::ui_protocol::UiAgentRecord {
+    fn dock_agent(id: &str, status: &str) -> octos_ui_protocol::ui_protocol::UiAgentRecord {
+        octos_ui_protocol::ui_protocol::UiAgentRecord {
             agent_id: id.into(),
             parent_agent_id: None,
             session_id: octos_core::SessionKey("local:test".into()),

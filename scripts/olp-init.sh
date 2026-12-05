@@ -25,6 +25,8 @@ say "== OLP init: 依赖体检 =="
 command -v git >/dev/null 2>&1 && ok "git" || todo "git 未安装——请先安装 git"
 if command -v octoscode >/dev/null 2>&1; then
   ok "octoscode ($(command -v octoscode))"
+elif command -v octoloop >/dev/null 2>&1; then
+  ok "octoloop ($(command -v octoloop))"
 else
   todo "octoscode 未安装:npm install -g @octos-org/octoscode(或 brew / shell installer,见 README)"
 fi

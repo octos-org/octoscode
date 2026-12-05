@@ -10,9 +10,9 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use octos_core::{
-    Message, SessionKey, TaskId, ui_protocol::TaskRuntimeState, ui_protocol::TurnId,
-    ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, ui_protocol::approval_kinds,
+use octos_core::{Message, SessionKey, TaskId};
+use octos_ui_protocol::ui_protocol::{
+    TaskRuntimeState, TurnId, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, approval_kinds,
 };
 
 use crate::{
@@ -158,7 +158,7 @@ pub struct LiveTurnFinalization {
 }
 
 impl LiveTurnFinalization {
-    fn new(session_id: &SessionKey, turn_id: &octos_core::ui_protocol::TurnId) -> Self {
+    fn new(session_id: &SessionKey, turn_id: &octos_ui_protocol::ui_protocol::TurnId) -> Self {
         Self {
             session_id: session_id.0.clone(),
             turn_id: turn_id.0.to_string(),
@@ -172,7 +172,7 @@ impl LiveTurnFinalization {
     pub(crate) fn matches_turn(
         &self,
         session_id: &SessionKey,
-        turn_id: &octos_core::ui_protocol::TurnId,
+        turn_id: &octos_ui_protocol::ui_protocol::TurnId,
     ) -> bool {
         self.session_id == session_id.0 && self.turn_id == turn_id.0.to_string()
     }
@@ -2622,7 +2622,10 @@ fn active_session_pending_continuations(app: &AppState) -> u32 {
 /// - it is the turn-less fold (`None`) AND no turn is live but the session is
 ///   orchestrating — the turn-less sub-agent fold of the live orchestration is
 ///   the current group (see `flow_activity_items` / `is_subagent_progress`).
-fn is_active_group(app: &AppState, group_turn: Option<&octos_core::ui_protocol::TurnId>) -> bool {
+fn is_active_group(
+    app: &AppState,
+    group_turn: Option<&octos_ui_protocol::ui_protocol::TurnId>,
+) -> bool {
     match (group_turn, app.active_turn()) {
         (Some(group_turn), Some((_, active_turn))) => group_turn == active_turn,
         (Some(_), None) => false,
@@ -3372,7 +3375,7 @@ fn active_background_tasks(app: &AppState) -> usize {
 /// turn — so they still surface without being double-counted across chips.
 fn running_subagent_titles_for_chip(
     app: &AppState,
-    turn_id: Option<&octos_core::ui_protocol::TurnId>,
+    turn_id: Option<&octos_ui_protocol::ui_protocol::TurnId>,
 ) -> Vec<String> {
     let Some(chip_turn) = turn_id else {
         return Vec::new();
@@ -3637,7 +3640,7 @@ const PLAN_PANEL_MAX_ITEMS: usize = 8;
 
 /// Rows the plan checklist adds to the sticky panel: a header line plus one
 /// row per shown item (capped), plus a `+N more` line when truncated.
-fn plan_panel_rows(plan: &octos_core::ui_protocol::UiPlanRecord) -> u16 {
+fn plan_panel_rows(plan: &octos_ui_protocol::ui_protocol::UiPlanRecord) -> u16 {
     if plan.items.is_empty() {
         return 0;
     }
@@ -3692,7 +3695,10 @@ fn goal_objective_body_width(width: u16) -> usize {
 /// peer-awaiting-input, child-completed) stay schedulable. While the focused
 /// master still has peers in flight, the chip says so instead of reading as a
 /// terminal state.
-fn goal_meta_parenthetical(app: &AppState, goal: &octos_core::ui_protocol::UiGoalRecord) -> String {
+fn goal_meta_parenthetical(
+    app: &AppState,
+    goal: &octos_ui_protocol::ui_protocol::UiGoalRecord,
+) -> String {
     let (_, status_label) = goal_status_display(&goal.status);
     let status_label =
         if goal.status == "budget_limited" && focused_master_fleet_wait(app).is_some() {
@@ -3815,7 +3821,7 @@ fn autonomy_indicator_height(app: &AppState, width: u16) -> u16 {
 /// Trim a loop's prompt down to a chip-sized label. Prefers the first
 /// line for legibility; falls back to a UTF-8 safe char-boundary cut at
 /// [`AUTONOMY_LOOP_LABEL_MAX`].
-fn autonomy_loop_label(record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+fn autonomy_loop_label(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> String {
     let prompt = record.prompt.trim();
     if prompt.is_empty() {
         return record
@@ -3839,7 +3845,7 @@ fn autonomy_loop_label(record: &octos_core::ui_protocol::UiLoopRecord) -> String
 
 /// Format the cadence prefix for a loop chip (e.g. `5m`, `2h`,
 /// `self-paced`, `maintenance`). Unknown modes pass through verbatim.
-fn autonomy_loop_cadence(record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+fn autonomy_loop_cadence(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> String {
     match record.mode.as_str() {
         "fixed_interval" => match record.interval_seconds {
             Some(secs) if secs >= 3600 && secs % 3600 == 0 => format!("{}h", secs / 3600),
@@ -3875,19 +3881,22 @@ fn millis_until(at_ms: Option<i64>) -> Option<u64> {
 }
 
 /// Seconds until the loop's next run, when it has one scheduled.
-fn loop_next_run_secs(record: &octos_core::ui_protocol::UiLoopRecord) -> Option<u64> {
+fn loop_next_run_secs(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> Option<u64> {
     millis_until(record.next_run_at_ms).map(|ms| ms / 1000)
 }
 
 /// Seconds until the loop expires on its own.
-fn loop_expiry_secs(record: &octos_core::ui_protocol::UiLoopRecord) -> Option<u64> {
+fn loop_expiry_secs(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> Option<u64> {
     millis_until(Some(record.expires_at_ms)).map(|ms| ms / 1000)
 }
 
 /// The live detail suffix for a loop chip (spec task-loop-liveness-indicator):
 /// ` · 第 N 轮 · 下次 2m 14s · 剩 3h 0m`. Every segment is derived from real
 /// record data and omitted when that data is absent — no invented progress.
-fn autonomy_loop_detail(app: &AppState, record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+fn autonomy_loop_detail(
+    app: &AppState,
+    record: &octos_ui_protocol::ui_protocol::UiLoopRecord,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let fires = app
         .loop_fire_counts
@@ -3930,7 +3939,7 @@ fn autonomy_loop_detail(app: &AppState, record: &octos_core::ui_protocol::UiLoop
 /// id-taking verbs (`pause` / `resume` / `delete` / `fire-now`) had no other
 /// source for it, which made them unusable from the UI.
 pub(crate) fn format_loop_list_block(
-    loops: &[octos_core::ui_protocol::UiLoopRecord],
+    loops: &[octos_ui_protocol::ui_protocol::UiLoopRecord],
     // A GLOBAL list spans sessions, so each row names the session it belongs
     // to. A SCOPED list shares one known session — repeating it every row is
     // noise (spec task-loop-list-global-decode).
@@ -3998,7 +4007,7 @@ pub(crate) fn active_loop_countdown(app: &AppState) -> Option<String> {
 
 /// True when a loop is in the runnable `"active"` state. Paused / deleted
 /// loops still appear in the chip row but are dimmed.
-fn autonomy_loop_is_active(record: &octos_core::ui_protocol::UiLoopRecord) -> bool {
+fn autonomy_loop_is_active(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> bool {
     record.status == "active"
 }
 
@@ -4255,7 +4264,7 @@ fn autonomy_indicator_lines(app: &AppState, palette: Palette, width: u16) -> Vec
 /// parenthetical and the hint — a long objective is truncated, its status/budget
 /// and the expand hint stay on-screen.
 fn goal_folded_line(
-    goal: &octos_core::ui_protocol::UiGoalRecord,
+    goal: &octos_ui_protocol::ui_protocol::UiGoalRecord,
     glyph: &str,
     parenthetical: &str,
     palette: Palette,
@@ -4320,10 +4329,10 @@ fn goal_folded_line(
 /// (`✶ <activity> (done/total)`) plus a `⎿`-anchored tree of items with a
 /// per-status glyph. Mirrors the sub-agent task-group tree visual.
 fn plan_indicator_lines(
-    plan: &octos_core::ui_protocol::UiPlanRecord,
+    plan: &octos_ui_protocol::ui_protocol::UiPlanRecord,
     palette: Palette,
 ) -> Vec<Line<'static>> {
-    use octos_core::ui_protocol::PlanItemStatus;
+    use octos_ui_protocol::ui_protocol::PlanItemStatus;
     if plan.items.is_empty() {
         return Vec::new();
     }
@@ -4437,7 +4446,7 @@ const AGENT_STRIP_MAX_AGENT_ROWS: u16 = 4;
 /// submit. The ROSTER itself keeps the terminal record (the tick sweep still
 /// ages it out for `/ps`), so the peek, the `/ps` dock, and the scrollback card
 /// continue to show completed agents; only this live selector drops them.
-fn strip_live_agents(app: &AppState) -> Vec<&octos_core::ui_protocol::UiAgentRecord> {
+fn strip_live_agents(app: &AppState) -> Vec<&octos_ui_protocol::ui_protocol::UiAgentRecord> {
     app.active_session_agents()
         .iter()
         .filter(|agent| !crate::model::agent_status_is_terminal(&agent.status))
@@ -4508,7 +4517,7 @@ fn agent_strip_window(app: &AppState, rows: usize) -> (std::ops::Range<usize>, u
 /// One-line task/status detail for an agent row: the last task if the server
 /// reported one, else the summary, else the tail of its streamed output —
 /// flattened to a single line (the row must never wrap).
-fn agent_strip_detail(agent: &octos_core::ui_protocol::UiAgentRecord) -> Option<String> {
+fn agent_strip_detail(agent: &octos_ui_protocol::ui_protocol::UiAgentRecord) -> Option<String> {
     [
         agent.last_task.as_deref(),
         agent.summary.as_deref(),
@@ -4984,7 +4993,7 @@ pub(crate) fn peer_strip_lines(
 /// Spawn depth of `agent` within the visible roster, by walking
 /// `parent_agent_id` links. Bounded so a malformed cycle can't loop; agents
 /// whose parent is not in the roster (or absent) render at depth 0.
-fn agent_depth(agents: &[octos_core::ui_protocol::UiAgentRecord], agent_id: &str) -> usize {
+fn agent_depth(agents: &[octos_ui_protocol::ui_protocol::UiAgentRecord], agent_id: &str) -> usize {
     let mut depth = 0;
     let mut current = agent_id;
     while depth < 4 {
@@ -5020,7 +5029,7 @@ fn format_short_duration(ms: i64) -> String {
 /// (local wall clock vs the server's `created_at_ms` — minor skew is
 /// acceptable for a glanceable label, floored at 0), and the final
 /// `updated - created` span (same clock on both ends) once terminal.
-fn agent_elapsed_label(agent: &octos_core::ui_protocol::UiAgentRecord) -> Option<String> {
+fn agent_elapsed_label(agent: &octos_ui_protocol::ui_protocol::UiAgentRecord) -> Option<String> {
     if agent.created_at_ms <= 0 {
         return None;
     }

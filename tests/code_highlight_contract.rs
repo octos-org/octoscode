@@ -9,8 +9,8 @@
 #[path = "support/olp_env.rs"]
 mod olp_env;
 
-use octos_core::ui_protocol::TurnId;
 use octos_core::{Message, SessionKey};
+use octos_ui_protocol::ui_protocol::TurnId;
 use octoscode::app::{
     LiveTurnFinalization, finalized_live_turn_lines_between, next_live_turn_finalization,
 };

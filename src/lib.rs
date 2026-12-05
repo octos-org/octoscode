@@ -20,8 +20,6 @@ pub mod history;
 pub mod insert_history;
 pub mod menu;
 pub mod model;
-pub mod olp_mcp;
-pub mod outer_duty;
 pub mod profiles;
 pub mod sanitize;
 mod shared_instance;

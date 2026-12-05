@@ -24,7 +24,7 @@ use crossterm::{
     },
 };
 use eyre::Result;
-use octos_core::app_ui::AppUiEvent;
+use octos_ui_protocol::app_ui::AppUiEvent;
 use ratatui::backend::{Backend, CrosstermBackend};
 
 use crate::{
@@ -3788,13 +3788,11 @@ mod tests {
     use super::*;
     use crate::model::{ActivityKind, AppState, LiveReply, SessionView, TaskView};
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use octos_core::{
-        Message, SessionKey, TaskId,
-        ui_protocol::{
-            ApprovalDecision, ApprovalId, ApprovalRequestedEvent, PreviewId, QuestionId,
-            TaskRuntimeState, TurnId, UiNotification, UiProtocolCapabilities, UserQuestion,
-            UserQuestionOption, UserQuestionRequestedEvent, approval_scopes,
-        },
+    use octos_core::{Message, SessionKey, TaskId};
+    use octos_ui_protocol::ui_protocol::{
+        ApprovalDecision, ApprovalId, ApprovalRequestedEvent, PreviewId, QuestionId,
+        TaskRuntimeState, TurnId, UiNotification, UiProtocolCapabilities, UserQuestion,
+        UserQuestionOption, UserQuestionRequestedEvent, approval_scopes,
     };
     use ratatui::{
         backend::{ClearType, WindowSize},
@@ -3904,7 +3902,7 @@ mod tests {
     }
 
     impl AppUiBackend for FakeBackend {
-        fn bootstrap(&mut self) -> Result<octos_core::app_ui::AppUiSnapshot> {
+        fn bootstrap(&mut self) -> Result<octos_ui_protocol::app_ui::AppUiSnapshot> {
             unreachable!("drain tests do not bootstrap the backend")
         }
 
@@ -4131,8 +4129,8 @@ mod tests {
     fn sample_agent_record(
         session_id: &SessionKey,
         id: &str,
-    ) -> octos_core::ui_protocol::UiAgentRecord {
-        octos_core::ui_protocol::UiAgentRecord {
+    ) -> octos_ui_protocol::ui_protocol::UiAgentRecord {
+        octos_ui_protocol::ui_protocol::UiAgentRecord {
             agent_id: id.into(),
             parent_agent_id: None,
             session_id: session_id.clone(),
@@ -4156,8 +4154,8 @@ mod tests {
         }
     }
 
-    fn sample_goal(objective: &str) -> octos_core::ui_protocol::UiGoalRecord {
-        octos_core::ui_protocol::UiGoalRecord {
+    fn sample_goal(objective: &str) -> octos_ui_protocol::ui_protocol::UiGoalRecord {
+        octos_ui_protocol::ui_protocol::UiGoalRecord {
             profile_id: Some("coding".into()),
             goal_id: "goal_01".into(),
             objective: objective.into(),
@@ -4717,8 +4715,8 @@ mod tests {
 
         // The turn settles while the popup is open: restore defers again.
         store.apply_event(AppUiEvent::Protocol(
-            octos_core::ui_protocol::UiNotification::TurnError(
-                octos_core::ui_protocol::TurnErrorEvent {
+            octos_ui_protocol::ui_protocol::UiNotification::TurnError(
+                octos_ui_protocol::ui_protocol::TurnErrorEvent {
                     token_usage: None,
                     partial_result: None,
                     session_id,
@@ -5207,7 +5205,7 @@ mod tests {
         // Turn-scoped evidence: the last started turn reached its terminal.
         let turn_id = TurnId::new();
         store.apply_event(AppUiEvent::Protocol(UiNotification::TurnStarted(
-            octos_core::ui_protocol::TurnStartedEvent {
+            octos_ui_protocol::ui_protocol::TurnStartedEvent {
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 timestamp: chrono::Utc::now(),
@@ -5215,7 +5213,7 @@ mod tests {
             },
         )));
         store.apply_event(AppUiEvent::Protocol(UiNotification::TurnError(
-            octos_core::ui_protocol::TurnErrorEvent {
+            octos_ui_protocol::ui_protocol::TurnErrorEvent {
                 token_usage: None,
                 partial_result: None,
                 session_id: session_id.clone(),
@@ -5245,7 +5243,9 @@ mod tests {
             KeyAction::Send(command) => match *command {
                 AppUiCommand::SubmitPrompt(params) => {
                     let text = params.input.iter().find_map(|item| match item {
-                        octos_core::ui_protocol::InputItem::Text { text } => Some(text.clone()),
+                        octos_ui_protocol::ui_protocol::InputItem::Text { text } => {
+                            Some(text.clone())
+                        }
                         _ => None,
                     });
                     assert_eq!(text.as_deref(), Some("queued behind phantom"));
@@ -5464,7 +5464,7 @@ mod tests {
         );
 
         // Replacement child: epoch marker, scoped open, relaunch reconcile.
-        let opened: octos_core::ui_protocol::SessionOpened =
+        let opened: octos_ui_protocol::ui_protocol::SessionOpened =
             serde_json::from_value(serde_json::json!({
                 "session_id": session_id,
                 "active_profile_id": "coding",
@@ -5489,7 +5489,7 @@ mod tests {
                     AppUiCommand::SubmitPrompt(params)
                         if params.input.iter().any(|item| matches!(
                             item,
-                            octos_core::ui_protocol::InputItem::Text { text }
+                            octos_ui_protocol::ui_protocol::InputItem::Text { text }
                                 if text == "prompt typed during the daemon restart"
                         ))
                 )
@@ -5565,7 +5565,7 @@ done
         send_command(
             &mut backend,
             &mut store,
-            AppUiCommand::OpenSession(octos_core::ui_protocol::SessionOpenParams {
+            AppUiCommand::OpenSession(octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id: session_id.clone(),
                 topic: None,
@@ -5574,6 +5574,7 @@ done
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }),
         );
         store.state.composer = "prompt typed during the daemon restart".into();
@@ -7475,8 +7476,8 @@ done
         let mut store = store_with_expanded_diff_overlay();
         store.state.approval = Some(crate::model::ApprovalModalState {
             session_id: store.state.sessions[0].id.clone(),
-            approval_id: octos_core::ui_protocol::ApprovalId::new(),
-            turn_id: octos_core::ui_protocol::TurnId::new(),
+            approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
             tool_name: "shell".into(),
             title: "Run command".into(),
             body: "approve?".into(),
@@ -7769,8 +7770,8 @@ done
         store.state.focus = FocusPane::Composer;
         store.state.target = Some("ws://127.0.0.1:50080/api/ui-protocol/ws".into());
         store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods([
-            octos_core::ui_protocol::methods::PERMISSION_PROFILE_LIST,
-            octos_core::ui_protocol::methods::PERMISSION_PROFILE_SET,
+            octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_LIST,
+            octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_SET,
         ]));
 
         for ch in "/permissions".chars() {
@@ -8072,7 +8073,7 @@ done
         let mut store = store_with_sessions(1);
         store.state.focus = FocusPane::Composer;
         store.state.set_capabilities(UiProtocolCapabilities::new(
-            &[octos_core::ui_protocol::methods::TASK_CANCEL],
+            &[octos_ui_protocol::ui_protocol::methods::TASK_CANCEL],
             &[],
         ));
         // Index 0 (the selected row): already completed.
@@ -8259,7 +8260,9 @@ done
             .find_map(|command| match command {
                 AppUiCommand::SubmitPrompt(params) => {
                     params.input.iter().find_map(|item| match item {
-                        octos_core::ui_protocol::InputItem::Text { text } => Some(text.clone()),
+                        octos_ui_protocol::ui_protocol::InputItem::Text { text } => {
+                            Some(text.clone())
+                        }
                         _ => None,
                     })
                 }

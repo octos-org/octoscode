@@ -21,7 +21,8 @@ path = "src/main.rs"
 # Pin the exact commit behind the matching octos release tag recorded in
 # `backend_ensure`, so source builds and auto-provisioned binaries share one
 # protocol revision.
-octos-core = { git = "https://github.com/octos-org/octos", rev = "4f58167b4830db4c54f6c30e9484d52949ef4495" }
+octos-core = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
+octos-ui-protocol = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
 # Startup splash animation engine (specs/task-startup-splash.spec). Git dep +
 # optional local patch, same pattern as octos-core above. ttfx itself only
 # depends on clap + terminal_size.
@@ -32,7 +33,7 @@ fs2 = "0.4"
 libc = "0.2"
 color-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 shlex = "1.3"
@@ -69,12 +70,6 @@ rustix = "1.1.4"
 # tree transitively via crossterm/signal-hook-mio).
 signal-hook = "0.3.18"
 
-[dev-dependencies]
-# Pure-documentation OLP v1 contract tests parse the lane-template TOML block
-# in docs/OUTER_LOOP_PROTOCOL.md (tests/olp_contract.rs). toml is already in
-# the lockfile transitively; pinning the same line keeps this a zero-delta add.
-toml = "0.8"
-
 [features]
 default = ["update"]
 # Enables axoupdater-backed in-place self-update for cargo-dist installs.
@@ -86,6 +81,8 @@ unsafe_code = "deny"
 
 [workspace]
 resolver = "3"
+members = [".", "crates/octos-olp"]
+default-members = [".", "crates/octos-olp"]
 
 # The profile that 'dist' will build with
 [profile.dist]

@@ -1616,16 +1616,41 @@ dependencies = [
 
 [[package]]
 name = "octos-core"
-version = "2.1.0-rc.1"
-source = "git+https://github.com/octos-org/octos?rev=4f58167b4830db4c54f6c30e9484d52949ef4495#4f58167b4830db4c54f6c30e9484d52949ef4495"
+version = "2.1.0"
+source = "git+https://github.com/octos-org/octos?rev=fb963eb7bfa034e13597afb7e399249a859e2188#fb963eb7bfa034e13597afb7e399249a859e2188"
 dependencies = [
- "base64",
  "chrono",
- "eyre",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "octos-olp"
+version = "0.4.0-rc.1"
+dependencies = [
+ "chrono",
+ "clap",
+ "eyre",
+ "fs2",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "octos-ui-protocol"
+version = "2.1.0"
+source = "git+https://github.com/octos-org/octos?rev=fb963eb7bfa034e13597afb7e399249a859e2188#fb963eb7bfa034e13597afb7e399249a859e2188"
+dependencies = [
+ "chrono",
+ "octos-core",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -1643,6 +1668,7 @@ dependencies = [
  "futures",
  "libc",
  "octos-core",
+ "octos-ui-protocol",
  "percent-encoding",
  "ratatui",
  "reqwest 0.12.28",
@@ -1658,7 +1684,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
- "toml",
  "ttfx",
  "unicode-segmentation",
  "unicode-width 0.2.0",

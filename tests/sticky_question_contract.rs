@@ -3,8 +3,9 @@
 mod olp_env;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use octos_core::app_ui::{AppUiEvent, AppUiSnapshot};
-use octos_core::{Message, SessionKey, ui_protocol::TurnId};
+use octos_core::{Message, SessionKey};
+use octos_ui_protocol::app_ui::{AppUiEvent, AppUiSnapshot};
+use octos_ui_protocol::ui_protocol::TurnId;
 use octoscode::{
     app,
     cli::{ScrollMode, load_config_file},
@@ -245,10 +246,10 @@ fn incoming_approval_keeps_priority_over_the_question_reader() {
     s.state.scroll_transcript_up(50);
     assert!(s.state.transcript_scroll > 0);
     s.apply_event(AppUiEvent::Protocol(
-        octos_core::ui_protocol::UiNotification::ApprovalRequested(
-            octos_core::ui_protocol::ApprovalRequestedEvent::generic(
+        octos_ui_protocol::ui_protocol::UiNotification::ApprovalRequested(
+            octos_ui_protocol::ui_protocol::ApprovalRequestedEvent::generic(
                 SessionKey("A".into()),
-                octos_core::ui_protocol::ApprovalId::new(),
+                octos_ui_protocol::ui_protocol::ApprovalId::new(),
                 TurnId::new(),
                 "shell",
                 "APPROVAL_PRIORITY",

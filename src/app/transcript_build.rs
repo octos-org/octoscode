@@ -633,7 +633,7 @@ pub(super) fn push_live_reply_delta_seeded(
     lines: &mut Vec<Line<'static>>,
     app: &AppState,
     session_id: &SessionKey,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
     palette: Palette,
     wrap_width: usize,
     seam: FinalizationSeam<'_>,
@@ -707,7 +707,7 @@ pub(super) fn push_live_reply_delta_seeded(
 pub(super) fn live_reply_segment_boundaries_in_delta(
     app: &AppState,
     session_id: &SessionKey,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
     previous_len: usize,
     next_len: usize,
     flushed_text: &str,
@@ -2981,7 +2981,7 @@ pub(super) fn push_activity_section_with_finalization(
     // The header counts tally the FULL per-turn set (from `flow_activity`), not
     // the display-capped `group` — so a chip header agrees with the sibling
     // "... +N older action(s)" footer below.
-    let full_group = |turn: Option<&octos_core::ui_protocol::TurnId>| -> Vec<&ActivityItem> {
+    let full_group = |turn: Option<&octos_ui_protocol::ui_protocol::TurnId>| -> Vec<&ActivityItem> {
         flow_activity
             .iter()
             .copied()
@@ -2989,7 +2989,7 @@ pub(super) fn push_activity_section_with_finalization(
             .collect()
     };
     let mut group: Vec<&ActivityItem> = Vec::new();
-    let mut last_turn: Option<&octos_core::ui_protocol::TurnId> = None;
+    let mut last_turn: Option<&octos_ui_protocol::ui_protocol::TurnId> = None;
     for item in recent.iter().copied() {
         let turn_id = item.turn_id.as_ref();
         if last_turn != turn_id {
@@ -3207,7 +3207,7 @@ pub(super) fn push_turn_summary_line(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
     app: &AppState,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
 ) {
     let Some(summary) = app.turn_summary_for(turn_id) else {
         return;
@@ -3225,7 +3225,7 @@ pub(super) fn push_finalized_activity_items_section(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
     app: &AppState,
-    turn_id: Option<&octos_core::ui_protocol::TurnId>,
+    turn_id: Option<&octos_ui_protocol::ui_protocol::TurnId>,
     items: &[&ActivityItem],
     // Append child rows under an already-flushed group header for the same
     // turn instead of opening a fresh block (see the capsule continuation in
@@ -3289,7 +3289,7 @@ pub(super) fn push_finalized_activity_items_section(
 pub(super) fn push_agent_task_group(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
-    turn_id: Option<&octos_core::ui_protocol::TurnId>,
+    turn_id: Option<&octos_ui_protocol::ui_protocol::TurnId>,
     full_items: &[&ActivityItem],
     items: &[&ActivityItem],
     subagent_titles: &[String],
@@ -3422,7 +3422,7 @@ pub(super) fn push_agent_task_group(
 /// the turn alone is exact (spec task-loop-liveness-indicator).
 fn loop_attributed_turn_in_any_session(
     app: &AppState,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
 ) -> bool {
     app.loop_attributed_turns
         .iter()

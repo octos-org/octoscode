@@ -1,19 +1,21 @@
 use std::time::Instant;
 
-use octos_core::app_ui::{APP_UI_API_V1, AppUiLiveReply, AppUiSession, AppUiSnapshot, AppUiTask};
-use octos_core::ui_protocol::{
+use octos_core::{Message, SessionKey, TaskId};
+use octos_ui_protocol::app_ui::{
+    APP_UI_API_V1, AppUiLiveReply, AppUiSession, AppUiSnapshot, AppUiTask,
+};
+use octos_ui_protocol::ui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRenderHints, ApprovalRequestedEvent,
     ApprovalScopesListParams, ApprovalTypedDetails, DiffPreviewGetParams, InputItem, OutputCursor,
     PermissionProfileListParams, PermissionProfileSelection, PermissionProfileSetParams, PreviewId,
-    QuestionId, SessionHydrateParams, SessionListParams, SessionOrchestrationEvent,
-    SessionRollbackParams, TaskArtifactReadParams, TaskCancelParams, TaskListParams,
-    TaskOutputReadParams, TaskRestartFromNodeParams, TaskRuntimeState, ThreadGraphGetParams,
-    ThreadGraphGetResult, TurnId, TurnInterruptParams, TurnStartParams, TurnStateGetParams,
-    TurnStateGetResult, UiPaneSnapshot, UiProtocolCapabilities, UiRetryBackoff, UserQuestion,
-    UserQuestionAnswer, UserQuestionOption, UserQuestionRequestedEvent, UserQuestionRespondParams,
-    approval_scopes,
+    ProfileDeleteParams, ProfileListParams, ProfileSetDefaultParams, QuestionId,
+    SessionHydrateParams, SessionListParams, SessionOrchestrationEvent, SessionRollbackParams,
+    TaskArtifactReadParams, TaskCancelParams, TaskListParams, TaskOutputReadParams,
+    TaskRestartFromNodeParams, TaskRuntimeState, ThreadGraphGetParams, ThreadGraphGetResult,
+    TurnId, TurnInterruptParams, TurnStartParams, TurnStateGetParams, TurnStateGetResult,
+    UiPaneSnapshot, UiProtocolCapabilities, UiRetryBackoff, UserQuestion, UserQuestionAnswer,
+    UserQuestionOption, UserQuestionRequestedEvent, UserQuestionRespondParams, approval_scopes,
 };
-use octos_core::{Message, SessionKey, TaskId};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -178,7 +180,7 @@ pub const APPUI_FEATURE_SESSION_WORKSPACE_CWD_V1: &str = "session.workspace_cwd.
 /// emit `cwd` until the server advertises
 /// [`APPUI_FEATURE_SESSION_WORKSPACE_CWD_V1`]. Callers pass the
 /// `supported_features` slice from
-/// [`octos_core::ui_protocol::UiProtocolCapabilities`] (or the
+/// [`octos_ui_protocol::ui_protocol::UiProtocolCapabilities`] (or the
 /// equivalent slice the TUI's `CapabilitySet` tracks).
 pub fn session_open_may_include_cwd<S: AsRef<str>>(supported_features: &[S]) -> bool {
     supported_features
@@ -200,7 +202,7 @@ pub fn effective_workspace_root_for_display<'a>(
     server_workspace_root.or(requested_cwd)
 }
 
-/// Scrub `cwd` from a [`octos_core::ui_protocol::SessionOpenParams`]
+/// Scrub `cwd` from a [`octos_ui_protocol::ui_protocol::SessionOpenParams`]
 /// when the negotiated capabilities do not advertise
 /// [`APPUI_FEATURE_SESSION_WORKSPACE_CWD_V1`]. Returns the params
 /// unchanged when the feature is present (or when `cwd` was already
@@ -208,9 +210,9 @@ pub fn effective_workspace_root_for_display<'a>(
 /// `session/open` so that compatible-but-old servers do not silently
 /// ignore the requested cwd.
 pub fn scrub_session_open_cwd_for_capabilities<S: AsRef<str>>(
-    mut params: octos_core::ui_protocol::SessionOpenParams,
+    mut params: octos_ui_protocol::ui_protocol::SessionOpenParams,
     supported_features: &[S],
-) -> octos_core::ui_protocol::SessionOpenParams {
+) -> octos_ui_protocol::ui_protocol::SessionOpenParams {
     if params.cwd.is_some() && !session_open_may_include_cwd(supported_features) {
         params.cwd = None;
     }
@@ -389,7 +391,7 @@ pub struct AgentListParams {
 pub struct AgentListResult {
     pub session_id: SessionKey,
     #[serde(default)]
-    pub agents: Vec<octos_core::ui_protocol::UiAgentRecord>,
+    pub agents: Vec<octos_ui_protocol::ui_protocol::UiAgentRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +403,7 @@ pub struct AgentStatusReadParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentStatusReadResult {
     pub session_id: SessionKey,
-    pub agent: octos_core::ui_protocol::UiAgentRecord,
+    pub agent: octos_ui_protocol::ui_protocol::UiAgentRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,7 +434,7 @@ pub struct AgentArtifactListResult {
     pub session_id: SessionKey,
     pub agent_id: String,
     #[serde(default)]
-    pub artifacts: Vec<octos_core::ui_protocol::UiAgentArtifact>,
+    pub artifacts: Vec<octos_ui_protocol::ui_protocol::UiAgentArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,7 +451,7 @@ pub struct AgentArtifactReadParams {
 pub struct AgentArtifactReadResult {
     pub session_id: SessionKey,
     pub agent_id: String,
-    pub artifact: octos_core::ui_protocol::UiAgentArtifact,
+    pub artifact: octos_ui_protocol::ui_protocol::UiAgentArtifact,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
@@ -467,7 +469,7 @@ pub struct AgentInterruptResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<octos_core::ui_protocol::UiAgentRecord>,
+    pub agent: Option<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
@@ -485,7 +487,7 @@ pub struct AgentCloseResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<octos_core::ui_protocol::UiAgentRecord>,
+    pub agent: Option<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
@@ -503,7 +505,7 @@ pub struct SessionGoalGetResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+    pub goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
 }
 
 /// Logical action a `/goal` subcommand performed. This is a TUI-side
@@ -559,7 +561,7 @@ pub struct SessionGoalSetResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+    pub goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_actor: Option<String>,
 }
@@ -624,7 +626,7 @@ pub struct LoopCreateParams {
 pub struct LoopCreateResult {
     pub session_id: SessionKey,
     #[serde(rename = "loop")]
-    pub loop_state: octos_core::ui_protocol::UiLoopRecord,
+    pub loop_state: octos_ui_protocol::ui_protocol::UiLoopRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -649,7 +651,7 @@ pub struct LoopListResult {
     #[serde(default)]
     pub profile_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_loop_records")]
-    pub loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+    pub loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
 }
 
 /// Decode `loops` one record at a time, dropping the ones that do not fit
@@ -669,7 +671,7 @@ pub struct LoopListResult {
 /// losing the list.
 fn deserialize_loop_records<'de, D>(
     deserializer: D,
-) -> Result<Vec<octos_core::ui_protocol::UiLoopRecord>, D::Error>
+) -> Result<Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -695,9 +697,9 @@ pub struct LoopMutationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
-    pub loop_state: Option<octos_core::ui_protocol::UiLoopRecord>,
+    pub loop_state: Option<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fire: Option<octos_core::ui_protocol::UiLoopFire>,
+    pub fire: Option<octos_ui_protocol::ui_protocol::UiLoopFire>,
 }
 
 /// Per-session autonomy mirror state. Populated by `agent/list`,
@@ -707,10 +709,10 @@ pub struct LoopMutationResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionAutonomyState {
     pub session_id: SessionKey,
-    pub agents: Vec<octos_core::ui_protocol::UiAgentRecord>,
+    pub agents: Vec<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     pub agent_outputs: Vec<AutonomyAgentOutputCache>,
     pub agent_artifacts: Vec<AutonomyAgentArtifactCache>,
-    pub goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+    pub goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
     pub goal_transition_actor: Option<String>,
     /// #1959 — highest goal-event `generation` applied for this session. The
     /// backend stamps every `SessionGoalUpdated`/`SessionGoalCleared` with a
@@ -720,10 +722,10 @@ pub struct SessionAutonomyState {
     /// resurrect the cleared chip. `0` (legacy / unstamped backend) always
     /// applies and never advances the watermark.
     pub last_goal_event_generation: u64,
-    pub loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+    pub loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     /// Latest model-authored plan/todo checklist (`plan/updated`). `None` until
     /// the agent calls `update_plan` this session.
-    pub plan: Option<octos_core::ui_protocol::UiPlanRecord>,
+    pub plan: Option<octos_ui_protocol::ui_protocol::UiPlanRecord>,
     /// Turn that authored the current `plan`, when known. The plan is per-turn
     /// working state, so it is cleared when this turn completes.
     pub plan_turn_id: Option<TurnId>,
@@ -799,7 +801,7 @@ pub struct AutonomyAgentOutputCache {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutonomyAgentArtifactCache {
     pub agent_id: String,
-    pub artifacts: Vec<octos_core::ui_protocol::UiAgentArtifact>,
+    pub artifacts: Vec<octos_ui_protocol::ui_protocol::UiAgentArtifact>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,10 +851,10 @@ where
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AppUiCommand {
-    OpenSession(octos_core::ui_protocol::SessionOpenParams),
+    OpenSession(octos_ui_protocol::ui_protocol::SessionOpenParams),
     SubmitPrompt(TurnStartParams),
     InterruptTurn(TurnInterruptParams),
-    RespondApproval(octos_core::ui_protocol::ApprovalRespondParams),
+    RespondApproval(octos_ui_protocol::ui_protocol::ApprovalRespondParams),
     RespondUserQuestion(UserQuestionRespondParams),
     ListApprovalScopes(ApprovalScopesListParams),
     GetDiffPreview(DiffPreviewGetParams),
@@ -888,7 +890,7 @@ pub enum AppUiCommand {
     StartReview(ReviewStartParams),
     ListConfigCapabilities(ConfigCapabilitiesListParams),
     ReadSessionStatus(SessionStatusReadParams),
-    SessionBtw(octos_core::ui_protocol::SessionBtwParams),
+    SessionBtw(octos_ui_protocol::ui_protocol::SessionBtwParams),
     CompactContext(SessionCompactParams),
     SetCompactionMode(SessionCompactModeParams),
     ListModels(ModelListParams),
@@ -913,6 +915,9 @@ pub enum AppUiCommand {
     AuthMe(AuthMeParams),
     AuthLogout(AuthLogoutParams),
     ProfileLocalCreate(ProfileLocalCreateParams),
+    ProfileList(ProfileListParams),
+    ProfileSetDefault(ProfileSetDefaultParams),
+    ProfileDelete(ProfileDeleteParams),
     ProfileLlmCatalog(ProfileLlmCatalogParams),
     ProfileLlmList(ProfileLlmListParams),
     ProfileLlmUpsert(ProfileLlmUpsertParams),
@@ -981,40 +986,44 @@ pub enum AppUiCommand {
 impl AppUiCommand {
     pub fn method(&self) -> &'static str {
         match self {
-            Self::OpenSession(_) => octos_core::ui_protocol::methods::SESSION_OPEN,
-            Self::SubmitPrompt(_) => octos_core::ui_protocol::methods::TURN_START,
-            Self::InterruptTurn(_) => octos_core::ui_protocol::methods::TURN_INTERRUPT,
-            Self::RespondApproval(_) => octos_core::ui_protocol::methods::APPROVAL_RESPOND,
-            Self::RespondUserQuestion(_) => octos_core::ui_protocol::methods::USER_QUESTION_RESPOND,
-            Self::ListApprovalScopes(_) => octos_core::ui_protocol::methods::APPROVAL_SCOPES_LIST,
-            Self::GetDiffPreview(_) => octos_core::ui_protocol::methods::DIFF_PREVIEW_GET,
-            Self::GetWorkspaceDiff { .. } => "diff/workspace/get",
-            Self::ListTasks(_) => octos_core::ui_protocol::methods::TASK_LIST,
-            Self::CancelTask(_) => octos_core::ui_protocol::methods::TASK_CANCEL,
-            Self::RestartTaskFromNode(_) => {
-                octos_core::ui_protocol::methods::TASK_RESTART_FROM_NODE
+            Self::OpenSession(_) => octos_ui_protocol::ui_protocol::methods::SESSION_OPEN,
+            Self::SubmitPrompt(_) => octos_ui_protocol::ui_protocol::methods::TURN_START,
+            Self::InterruptTurn(_) => octos_ui_protocol::ui_protocol::methods::TURN_INTERRUPT,
+            Self::RespondApproval(_) => octos_ui_protocol::ui_protocol::methods::APPROVAL_RESPOND,
+            Self::RespondUserQuestion(_) => {
+                octos_ui_protocol::ui_protocol::methods::USER_QUESTION_RESPOND
             }
-            Self::ReadTaskOutput(_) => octos_core::ui_protocol::methods::TASK_OUTPUT_READ,
+            Self::ListApprovalScopes(_) => {
+                octos_ui_protocol::ui_protocol::methods::APPROVAL_SCOPES_LIST
+            }
+            Self::GetDiffPreview(_) => octos_ui_protocol::ui_protocol::methods::DIFF_PREVIEW_GET,
+            Self::GetWorkspaceDiff { .. } => "diff/workspace/get",
+            Self::ListTasks(_) => octos_ui_protocol::ui_protocol::methods::TASK_LIST,
+            Self::CancelTask(_) => octos_ui_protocol::ui_protocol::methods::TASK_CANCEL,
+            Self::RestartTaskFromNode(_) => {
+                octos_ui_protocol::ui_protocol::methods::TASK_RESTART_FROM_NODE
+            }
+            Self::ReadTaskOutput(_) => octos_ui_protocol::ui_protocol::methods::TASK_OUTPUT_READ,
             Self::ReadTaskArtifact(_) => APPUI_METHOD_TASK_ARTIFACT_READ,
             Self::HydrateSession(_) => APPUI_METHOD_SESSION_HYDRATE,
-            Self::ListSessions(_) => octos_core::ui_protocol::methods::SESSION_LIST,
+            Self::ListSessions(_) => octos_ui_protocol::ui_protocol::methods::SESSION_LIST,
             Self::LaunchResolve(_) => APPUI_METHOD_LAUNCH_RESOLVE,
-            Self::SessionRollback(_) => octos_core::ui_protocol::methods::SESSION_ROLLBACK,
+            Self::SessionRollback(_) => octos_ui_protocol::ui_protocol::methods::SESSION_ROLLBACK,
             Self::GetThreadGraph(_) => APPUI_METHOD_THREAD_GRAPH_GET,
             Self::GetTurnState(_) => APPUI_METHOD_TURN_STATE_GET,
             Self::StartReview(_) => APPUI_METHOD_REVIEW_START,
             Self::ListConfigCapabilities(_) => APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
             Self::ReadSessionStatus(_) => APPUI_METHOD_SESSION_STATUS_READ,
-            Self::SessionBtw(_) => octos_core::ui_protocol::methods::SESSION_BTW,
+            Self::SessionBtw(_) => octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
             Self::CompactContext(_) => APPUI_METHOD_SESSION_COMPACT,
             Self::SetCompactionMode(_) => APPUI_METHOD_SESSION_COMPACT_MODE_SET,
             Self::ListModels(_) | Self::ProfileLlmList(_) => APPUI_METHOD_MODEL_LIST,
             Self::SelectModel(_) | Self::ProfileLlmSelect(_) => APPUI_METHOD_MODEL_SELECT,
             Self::ListPermissionProfiles(_) => {
-                octos_core::ui_protocol::methods::PERMISSION_PROFILE_LIST
+                octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_LIST
             }
             Self::SetPermissionProfile(_) => {
-                octos_core::ui_protocol::methods::PERMISSION_PROFILE_SET
+                octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_SET
             }
             Self::ListMcpStatus(_) => APPUI_METHOD_MCP_STATUS_LIST,
             Self::ListToolStatus(_) => APPUI_METHOD_TOOL_STATUS_LIST,
@@ -1034,6 +1043,11 @@ impl AppUiCommand {
             Self::AuthMe(_) => APPUI_METHOD_AUTH_ME,
             Self::AuthLogout(_) => APPUI_METHOD_AUTH_LOGOUT,
             Self::ProfileLocalCreate(_) => APPUI_METHOD_PROFILE_LOCAL_CREATE,
+            Self::ProfileList(_) => octos_ui_protocol::ui_protocol::methods::PROFILE_LIST,
+            Self::ProfileSetDefault(_) => {
+                octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT
+            }
+            Self::ProfileDelete(_) => octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE,
             Self::ProfileLlmCatalog(_) => APPUI_METHOD_PROFILE_LLM_CATALOG,
             Self::ProfileLlmUpsert(_) => APPUI_METHOD_PROFILE_LLM_UPSERT,
             Self::ProfileLlmDelete(_) => APPUI_METHOD_PROFILE_LLM_DELETE,
@@ -1492,7 +1506,7 @@ pub struct SessionUsageStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCursorStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<octos_core::ui_protocol::UiCursor>,
+    pub cursor: Option<octos_ui_protocol::ui_protocol::UiCursor>,
     #[serde(default)]
     pub healthy: bool,
     #[serde(default)]
@@ -1799,6 +1813,39 @@ impl ContextCacheDiagnostics {
             && self.last_cache_invalidation_reason.is_none()
             && self.semantic_head_id.is_none()
             && self.semantic_head_kind.is_none()
+    }
+
+    /// Build sanitized, length-bounded display diagnostics directly from the
+    /// typed `UiContextState` fields provided by `octos-ui-protocol`.
+    pub fn from_ui_context_state(
+        state: &octos_ui_protocol::ui_protocol::UiContextState,
+    ) -> Option<Self> {
+        fn sanitize_label(raw: Option<&str>) -> Option<String> {
+            const MAX_DIAGNOSTIC_CHARS: usize = 256;
+            let raw = raw?;
+            let sanitized = crate::sanitize::strip_terminal_controls(raw);
+            let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized.is_empty() {
+                return None;
+            }
+            let mut chars = normalized.chars();
+            let bounded: String = chars.by_ref().take(MAX_DIAGNOSTIC_CHARS).collect();
+            Some(if chars.next().is_some() {
+                format!("{bounded}…")
+            } else {
+                bounded
+            })
+        }
+
+        let diagnostics = Self {
+            cache_epoch_id: sanitize_label(state.cache_epoch_id.as_deref()),
+            last_cache_invalidation_reason: sanitize_label(
+                state.last_cache_invalidation_reason.as_deref(),
+            ),
+            semantic_head_id: sanitize_label(state.semantic_head_id.as_deref()),
+            semantic_head_kind: sanitize_label(state.semantic_head_kind.as_deref()),
+        };
+        (!diagnostics.is_empty()).then_some(diagnostics)
     }
 }
 
@@ -2374,7 +2421,7 @@ pub enum OnboardingAction {
     ResetWorkspace,
     /// M22-D: stage a permission-profile update to apply after the
     /// first session opens. `None` clears the staged choice.
-    StagePermissionProfile(Option<octos_core::ui_protocol::PermissionProfileUpdate>),
+    StagePermissionProfile(Option<octos_ui_protocol::ui_protocol::PermissionProfileUpdate>),
     /// M22-F: render the doctor report (pass/warn/fail/skip per
     /// onboarding category) in the status line and as an
     /// activity entry.
@@ -2638,7 +2685,7 @@ pub struct OnboardingWizardState {
     /// After `session/open` succeeds and `permission/profile/set`
     /// is supported, the store sends the staged update; the
     /// server's runtime policy stamp is the final authority.
-    pub staged_permission_profile: Option<octos_core::ui_protocol::PermissionProfileUpdate>,
+    pub staged_permission_profile: Option<octos_ui_protocol::ui_protocol::PermissionProfileUpdate>,
     /// M22-D: human-readable mismatch reason when the runtime
     /// policy stamp diverges from the staged permission profile
     /// (server clamped or rejected the user's choice). `None`
@@ -4861,7 +4908,7 @@ pub struct AppState {
     /// (gateway/profile) default. Only affects thinking-capable models.
     /// Preserved across `Snapshot` replays (see `apply_event`).
     pub session_reasoning_effort:
-        std::collections::HashMap<SessionKey, octos_core::ui_protocol::ReasoningEffortLevel>,
+        std::collections::HashMap<SessionKey, octos_ui_protocol::ui_protocol::ReasoningEffortLevel>,
     /// Per-session opt-in to render the committed `reasoning_content` as a
     /// capped "· reasoning" block in the transcript. Absent/false = the
     /// codex-style quiet default (spinner + inspector only). Toggled from the
@@ -6186,7 +6233,7 @@ impl ArtifactDetailState {
     pub fn open_agent_artifact(
         &mut self,
         agent_id: &str,
-        artifact: &octos_core::ui_protocol::UiAgentArtifact,
+        artifact: &octos_ui_protocol::ui_protocol::UiAgentArtifact,
         content: Option<String>,
     ) {
         self.active = true;
@@ -6201,7 +6248,7 @@ impl ArtifactDetailState {
     pub fn open_task_artifact(
         &mut self,
         task_id: &TaskId,
-        artifact: &octos_core::ui_protocol::TaskArtifactRecord,
+        artifact: &octos_ui_protocol::ui_protocol::TaskArtifactRecord,
         content: Option<String>,
     ) {
         self.active = true;
@@ -7469,7 +7516,7 @@ impl AppState {
     pub fn set_session_agents(
         &mut self,
         session_id: &SessionKey,
-        agents: Vec<octos_core::ui_protocol::UiAgentRecord>,
+        agents: Vec<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
         entry.agents = agents;
@@ -7485,7 +7532,7 @@ impl AppState {
     pub fn upsert_session_agent(
         &mut self,
         session_id: &SessionKey,
-        agent: octos_core::ui_protocol::UiAgentRecord,
+        agent: octos_ui_protocol::ui_protocol::UiAgentRecord,
     ) {
         // Agent Dock unread (#323): a LIVE transition into a terminal status
         // while the user is not viewing this agent marks it unseen — the
@@ -7577,7 +7624,7 @@ impl AppState {
     pub fn set_session_loops(
         &mut self,
         session_id: &SessionKey,
-        loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+        loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     ) -> usize {
         let entry = self.session_autonomy_mut(session_id);
         entry.loops = loops
@@ -7592,7 +7639,7 @@ impl AppState {
     pub fn upsert_session_loop(
         &mut self,
         session_id: &SessionKey,
-        loop_state: octos_core::ui_protocol::UiLoopRecord,
+        loop_state: octos_ui_protocol::ui_protocol::UiLoopRecord,
     ) {
         let entry = self.session_autonomy_mut(session_id);
         if loop_state.status == "deleted" {
@@ -7627,7 +7674,7 @@ impl AppState {
     pub fn set_session_goal(
         &mut self,
         session_id: &SessionKey,
-        goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+        goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
         transition_actor: Option<String>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
@@ -7682,7 +7729,7 @@ impl AppState {
     pub fn set_session_plan(
         &mut self,
         session_id: &SessionKey,
-        plan: Option<octos_core::ui_protocol::UiPlanRecord>,
+        plan: Option<octos_ui_protocol::ui_protocol::UiPlanRecord>,
         turn_id: Option<TurnId>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
@@ -7868,7 +7915,7 @@ impl AppState {
         &mut self,
         session_id: &SessionKey,
         agent_id: &str,
-        artifacts: Vec<octos_core::ui_protocol::UiAgentArtifact>,
+        artifacts: Vec<octos_ui_protocol::ui_protocol::UiAgentArtifact>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
         if let Some(pos) = entry
@@ -9535,7 +9582,7 @@ impl AppState {
 
     /// Sub-agents of the active session, in display order (stable by
     /// `agent_id`). Empty when there is no active session or it has none.
-    pub fn active_session_agents(&self) -> &[octos_core::ui_protocol::UiAgentRecord] {
+    pub fn active_session_agents(&self) -> &[octos_ui_protocol::ui_protocol::UiAgentRecord] {
         let Some(session) = self.active_session() else {
             return &[];
         };
@@ -9546,7 +9593,7 @@ impl AppState {
 
     /// Active-session loop roster for the `/loop` list menu — mirrors
     /// `active_session_agents` but for `UiLoopRecord`s.
-    pub fn active_session_loops(&self) -> &[octos_core::ui_protocol::UiLoopRecord] {
+    pub fn active_session_loops(&self) -> &[octos_ui_protocol::ui_protocol::UiLoopRecord] {
         let Some(session) = self.active_session() else {
             return &[];
         };
@@ -9651,7 +9698,7 @@ impl AppState {
     pub fn active_agent_record(
         &self,
         agent_id: &str,
-    ) -> Option<&octos_core::ui_protocol::UiAgentRecord> {
+    ) -> Option<&octos_ui_protocol::ui_protocol::UiAgentRecord> {
         self.active_session_agents()
             .iter()
             .find(|agent| agent.agent_id == agent_id)
@@ -11811,7 +11858,7 @@ mod tests {
         assert!(provider(false, Some("  ")).key_satisfied());
         assert!(!provider(false, Some("OPENAI_API_KEY")).key_satisfied());
     }
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         UiArtifactPaneItem, UiArtifactPaneSnapshot, UiGitHistoryItem, UiGitPaneSnapshot,
         UiGitStatusItem, UiWorkspacePaneEntry, UiWorkspacePaneSnapshot,
     };
@@ -12208,7 +12255,7 @@ mod tests {
     /// LATEST local open may remain, at the front, and the cap still holds.
     #[test]
     fn rapid_local_switches_queue_only_the_latest_session_open_first() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let open = |id: &str| {
             AppUiCommand::OpenSession(SessionOpenParams {
                 client_commands: None,
@@ -12219,6 +12266,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             })
         };
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
@@ -12229,6 +12277,7 @@ mod tests {
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }));
         }
         state.enqueue_local_session_open_front(open("local:b"));
@@ -12263,7 +12312,7 @@ mod tests {
 
     #[test]
     fn hydration_queue_overflow_never_evicts_a_session_open() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let session_id = SessionKey("local:switch".into());
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
         for _ in 0..15 {
@@ -12273,6 +12322,7 @@ mod tests {
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }));
         }
         state
@@ -12286,6 +12336,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }));
         assert_eq!(
             state.pending_autonomy_hydration.len(),
@@ -12335,7 +12386,7 @@ mod tests {
     /// open being evicted.
     #[test]
     fn hydration_queue_full_of_opens_drops_the_incoming_command_and_reports_it() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
         for index in 0..16 {
             state.enqueue_autonomy_hydration(AppUiCommand::OpenSession(SessionOpenParams {
@@ -12347,6 +12398,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }));
         }
         let dropped_session = SessionKey("local:dropped".into());
@@ -12355,6 +12407,8 @@ mod tests {
             session_id: dropped_session.clone(),
             after: None,
             include: Vec::new(),
+            session_ref: None,
+            message_cursor: None,
         });
         let method = dropped.method().to_string();
 
@@ -12378,7 +12432,7 @@ mod tests {
 
     #[test]
     fn local_session_open_eviction_clears_hydrate_in_flight() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
         for index in 0..16 {
             let session_id = SessionKey(format!("local:{index}"));
@@ -12387,6 +12441,8 @@ mod tests {
                 session_id,
                 after: None,
                 include: Vec::new(),
+                session_ref: None,
+                message_cursor: None,
             }));
         }
         state.enqueue_local_session_open_front(AppUiCommand::OpenSession(SessionOpenParams {
@@ -12398,6 +12454,7 @@ mod tests {
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         }));
         assert_eq!(state.pending_autonomy_hydration.len(), 16);
         assert!(
@@ -13351,6 +13408,7 @@ mod tests {
             cursor: None,
             limit: None,
             workspace_id: None,
+            work_mode: None,
         };
         let wire = serde_json::to_value(&params).expect("SessionListParams serializes");
         assert_eq!(wire, serde_json::json!({}));
@@ -13368,6 +13426,7 @@ mod tests {
             cursor: None,
             limit: None,
             workspace_id: None,
+            work_mode: None,
         };
         let wire = serde_json::to_value(&params).expect("SessionListParams serializes");
         assert_eq!(wire, serde_json::json!({ "cwd": "/tmp/project" }));

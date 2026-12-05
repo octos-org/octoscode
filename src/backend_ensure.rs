@@ -695,7 +695,7 @@ pub(crate) const REQUIRED_OCTOS_RELEASE: &str = "v2.1.0-rc.1";
 /// Test-only: its whole job is to be compared against Cargo.toml, so it would
 /// be dead weight in a real build.
 #[cfg(test)]
-pub(crate) const REQUIRED_OCTOS_CORE_REV: &str = "4f58167b4830db4c54f6c30e9484d52949ef4495";
+pub(crate) const REQUIRED_OCTOS_CORE_REV: &str = "fb963eb7bfa034e13597afb7e399249a859e2188";
 /// Env var overriding the octos release tag to install (fork / pinned build).
 const OCTOS_RELEASE_ENV: &str = "OCTOSCODE_OCTOS_RELEASE";
 /// The octos server-bundle asset name for THIS build's target platform, or

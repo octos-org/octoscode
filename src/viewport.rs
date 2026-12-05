@@ -365,8 +365,8 @@ mod tests {
     };
     use octos_core::Message;
     use octos_core::SessionKey;
-    use octos_core::app_ui::AppUiSession;
-    use octos_core::ui_protocol::TurnId;
+    use octos_ui_protocol::app_ui::AppUiSession;
+    use octos_ui_protocol::ui_protocol::TurnId;
 
     fn palette() -> Palette {
         Palette::for_theme(ThemeName::Slate)

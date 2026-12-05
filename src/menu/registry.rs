@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use octos_core::ui_protocol::methods;
+use octos_ui_protocol::ui_protocol::methods;
 
 use crate::menu::availability::{
     AvailabilityContext, AvailabilityStatus, CommandAvailability, SessionRequirement,
@@ -230,7 +230,7 @@ pub const APPUI_BTW_METHODS_ALL: &[&str] = &[methods::SESSION_BTW];
 /// `/rewind` is gated on the server advertising `session/rollback`; without it
 /// there is no way to drop the later turns, so the command hides.
 pub const APPUI_REWIND_MENU_METHODS_ANY: &[&str] =
-    &[octos_core::ui_protocol::methods::SESSION_ROLLBACK];
+    &[octos_ui_protocol::ui_protocol::methods::SESSION_ROLLBACK];
 
 /// M15-E (UPCR-2026-021) required capability feature for the
 /// combined `/agents` `/goal` `/loop` surface. Clients MUST gate
@@ -1101,7 +1101,7 @@ pub fn core_command_specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
-    use octos_core::ui_protocol::methods;
+    use octos_ui_protocol::ui_protocol::methods;
 
     use super::*;
     use crate::menu::availability::{
