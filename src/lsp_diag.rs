@@ -33,11 +33,17 @@ pub struct WorkspaceDiagnostics {
     pub errors: usize,
     pub warnings: usize,
     pub items: Vec<DiagnosticEntry>,
+    /// Non-empty when the underlying diagnostic tool failed to spawn or exited
+    /// non-zero without emitting parseable diagnostics.
+    pub scan_error: Option<String>,
     pub scanned_at: Instant,
 }
 
 impl WorkspaceDiagnostics {
     pub fn badge(&self) -> Option<String> {
+        if self.scan_error.is_some() {
+            return Some("diag: ERR".into());
+        }
         if self.errors == 0 && self.warnings == 0 {
             return None;
         }
@@ -59,41 +65,28 @@ pub fn spawn_diagnostics_scan(root: std::path::PathBuf) -> Receiver<WorkspaceDia
 
 /// Synchronously probe the workspace toolchain and collect compiler/linter diagnostics.
 pub fn scan_workspace_diagnostics(root: &Path) -> WorkspaceDiagnostics {
-    if root.join("Cargo.toml").is_file()
-        && let Ok(out) = Command::new("cargo")
+    if root.join("Cargo.toml").is_file() {
+        let out = Command::new("cargo")
             .args(["check", "--message-format=json", "--quiet"])
             .current_dir(root)
-            .output()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let items = parse_cargo_json_diagnostics(&stdout);
-        return build_summary("cargo check", items);
+            .output();
+        return finalize_tool_output("cargo check", out, parse_cargo_json_diagnostics, false);
     }
 
-    if root.join("tsconfig.json").is_file()
-        && let Ok(out) = Command::new("npx")
+    if root.join("tsconfig.json").is_file() {
+        let out = Command::new("npx")
             .args(["--no-install", "tsc", "--noEmit", "--pretty", "false"])
             .current_dir(root)
-            .output()
-    {
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let items = parse_tsc_diagnostics(&combined);
-        return build_summary("tsc --noEmit", items);
+            .output();
+        return finalize_tool_output("tsc --noEmit", out, parse_tsc_diagnostics, true);
     }
 
-    if (root.join("pyproject.toml").is_file() || root.join("ruff.toml").is_file())
-        && let Ok(out) = Command::new("ruff")
+    if root.join("pyproject.toml").is_file() || root.join("ruff.toml").is_file() {
+        let out = Command::new("ruff")
             .args(["check", "--output-format=json", "."])
             .current_dir(root)
-            .output()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let items = parse_ruff_json_diagnostics(&stdout);
-        return build_summary("ruff check", items);
+            .output();
+        return finalize_tool_output("ruff check", out, parse_ruff_json_diagnostics, false);
     }
 
     WorkspaceDiagnostics {
@@ -101,11 +94,57 @@ pub fn scan_workspace_diagnostics(root: &Path) -> WorkspaceDiagnostics {
         errors: 0,
         warnings: 0,
         items: Vec::new(),
+        scan_error: None,
         scanned_at: Instant::now(),
     }
 }
 
-fn build_summary(tool: &str, items: Vec<DiagnosticEntry>) -> WorkspaceDiagnostics {
+fn finalize_tool_output(
+    tool: &str,
+    output: std::io::Result<std::process::Output>,
+    parse: fn(&str) -> Vec<DiagnosticEntry>,
+    combine_stderr: bool,
+) -> WorkspaceDiagnostics {
+    match output {
+        Err(err) => WorkspaceDiagnostics {
+            tool: tool.into(),
+            errors: 0,
+            warnings: 0,
+            items: Vec::new(),
+            scan_error: Some(format!("failed to launch `{tool}`: {err}")),
+            scanned_at: Instant::now(),
+        },
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let items = if combine_stderr {
+                let combined = format!("{stdout}\n{stderr}");
+                parse(&combined)
+            } else {
+                parse(&stdout)
+            };
+            let scan_error = if !out.status.success() && items.is_empty() {
+                let detail = stderr
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .or_else(|| stdout.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("exited with status {}", out.status));
+                Some(detail)
+            } else {
+                None
+            };
+            build_summary(tool, items, scan_error)
+        }
+    }
+}
+
+fn build_summary(
+    tool: &str,
+    items: Vec<DiagnosticEntry>,
+    scan_error: Option<String>,
+) -> WorkspaceDiagnostics {
     let errors = items
         .iter()
         .filter(|i| i.severity == DiagnosticSeverity::Error)
@@ -119,6 +158,7 @@ fn build_summary(tool: &str, items: Vec<DiagnosticEntry>) -> WorkspaceDiagnostic
         errors,
         warnings,
         items,
+        scan_error,
         scanned_at: Instant::now(),
     }
 }
@@ -333,5 +373,44 @@ mod tests {
         assert!(body.contains("cargo test --workspace"));
         assert!(scaffold_agents_md(dir.path(), false).is_err());
         assert!(scaffold_agents_md(dir.path(), true).is_ok());
+    }
+
+    #[test]
+    fn failed_tool_invocation_surfaces_scan_error_instead_of_clean_zero() {
+        let missing = finalize_tool_output(
+            "cargo check",
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cargo not installed",
+            )),
+            parse_cargo_json_diagnostics,
+            false,
+        );
+        assert!(missing.scan_error.is_some());
+        assert_eq!(missing.badge().as_deref(), Some("diag: ERR"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let failed_exit = finalize_tool_output(
+                "cargo check",
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(101 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"error: failed to parse manifest at Cargo.toml\n".to_vec(),
+                }),
+                parse_cargo_json_diagnostics,
+                false,
+            );
+            assert!(
+                failed_exit
+                    .scan_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("failed to parse manifest")),
+                "expected stderr summary in scan_error, got {:?}",
+                failed_exit.scan_error
+            );
+            assert_eq!(failed_exit.badge().as_deref(), Some("diag: ERR"));
+        }
     }
 }

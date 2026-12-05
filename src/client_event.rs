@@ -3,8 +3,8 @@ use octos_ui_protocol::{
     app_ui::AppUiEvent,
     ui_protocol::{
         PermissionProfileSelection, ProfileDeleteResult, ProfileListResult,
-        ProfileSetDefaultResult, SessionHydrateResult, SessionListResult, SessionRollbackResult,
-        TaskArtifactReadResult, ThreadGraphGetResult, TurnStateGetResult,
+        ProfileSetDefaultResult, SessionForkResult, SessionHydrateResult, SessionListResult,
+        SessionRollbackResult, TaskArtifactReadResult, ThreadGraphGetResult, TurnStateGetResult,
     },
 };
 
@@ -54,6 +54,7 @@ pub enum ClientEvent {
     /// Result of a `session/list` request, used to populate the `/resume`
     /// session picker.
     SessionList(SessionListResult),
+    SessionFork(SessionForkResult),
     /// Result of a `launch/resolve` request: the per-project launch decision
     /// that drives whether the client resumes the folder's brain, prompts to
     /// activate the space, offers a cross-profile switch, or opens onboarding

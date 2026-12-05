@@ -258,6 +258,11 @@ pub fn run(cli: Cli) -> Result<()> {
     // the prompt simply fires once the same way (implementation choice —
     // documented in the ACK).
     store.state.startup_prompt_pending = cli.prompt.clone();
+    store.state.launch_cwd = cli.cwd.clone();
+    store.state.startup_model_override =
+        cli.model.clone().map(|model| (model, cli.provider.clone()));
+    store.state.startup_continue_last = cli.continue_last && cli.session.is_none();
+    store.state.startup_fork_session = cli.fork_session;
     // Seed cross-session command history from disk (best-effort) so Up/Down
     // recall works from the first keystroke; preserved across snapshot replays
     // by `Store::apply_event`.
@@ -338,6 +343,21 @@ pub fn run(cli: Cli) -> Result<()> {
     if drain_initial_startup_events(backend.as_mut(), &mut store)? {
         dirty = true;
     }
+    if store.state.startup_continue_last {
+        let cwd = store
+            .effective_workspace_root()
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = backend.send(AppUiCommand::ListSessions(
+            octos_ui_protocol::ui_protocol::SessionListParams {
+                cwd,
+                profile_id: cli.profile_id.clone(),
+                workspace_id: None,
+                cursor: None,
+                limit: Some(25),
+                work_mode: None,
+            },
+        ));
+    }
     let mut last_animation = Instant::now();
     let mut was_turn_active = store.state.run_state.is_active();
     let mut had_pending_decision = app::active_session_has_pending_decision(&store.state);
@@ -346,8 +366,10 @@ pub fn run(cli: Cli) -> Result<()> {
     let mut diagnostics_rx: Option<
         std::sync::mpsc::Receiver<crate::lsp_diag::WorkspaceDiagnostics>,
     > = None;
-    let project_label = std::env::current_dir()
-        .ok()
+    let project_label = cli
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "workspace".to_string());
 
@@ -476,17 +498,21 @@ pub fn run(cli: Cli) -> Result<()> {
         // Non-blocking background workspace diagnostics scanner (`/diagnostics`).
         if store.state.pending_diagnostics_scan {
             store.state.pending_diagnostics_scan = false;
-            if let Ok(cwd) = std::env::current_dir() {
+            if let Some(cwd) = store.effective_workspace_root() {
                 diagnostics_rx = Some(crate::lsp_diag::spawn_diagnostics_scan(cwd));
             }
         }
         if let Some(ref rx) = diagnostics_rx
             && let Ok(diag) = rx.try_recv()
         {
-            store.state.status = format!(
-                "Diagnostics ({}): {} errors, {} warnings",
-                diag.tool, diag.errors, diag.warnings
-            );
+            store.state.status = if let Some(ref err) = diag.scan_error {
+                format!("Diagnostics ({}) failed: {err}", diag.tool)
+            } else {
+                format!(
+                    "Diagnostics ({}): {} errors, {} warnings",
+                    diag.tool, diag.errors, diag.warnings
+                )
+            };
             store.state.workspace_diagnostics = Some(diag);
             diagnostics_rx = None;
             dirty = true;
@@ -10153,6 +10179,7 @@ done
             errors: 2,
             warnings: 1,
             items: vec![],
+            scan_error: None,
             scanned_at: Instant::now(),
         });
         let backend = ratatui::backend::TestBackend::new(140, 24);
@@ -10188,7 +10215,13 @@ done
             "expected SessionFork, got {fork_cmd:?}"
         );
 
-        store.state.snapshot_redo_stack.push("snap-42".into());
+        let active_sid = store.active_session().unwrap().id.clone();
+        store
+            .state
+            .snapshot_redo_by_session
+            .entry(active_sid)
+            .or_default()
+            .push("snap-42".into());
         store.state.set_composer_text("/redo");
         let redo_cmd = store.compose_command();
         assert!(
@@ -10202,5 +10235,190 @@ done
         store.state.set_composer_text("/diagnostics");
         let _ = store.compose_command();
         assert!(store.state.pending_diagnostics_scan);
+    }
+
+    #[test]
+    fn m4_codex_remediation_redo_pre_restore_per_session_failure_preservation_and_fork_decode() {
+        let mut backend = crate::transport::MockAppUiBackend::default();
+        let snapshot = backend.bootstrap().unwrap();
+        let mut store = Store::from_snapshot(snapshot);
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        let session_a = store.active_session().unwrap().id.clone();
+        let session_b = store.state.sessions[1].id.clone();
+        assert_ne!(session_a, session_b);
+
+        // Simulate initial snapshot list on session A.
+        store.state.snapshots_state = Some(crate::model::SnapshotListResult {
+            session_id: Some(session_a.clone()),
+            enabled: true,
+            available: true,
+            snapshots: vec![crate::model::SnapshotInfoView {
+                id: "snap-old".into(),
+                label: "pre-turn".into(),
+                timestamp_unix: 100,
+            }],
+            restored: None,
+        });
+
+        // User triggers undo via menu action -> pending restore recorded, redo stack still empty!
+        let _ = store.dispatch_menu_action(crate::menu::MenuAction::SendAppUi(Box::new(
+            AppUiCommand::SnapshotRestore(crate::model::SnapshotRestoreParams {
+                session_id: session_a.clone(),
+                snapshot_id: "snap-old".into(),
+            }),
+        )));
+        assert!(
+            store
+                .state
+                .snapshot_redo_by_session
+                .get(&session_a)
+                .is_none_or(|v| v.is_empty()),
+            "redo entry must NOT be recorded before server confirms restore with pre-restore snapshot"
+        );
+
+        // Server responds with restored="snap-old" and new "pre-restore" snapshot -> captured as redo target!
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::SnapshotList(
+            crate::client_event::SnapshotListClientEvent {
+                message: "Restored snap-old".into(),
+                result: crate::model::SnapshotListResult {
+                    session_id: Some(session_a.clone()),
+                    enabled: true,
+                    available: true,
+                    snapshots: vec![
+                        crate::model::SnapshotInfoView {
+                            id: "snap-pre-restore-1".into(),
+                            label: "pre-restore".into(),
+                            timestamp_unix: 200,
+                        },
+                        crate::model::SnapshotInfoView {
+                            id: "snap-old".into(),
+                            label: "pre-turn".into(),
+                            timestamp_unix: 100,
+                        },
+                    ],
+                    restored: Some("snap-old".into()),
+                },
+            },
+        ));
+        assert_eq!(
+            store.state.snapshot_redo_by_session.get(&session_a),
+            Some(&vec!["snap-pre-restore-1".to_string()])
+        );
+
+        // Switching to session B must NOT expose session A's redo entry!
+        store.switch_selected_session_locally(1);
+        store.state.set_composer_text("/redo");
+        assert!(
+            store.compose_command().is_none(),
+            "session B must not redo session A's snapshot"
+        );
+
+        // Switch back to session A -> /redo dispatches restore WITHOUT popping prematurely!
+        store.switch_selected_session_locally(0);
+        store.state.set_composer_text("/redo");
+        let redo_cmd = store.compose_command();
+        assert!(matches!(
+            redo_cmd,
+            Some(AppUiCommand::SnapshotRestore(ref p))
+                if p.session_id == session_a && p.snapshot_id == "snap-pre-restore-1"
+        ));
+        assert_eq!(
+            store.state.snapshot_redo_by_session.get(&session_a),
+            Some(&vec!["snap-pre-restore-1".to_string()]),
+            "redo entry must stay intact while restore is in flight"
+        );
+
+        // Server rejects restore (e.g. turn running / files edited) -> redo entry preserved!
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::RpcError(
+            crate::client_event::RpcErrorClientEvent {
+                code: "invalid_params".into(),
+                message: "cannot restore while turn is running".into(),
+                method: crate::model::APPUI_METHOD_SNAPSHOT_RESTORE.into(),
+                request_id: Some("req-1".into()),
+                session_id: None,
+            },
+        ));
+        assert_eq!(
+            store.state.snapshot_redo_by_session.get(&session_a),
+            Some(&vec!["snap-pre-restore-1".to_string()]),
+            "failed redo must preserve redo entry for retry"
+        );
+
+        // Retry /redo and confirm restore succeeds -> NOW redo entry is popped!
+        store.state.set_composer_text("/redo");
+        let _ = store.compose_command();
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::SnapshotList(
+            crate::client_event::SnapshotListClientEvent {
+                message: "Restored snap-pre-restore-1".into(),
+                result: crate::model::SnapshotListResult {
+                    session_id: Some(session_a.clone()),
+                    enabled: true,
+                    available: true,
+                    snapshots: vec![],
+                    restored: Some("snap-pre-restore-1".into()),
+                },
+            },
+        ));
+        assert!(
+            store
+                .state
+                .snapshot_redo_by_session
+                .get(&session_a)
+                .is_none_or(|v| v.is_empty()),
+            "confirmed redo restore must pop redo entry"
+        );
+
+        // ClientEvent::SessionFork must emit OpenSession for the newly forked branch.
+        let forked_id = octos_core::SessionKey::new("local", "forked-branch");
+        let open_cmd = store.apply_client_event(crate::client_event::ClientEvent::SessionFork(
+            octos_ui_protocol::ui_protocol::SessionForkResult {
+                new_session_id: forked_id.clone(),
+                parent_session_id: session_a.clone(),
+                copied_messages: 3,
+            },
+        ));
+        assert!(matches!(
+            open_cmd,
+            Some(AppUiCommand::OpenSession(ref p)) if p.session_id == forked_id
+        ));
+
+        // CodingMode prefix MUST apply before queue_only (Tab) staging while a turn is active.
+        store.state.coding_mode = crate::model::CodingMode::Plan;
+        store.state.set_run_state_in_progress();
+        store.state.set_composer_text("refactor parser");
+        assert!(store.queue_composer_command().is_none());
+        assert!(
+            store
+                .state
+                .pending_messages
+                .last()
+                .is_some_and(|m| m.contains("[PLAN MODE") && m.contains("refactor parser")),
+            "Tab-staged prompt in Plan mode must preserve read-only Plan prefix"
+        );
+
+        // `--cwd` (`launch_cwd`) must be used by /init and custom command resolution.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        let cmd_dir = dir.path().join(".octos/commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(cmd_dir.join("ping.md"), "Run ping on $ARGUMENTS").unwrap();
+        store.state.workspace.root.clear();
+        store.state.launch_cwd = Some(dir.path().to_path_buf());
+        store.state.coding_mode = crate::model::CodingMode::Build;
+        store.state.run_state = crate::model::SessionRunState::Idle;
+
+        store.state.set_composer_text("/init");
+        let _ = store.compose_command();
+        assert!(
+            dir.path().join("AGENTS.md").is_file(),
+            "/init must write AGENTS.md into launch_cwd, not process cwd"
+        );
+
+        store.state.set_composer_text("/ping target-module");
+        let custom_cmd = store.compose_command();
+        assert!(
+            matches!(custom_cmd, Some(AppUiCommand::SubmitPrompt(_))),
+            "custom command in launch_cwd/.octos/commands must resolve and submit"
+        );
     }
 }

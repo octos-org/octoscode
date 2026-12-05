@@ -547,15 +547,15 @@ impl Store {
             // it (an answering one stays; its result may still land).
             self.state.clear_settled_btw_aside(&session_id);
         }
-        if queue_only && self.turn_in_progress() {
-            self.state.pending_messages.push(prompt);
-            self.state.status = t!("status.message_staged").into_owned();
-            return None;
-        }
         let effective_prompt = match self.state.coding_mode.prompt_prefix() {
             Some(prefix) => format!("{prefix}{prompt}"),
             None => prompt,
         };
+        if queue_only && self.turn_in_progress() {
+            self.state.pending_messages.push(effective_prompt);
+            self.state.status = t!("status.message_staged").into_owned();
+            return None;
+        }
         self.queue_or_start_prompt_turn(
             effective_prompt,
             t!("status.queued_turn_start").into_owned(),
@@ -670,20 +670,12 @@ impl Store {
     /// else the workspace pane root, else the process cwd. Remote workspaces
     /// whose roots don't exist locally fall through to the local cwd — v1 of
     /// the picker is a client-local feature by design (no protocol traffic).
+    pub fn effective_workspace_root(&self) -> Option<std::path::PathBuf> {
+        self.state.effective_workspace_root()
+    }
+
     fn file_picker_scan_root(&self) -> Option<std::path::PathBuf> {
-        self.state
-            .active_session()
-            .and_then(|session| self.state.runtime_status_for(&session.id))
-            .and_then(|status| status.workspace_root.as_deref().or(status.cwd.as_deref()))
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_dir())
-            .or_else(|| {
-                let root = self.state.workspace.root.as_str();
-                (!root.is_empty())
-                    .then(|| std::path::PathBuf::from(root))
-                    .filter(|path| path.is_dir())
-            })
-            .or_else(|| std::env::current_dir().ok())
+        self.effective_workspace_root()
     }
 
     /// True when a turn is running on the active session, whether or not it has
@@ -982,7 +974,7 @@ impl Store {
                 SlashDispatchOutcome::Rejected
             }
             CommandResolution::Unknown { invocation } => {
-                if let Ok(cwd) = std::env::current_dir()
+                if let Some(cwd) = self.effective_workspace_root()
                     && let Some(custom) =
                         crate::custom_commands::find_custom_command(&cwd, invocation.name)
                 {
@@ -1095,10 +1087,28 @@ impl Store {
             self.state.status = "No active session to redo snapshot.".into();
             return SlashDispatchOutcome::Rejected;
         };
-        let Some(snapshot_id) = self.state.snapshot_redo_stack.pop() else {
+        let Some(snapshot_id) = self
+            .state
+            .snapshot_redo_by_session
+            .get(&session_id)
+            .and_then(|stack| stack.last())
+            .cloned()
+        else {
             self.state.status = "Nothing to redo (run /undo first).".into();
             return SlashDispatchOutcome::Rejected;
         };
+        let previous_snapshot_ids = self
+            .state
+            .snapshots_state
+            .as_ref()
+            .map(|s| s.snapshots.iter().map(|row| row.id.clone()).collect())
+            .unwrap_or_default();
+        self.state.pending_snapshot_restore = Some(crate::model::PendingSnapshotRestore {
+            session_id: session_id.clone(),
+            target_snapshot_id: snapshot_id.clone(),
+            is_redo: true,
+            previous_snapshot_ids,
+        });
         self.state.status = format!("Redoing workspace to snapshot {snapshot_id}…");
         SlashDispatchOutcome::accepted(Some(AppUiCommand::SnapshotRestore(
             crate::model::SnapshotRestoreParams {
@@ -1142,10 +1152,15 @@ impl Store {
     fn dispatch_diagnostics_slash(&mut self) -> SlashDispatchOutcome {
         self.state.pending_diagnostics_scan = true;
         if let Some(ref diag) = self.state.workspace_diagnostics {
-            self.state.status = format!(
-                "Refreshing diagnostics (last {}: {} errors, {} warnings)…",
-                diag.tool, diag.errors, diag.warnings
-            );
+            if let Some(ref err) = diag.scan_error {
+                self.state.status =
+                    format!("Refreshing diagnostics (last {} failed: {err})…", diag.tool);
+            } else {
+                self.state.status = format!(
+                    "Refreshing diagnostics (last {}: {} errors, {} warnings)…",
+                    diag.tool, diag.errors, diag.warnings
+                );
+            }
         } else {
             self.state.status = "Scanning workspace toolchain diagnostics…".into();
         }
@@ -1156,8 +1171,8 @@ impl Store {
         let force = args
             .split_whitespace()
             .any(|tok| tok == "--force" || tok == "-f");
-        let Ok(cwd) = std::env::current_dir() else {
-            self.state.status = "Cannot resolve current working directory for /init.".into();
+        let Some(cwd) = self.effective_workspace_root() else {
+            self.state.status = "Cannot resolve workspace directory for /init.".into();
             return SlashDispatchOutcome::Rejected;
         };
         match crate::lsp_diag::scaffold_agents_md(&cwd, force) {
@@ -1198,7 +1213,7 @@ impl Store {
     fn dispatch_extensibility_inspect_slash(&mut self, kind: &str) -> SlashDispatchOutcome {
         let mut found = Vec::new();
         let mut roots = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
+        if let Some(cwd) = self.effective_workspace_root() {
             roots.push(cwd.join(".octos").join(kind));
         }
         if let Some(home) = std::env::var_os("HOME")
@@ -6591,7 +6606,7 @@ impl Store {
         .then(|| AppUiCommand::ProfileLlmCatalog(ProfileLlmCatalogParams::default()))
     }
 
-    fn dispatch_menu_action(&mut self, action: MenuAction) -> Option<AppUiCommand> {
+    pub(crate) fn dispatch_menu_action(&mut self, action: MenuAction) -> Option<AppUiCommand> {
         match action {
             MenuAction::OpenMenu(id) => {
                 let fetch = self.auto_fetch_for_menu(&id);
@@ -6627,16 +6642,20 @@ impl Store {
                 self.dispatch_local_action(action, None).into_command()
             }
             MenuAction::SendAppUi(mut command) => {
-                if let AppUiCommand::SnapshotRestore(ref restore_params) = *command
-                    && let Some(latest_id) = self
+                if let AppUiCommand::SnapshotRestore(ref restore_params) = *command {
+                    let previous_snapshot_ids = self
                         .state
                         .snapshots_state
                         .as_ref()
-                        .and_then(|s| s.snapshots.first())
-                        .map(|s| s.id.clone())
-                    && latest_id != restore_params.snapshot_id
-                {
-                    self.state.snapshot_redo_stack.push(latest_id);
+                        .map(|s| s.snapshots.iter().map(|row| row.id.clone()).collect())
+                        .unwrap_or_default();
+                    self.state.pending_snapshot_restore =
+                        Some(crate::model::PendingSnapshotRestore {
+                            session_id: restore_params.session_id.clone(),
+                            target_snapshot_id: restore_params.snapshot_id.clone(),
+                            is_redo: false,
+                            previous_snapshot_ids,
+                        });
                 }
                 // A select without an explicit session targets the ACTIVE
                 // session: stamp it on the request itself so the transport's
@@ -6801,6 +6820,11 @@ impl Store {
             });
         let cwd = runtime_status
             .and_then(|status| status.workspace_root.as_deref().or(status.cwd.as_deref()))
+            .or_else(|| {
+                let root = self.state.workspace.root.as_str();
+                (!root.is_empty()).then_some(root)
+            })
+            .or_else(|| self.state.launch_cwd.as_deref().and_then(|p| p.to_str()))
             .or(Some(self.state.workspace.root.as_str()));
         MenuAppSnapshot {
             status: Some(self.state.status.as_str()),
@@ -8561,6 +8585,12 @@ impl Store {
             self.refresh_active_menu_if_open();
             return None;
         }
+        if matches!(
+            attributed_method,
+            Some(crate::model::APPUI_METHOD_SNAPSHOT_RESTORE)
+        ) {
+            self.state.pending_snapshot_restore = None;
+        }
         let error = AppUiError { code, message };
         match AppUiEvent::Error(error) {
             AppUiEvent::Error(error) => {
@@ -9124,9 +9154,10 @@ impl Store {
                 None
             }
             ClientEvent::ModelSelect(event) => {
+                let target_session = event.result.session_id.clone();
                 self.apply_model_select_event(event);
                 self.refresh_active_menu_if_open();
-                None
+                self.take_startup_prompt_command(&target_session)
             }
             ClientEvent::McpStatus(event) => {
                 self.apply_mcp_status_event(event);
@@ -9198,7 +9229,58 @@ impl Store {
             ClientEvent::SessionList(result) => {
                 self.apply_session_list_result(result);
                 self.refresh_active_menu_if_open();
+                if self.state.startup_continue_last {
+                    self.state.startup_continue_last = false;
+                    if let Some(latest) = self.state.resume_sessions.first().cloned() {
+                        let cwd = self
+                            .effective_workspace_root()
+                            .map(|p| p.to_string_lossy().into_owned());
+                        let profile_id = self.state.onboarding.launch_profile_id.clone();
+                        self.state.status =
+                            format!("Continuing most recent session {}…", latest.id);
+                        return Some(AppUiCommand::OpenSession(
+                            octos_ui_protocol::ui_protocol::SessionOpenParams {
+                                client_commands: None,
+                                session_id: octos_core::SessionKey(latest.id),
+                                topic: None,
+                                profile_id,
+                                cwd,
+                                sandbox: None,
+                                after: None,
+                                session_ref: None,
+                                work_mode: None,
+                            },
+                        ));
+                    }
+                }
                 None
+            }
+            ClientEvent::SessionFork(result) => {
+                let profile_id = self
+                    .active_session()
+                    .and_then(|s| s.profile_id.clone())
+                    .or_else(|| self.state.onboarding.launch_profile_id.clone());
+                let cwd = self
+                    .effective_workspace_root()
+                    .map(|p| p.to_string_lossy().into_owned());
+                self.state.status = format!(
+                    "Forked session into {} ({} messages copied); opening branch…",
+                    result.new_session_id, result.copied_messages
+                );
+                self.refresh_active_menu_if_open();
+                Some(AppUiCommand::OpenSession(
+                    octos_ui_protocol::ui_protocol::SessionOpenParams {
+                        client_commands: None,
+                        session_id: result.new_session_id,
+                        topic: None,
+                        profile_id,
+                        cwd,
+                        sandbox: None,
+                        after: None,
+                        session_ref: None,
+                        work_mode: None,
+                    },
+                ))
             }
             ClientEvent::SessionRollback(result) => {
                 self.apply_session_rollback_result(result);
@@ -9337,6 +9419,55 @@ impl Store {
                 None
             }
             ClientEvent::SnapshotList(event) => {
+                if let Some(restored_id) = event.result.restored.as_deref() {
+                    let pending = self.state.pending_snapshot_restore.take();
+                    let target_session = event
+                        .result
+                        .session_id
+                        .clone()
+                        .or_else(|| pending.as_ref().map(|p| p.session_id.clone()))
+                        .or_else(|| self.active_session().map(|s| s.id.clone()));
+                    if let Some(sid) = target_session {
+                        if pending.as_ref().is_some_and(|p| p.is_redo) {
+                            if let Some(stack) = self.state.snapshot_redo_by_session.get_mut(&sid)
+                                && stack.last().map(String::as_str) == Some(restored_id)
+                            {
+                                stack.pop();
+                            }
+                        } else {
+                            let prev_ids = pending
+                                .as_ref()
+                                .map(|p| p.previous_snapshot_ids.as_slice())
+                                .unwrap_or(&[]);
+                            let pre_restore_id = event
+                                .result
+                                .snapshots
+                                .iter()
+                                .find(|row| {
+                                    row.label == "pre-restore"
+                                        && row.id != restored_id
+                                        && !prev_ids.iter().any(|prev| prev == &row.id)
+                                })
+                                .or_else(|| {
+                                    event.result.snapshots.iter().find(|row| {
+                                        row.label == "pre-restore" && row.id != restored_id
+                                    })
+                                })
+                                .map(|row| row.id.clone());
+                            if let Some(redo_id) = pre_restore_id {
+                                let stack =
+                                    self.state.snapshot_redo_by_session.entry(sid).or_default();
+                                if stack.last().map(String::as_str) != Some(redo_id.as_str()) {
+                                    stack.push(redo_id);
+                                    if stack.len() > 64 {
+                                        let drop_n = stack.len() - 64;
+                                        stack.drain(0..drop_n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.state.snapshots_state = Some(event.result);
                 self.state.status = event.message;
                 self.refresh_active_menu_if_open();
@@ -11494,6 +11625,33 @@ impl Store {
         // replay drives a fresh hydrate, which lands here again) until
         // dispatch; once emitted the arm clears and `startup_prompt_dispatched`
         // latches, so a post-dispatch reconnect's re-hydrate never re-sends.
+        if self.state.startup_fork_session && !self.state.readonly {
+            self.state.startup_fork_session = false;
+            let short = TurnId::new().0.to_string();
+            let fork_cmd =
+                AppUiCommand::SessionFork(octos_ui_protocol::ui_protocol::SessionForkParams {
+                    session_id: session_id.clone(),
+                    new_chat_id: format!("fork-{}", &short[..8.min(short.len())]),
+                    copy_messages: None,
+                });
+            return drain.or(Some(fork_cmd));
+        }
+        if let Some((model, provider)) = self.state.startup_model_override.take() {
+            let select_cmd = AppUiCommand::SelectModel(crate::model::ModelSelectParams {
+                session_id: session_id.clone(),
+                model,
+                provider,
+                route: None,
+            });
+            return drain.or(Some(select_cmd));
+        }
+        if let Some(prompt_command) = self.take_startup_prompt_command(&session_id) {
+            drain = drain.or(Some(prompt_command));
+        }
+        drain
+    }
+
+    fn take_startup_prompt_command(&mut self, session_id: &SessionKey) -> Option<AppUiCommand> {
         if self.state.startup_prompt_pending.is_some()
             && !self.state.startup_prompt_dispatched
             && !self.state.readonly
@@ -11505,7 +11663,7 @@ impl Store {
                 .expect("checked is_some");
             self.state.startup_prompt_dispatched = true;
             let turn_id = TurnId::new();
-            let prompt_command = AppUiCommand::SubmitPrompt(TurnStartParams {
+            return Some(AppUiCommand::SubmitPrompt(TurnStartParams {
                 origin: None,
                 tool_context: None,
                 session_id: session_id.clone(),
@@ -11516,10 +11674,9 @@ impl Store {
                 rewrite_for: None,
                 reasoning_effort: None,
                 live_video: false,
-            });
-            drain = drain.or(Some(prompt_command));
+            }));
         }
-        drain
+        None
     }
 
     /// Apply one hydrate-replayed tool envelope (#1515) quietly: transcript

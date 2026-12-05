@@ -15,13 +15,13 @@ use octos_ui_protocol::ui_protocol::{
     ApprovalSandboxEscalationEndpoint, ApprovalScopesListResult, ApprovalTypedDetails,
     HydratedMessage, MessageDeltaEvent, OutputCursor, PermissionProfileListResult,
     PermissionProfileSelection, PermissionProfileSetResult, PreviewId, ProfileDeleteResult,
-    ProfileListResult, ProfileSetDefaultResult, ProgressUpdatedEvent, SessionHydrateResult,
-    SessionListResult, SessionOpenParams, SessionOpenResult, SessionOpened, SessionRollbackResult,
-    TaskArtifactReadResult, TaskOutputDeltaEvent, TaskOutputReadResult, TaskRuntimeState,
-    TaskUpdatedEvent, ThreadGraphGetResult, ToolCompletedEvent, ToolProgressEvent,
-    ToolStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent, TurnStateGetResult, UiCursor,
-    UiNotification, UiPaneSnapshot, UiProtocolCapabilities, WarningEvent, approval_kinds, methods,
-    rpc_error_codes,
+    ProfileListResult, ProfileSetDefaultResult, ProgressUpdatedEvent, SessionForkResult,
+    SessionHydrateResult, SessionListResult, SessionOpenParams, SessionOpenResult, SessionOpened,
+    SessionRollbackResult, TaskArtifactReadResult, TaskOutputDeltaEvent, TaskOutputReadResult,
+    TaskRuntimeState, TaskUpdatedEvent, ThreadGraphGetResult, ToolCompletedEvent,
+    ToolProgressEvent, ToolStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
+    TurnStateGetResult, UiCursor, UiNotification, UiPaneSnapshot, UiProtocolCapabilities,
+    WarningEvent, approval_kinds, methods, rpc_error_codes,
 };
 use octos_ui_protocol::ui_protocol::{
     JSON_RPC_VERSION, MAX_TEXT_FRAME_BYTES, RpcRequest, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
@@ -4821,6 +4821,10 @@ fn success_response_to_app_event(
         methods::SESSION_LIST => match serde_json::from_value::<SessionListResult>(result) {
             Ok(result) => Ok(Some(ClientEvent::SessionList(result))),
             Err(err) => Ok(Some(autonomy_decode_error(methods::SESSION_LIST, err))),
+        },
+        methods::SESSION_FORK => match serde_json::from_value::<SessionForkResult>(result) {
+            Ok(result) => Ok(Some(ClientEvent::SessionFork(result))),
+            Err(err) => Ok(Some(autonomy_decode_error(methods::SESSION_FORK, err))),
         },
         methods::SESSION_ROLLBACK => {
             match serde_json::from_value::<SessionRollbackResult>(result) {

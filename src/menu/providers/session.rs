@@ -325,7 +325,14 @@ pub(super) fn command_palette_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
         items.push(item);
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
+    let workspace_dir = ctx
+        .app
+        .cwd
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(cwd) = workspace_dir {
         for cmd in crate::custom_commands::discover_custom_commands(&cwd) {
             let slash = format!("/{}", cmd.name);
             items.push(
@@ -338,8 +345,6 @@ pub(super) fn command_palette_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
             );
         }
     }
-
-    let _ = ctx;
     MenuBuildResult::Ready(MenuSpec {
         id: MenuId::from(crate::menu::registry::MENU_COMMAND_PALETTE),
         title: "Command Palette".to_string(),

@@ -269,6 +269,16 @@ fn validate(path: &Path, as_json: bool) -> Result<i32> {
     }
 }
 
+fn build_editor_command(editor: &str, path: &Path) -> Result<std::process::Command> {
+    let tokens = crate::profiles::command_tokens(editor);
+    let Some((program, extra_args)) = tokens.split_first() else {
+        return Err(eyre!("configured editor command is empty"));
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(extra_args).arg(path);
+    Ok(cmd)
+}
+
 fn edit(path: &Path) -> Result<i32> {
     if !path.exists() {
         if let Some(parent) = path.parent() {
@@ -277,8 +287,7 @@ fn edit(path: &Path) -> Result<i32> {
         std::fs::write(path, "{}\n")?;
     }
     let editor = crate::composer::resolve_external_editor();
-    let status = std::process::Command::new(&editor)
-        .arg(path)
+    let status = build_editor_command(&editor, path)?
         .status()
         .wrap_err_with(|| format!("failed to launch editor `{editor}`"))?;
     Ok(if status.success() { 0 } else { 1 })
@@ -397,5 +406,21 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("vim-mode"));
         assert!(raw.contains("claude"));
+    }
+    #[test]
+    fn build_editor_command_splits_multiword_editor_args() {
+        let cmd = build_editor_command("code --wait --reuse-window", Path::new("/tmp/config.json"))
+            .unwrap();
+        assert_eq!(cmd.get_program(), "code");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("--wait"),
+                std::ffi::OsStr::new("--reuse-window"),
+                std::ffi::OsStr::new("/tmp/config.json"),
+            ]
+        );
+        assert!(build_editor_command("   ", Path::new("/tmp/config.json")).is_err());
     }
 }

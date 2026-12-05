@@ -5105,14 +5105,25 @@ pub struct AppState {
     pub history_search: HistorySearchState,
     /// Active coding mode (`Build` / `Plan` / `Review`, toggled via `Shift+Tab` or `/mode`).
     pub coding_mode: CodingMode,
-    /// Snapshot IDs recorded prior to `/undo` restores so `/redo` can step forward.
-    pub snapshot_redo_stack: Vec<String>,
+    /// Per-session `pre-restore` snapshot IDs recorded after `/undo` restores so `/redo` steps forward safely.
+    pub snapshot_redo_by_session: std::collections::HashMap<SessionKey, Vec<String>>,
+    /// In-flight `snapshot/restore` request metadata so `/redo` only pops on confirmed success
+    /// and `/undo` captures the newly created `pre-restore` snapshot ID.
+    pub pending_snapshot_restore: Option<PendingSnapshotRestore>,
     /// Latest workspace toolchain/LSP diagnostic scan result (`/diagnostics`).
     pub workspace_diagnostics: Option<crate::lsp_diag::WorkspaceDiagnostics>,
     /// Flag polled by the event loop to kick off a non-blocking background diagnostics scan.
     pub pending_diagnostics_scan: bool,
     /// Optional active native multi-field form overlay (`MenuFormState`).
     pub active_form: Option<crate::local_probe::MenuFormState>,
+    /// Explicit `--cwd` passed at CLI launch (used for local workflows before fallback to process cwd).
+    pub launch_cwd: Option<std::path::PathBuf>,
+    /// Optional `--model` / `--provider` launch override armed until the initial session hydrates.
+    pub startup_model_override: Option<(String, Option<String>)>,
+    /// True when `--continue` was passed at launch to auto-open the most recent session.
+    pub startup_continue_last: bool,
+    /// True when `--fork` was passed at launch to branch the initial session after hydration.
+    pub startup_fork_session: bool,
     /// True when the composer currently holds a large UNEDITED paste, so it
     /// renders as a compact `[paste]` block. Set only by the paste path (real
     /// paste events), cleared on any manual edit (type/delete/clear/submit) —
@@ -6628,6 +6639,17 @@ pub fn transcript_wrap_width_for(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
 }
 
+/// Tracks an in-flight `snapshot/restore` so the store knows whether it was an
+/// undo (record the server's new `pre-restore` snapshot) or a redo (pop only on
+/// confirmed success, keeping the redo entry intact on failure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSnapshotRestore {
+    pub session_id: SessionKey,
+    pub target_snapshot_id: String,
+    pub is_redo: bool,
+    pub previous_snapshot_ids: Vec<String>,
+}
+
 /// Operator coding workflow mode toggled via `Shift+Tab`, `Ctrl+X m`, or `/mode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CodingMode {
@@ -7536,10 +7558,15 @@ impl AppState {
             transcript_search: TranscriptSearchState::default(),
             history_search: HistorySearchState::default(),
             coding_mode: CodingMode::Build,
-            snapshot_redo_stack: Vec::new(),
+            snapshot_redo_by_session: std::collections::HashMap::new(),
+            pending_snapshot_restore: None,
             workspace_diagnostics: None,
             pending_diagnostics_scan: false,
             active_form: None,
+            launch_cwd: None,
+            startup_model_override: None,
+            startup_continue_last: false,
+            startup_fork_session: false,
             composer_pasted: false,
             composer_paste_span: None,
             composer_drafts: Vec::new(),
@@ -8519,6 +8546,25 @@ impl AppState {
         self.bump_messages_revision();
     }
 
+    /// Resolve the active workspace root for local workflows (`/init`,
+    /// `/diagnostics`, custom commands, `/rules`, `@` file picker):
+    /// active session runtime workspace/cwd -> workspace pane root -> CLI `--cwd` -> process cwd.
+    pub fn effective_workspace_root(&self) -> Option<std::path::PathBuf> {
+        self.active_session()
+            .and_then(|session| self.runtime_status_for(&session.id))
+            .and_then(|status| status.workspace_root.as_deref().or(status.cwd.as_deref()))
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                let root = self.workspace.root.as_str();
+                (!root.is_empty())
+                    .then(|| std::path::PathBuf::from(root))
+                    .filter(|path| path.is_dir())
+            })
+            .or_else(|| self.launch_cwd.clone().filter(|path| path.is_dir()))
+            .or_else(|| std::env::current_dir().ok())
+    }
+
     /// Atomically purge EVERY per-session entry across all state maps/vecs for
     /// a permanently closed session (e.g. `peer/closed`), eliminating memory
     /// leaks across long multi-agent runs.
@@ -8546,6 +8592,14 @@ impl AppState {
         self.composer_drafts
             .retain(|draft| &draft.session_id != session_id);
         self.composer_undo_by_session.remove(session_id);
+        self.snapshot_redo_by_session.remove(session_id);
+        if self
+            .pending_snapshot_restore
+            .as_ref()
+            .is_some_and(|p| &p.session_id == session_id)
+        {
+            self.pending_snapshot_restore = None;
+        }
         self.pending_messages_by_session.remove(session_id);
         self.staged_submit_in_flight.remove(session_id);
         self.optimistic_user_messages

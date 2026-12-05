@@ -269,13 +269,35 @@ impl AppUiBackend for MockAppUiBackend {
             }
             AppUiCommand::SessionFork(params) => {
                 let new_id = SessionKey::new("local", &params.new_chat_id);
-                self.enqueue_protocol(UiNotification::SessionOpened(session_opened_compat(
-                    new_id,
-                    None,
-                    self.launch.cwd.clone(),
-                    None,
-                    None,
-                )));
+                self.queue
+                    .push_back(ClientEvent::SessionFork(SessionForkResult {
+                        new_session_id: new_id,
+                        parent_session_id: params.session_id,
+                        copied_messages: params.copy_messages.unwrap_or(1),
+                    }));
+                Ok(())
+            }
+            AppUiCommand::SnapshotRestore(params) => {
+                let pre_restore_id = format!("pre-restore-{}", TurnId::new().0);
+                self.queue
+                    .push_back(snapshot_list_event(crate::model::SnapshotListResult {
+                        session_id: Some(params.session_id),
+                        enabled: true,
+                        available: true,
+                        snapshots: vec![
+                            crate::model::SnapshotInfoView {
+                                id: pre_restore_id,
+                                label: "pre-restore".into(),
+                                timestamp_unix: Utc::now().timestamp(),
+                            },
+                            crate::model::SnapshotInfoView {
+                                id: params.snapshot_id.clone(),
+                                label: "restored-target".into(),
+                                timestamp_unix: Utc::now().timestamp() - 10,
+                            },
+                        ],
+                        restored: Some(params.snapshot_id),
+                    }));
                 Ok(())
             }
             AppUiCommand::OpenSession(params) => {

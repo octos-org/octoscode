@@ -43,3 +43,16 @@ ACP JSON-RPC 2.0 stdio 编辑器集成 (`octoscode acp`)、`Shift+Tab` / `/mode`
   测试: set_get_validate_and_unset_round_trip
   假设 对临时配置文件执行 `set`/`get`/`validate`/`unset`
   当 写入合法键通过校验，写入未知键被拒绝，敏感键脱敏显示
+
+
+## Codex Remediation Coverage
+- `cmd::headless::tests::headless_opens_session_handles_envelope_v2_and_filters_foreign_and_stale_turns`
+- `cmd::headless::tests::headless_supports_continue_fork_and_fails_on_rejected_model_select`
+- `cmd::acp::tests::build_acp_cli_endpoint_clears_implicit_stdio_transport`
+- `cmd::acp::tests::extract_acp_prompt_text_includes_embedded_resource_context`
+- `cmd::acp::tests::acp_stdio_opens_distinct_sessions_routes_by_session_id_and_handles_errors`
+- `cmd::acp::tests::acp_handles_envelope_v2_and_concurrent_session_cancel`
+- `cmd::config::tests::build_editor_command_splits_multiword_editor_args`
+- `lsp_diag::tests::failed_tool_invocation_surfaces_scan_error_instead_of_clean_zero`
+- `cli::tests::m4_cli_flags_validate_resume_provider_continue_and_readonly_conflicts`
+- `event_loop::tests::m4_codex_remediation_redo_pre_restore_per_session_failure_preservation_and_fork_decode`

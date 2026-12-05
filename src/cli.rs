@@ -454,6 +454,27 @@ impl Cli {
                  remove --prompt or pass --no-readonly"
             ));
         }
+        if (args.print_prompt.is_some() || args.fork_session) && readonly {
+            return Err(eyre::eyre!(
+                "--print and --fork cannot be combined with read-only mode (readonly=true in config); \
+                 remove the mutating flag or pass --no-readonly"
+            ));
+        }
+        if args.provider.is_some() && args.model.is_none() {
+            return Err(eyre::eyre!(
+                "--provider requires --model so the backend can select a concrete model route"
+            ));
+        }
+        if args.resume_session.is_some() && args.session.is_some() {
+            return Err(eyre::eyre!(
+                "--resume and --session cannot both be set; pass only one session id"
+            ));
+        }
+        if args.continue_last && (args.resume_session.is_some() || args.session.is_some()) {
+            return Err(eyre::eyre!(
+                "--continue cannot be combined with --resume or --session"
+            ));
+        }
 
         // Mode resolution: an explicit mode (CLI flag, then config) always
         // wins. With NO explicit mode, default to the real backend
@@ -481,7 +502,10 @@ impl Cli {
             base_url,
             stdio_command,
             implicit_local_transport,
-            session: args.session.or(file_config.session),
+            session: args
+                .session
+                .or_else(|| args.resume_session.clone())
+                .or(file_config.session),
             profile_id: args.profile_id.or(file_config.profile_id),
             cwd: args.cwd.or(file_config.cwd),
             auth_token: args.auth_token.or(file_config.auth_token),
@@ -1274,5 +1298,39 @@ mod startup_prompt_tests {
         .expect("--no-readonly clears the config readonly");
         assert_eq!(cli.prompt.as_deref(), Some("go"));
         assert!(!cli.readonly);
+    }
+    #[test]
+    fn m4_cli_flags_validate_resume_provider_continue_and_readonly_conflicts() {
+        let resumed = Cli::try_parse_from(["octoscode", "--resume", "local:demo#chat"]).unwrap();
+        assert_eq!(resumed.session.as_deref(), Some("local:demo#chat"));
+        assert_eq!(resumed.resume_session.as_deref(), Some("local:demo#chat"));
+
+        let err = Cli::try_parse_from(["octoscode", "--provider", "deepseek"])
+            .expect_err("--provider without --model must fail");
+        assert!(err.to_string().contains("--model"));
+
+        let ok = Cli::try_parse_from([
+            "octoscode",
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-chat",
+        ])
+        .unwrap();
+        assert_eq!(ok.provider.as_deref(), Some("deepseek"));
+        assert_eq!(ok.model.as_deref(), Some("deepseek-chat"));
+
+        assert!(
+            Cli::try_parse_from(["octoscode", "--continue", "--resume", "local:a"]).is_err(),
+            "--continue + --resume must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["octoscode", "--readonly", "-p", "hi"]).is_err(),
+            "--readonly + -p must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["octoscode", "--readonly", "--fork"]).is_err(),
+            "--readonly + --fork must fail"
+        );
     }
 }
