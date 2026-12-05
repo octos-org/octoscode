@@ -414,18 +414,74 @@ pub(crate) fn extract_turn_stream_event(
     }
 }
 
+fn read_piped_with_readiness<R: Read + Send + 'static>(
+    mut reader: R,
+    first_byte_timeout: Option<Duration>,
+) -> Result<Option<String>> {
+    match first_byte_timeout {
+        None => {
+            let mut buf = String::new();
+            reader.read_to_string(&mut buf)?;
+            let trimmed = buf.trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(timeout) => {
+            let (first_tx, first_rx) =
+                std::sync::mpsc::channel::<std::io::Result<Option<Vec<u8>>>>();
+            let (rest_tx, rest_rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+            std::thread::spawn(move || {
+                let mut first = [0u8; 4096];
+                match reader.read(&mut first) {
+                    Ok(0) => {
+                        let _ = first_tx.send(Ok(None));
+                    }
+                    Ok(n) => {
+                        if first_tx.send(Ok(Some(first[..n].to_vec()))).is_err() {
+                            return;
+                        }
+                        let mut rest = Vec::new();
+                        let _ = rest_tx.send(reader.read_to_end(&mut rest).map(|_| rest));
+                    }
+                    Err(err) => {
+                        let _ = first_tx.send(Err(err));
+                    }
+                }
+            });
+
+            match first_rx.recv_timeout(timeout) {
+                Ok(Ok(Some(mut bytes))) => {
+                    if let Ok(rest) = rest_rx.recv() {
+                        bytes.extend_from_slice(&rest?);
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let trimmed = text.trim().to_string();
+                    Ok((!trimmed.is_empty()).then_some(trimmed))
+                }
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(err)) => Err(err.into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+            }
+        }
+    }
+}
+
 /// Combine an optional `-p/--print` prompt with piped stdin (when stdin is not a TTY).
+///
+/// When an explicit `-p <PROMPT>` is already supplied and stdin is an idle open
+/// pipe (e.g., over `ssh`, `cron`, or CI harnesses that keep fd 0 open without
+/// writing), a short first-byte readiness window prevents hanging indefinitely
+/// while still reading full piped streams (`git diff | octoscode -p "review"`).
 pub fn resolve_headless_prompt(explicit: Option<&str>) -> Result<String> {
+    let explicit_clean = explicit.map(str::trim).filter(|s| !s.is_empty());
     let piped = if !std::io::stdin().is_terminal() {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        let trimmed = buf.trim().to_string();
-        (!trimmed.is_empty()).then_some(trimmed)
+        let timeout = explicit_clean.map(|_| Duration::from_millis(50));
+        read_piped_with_readiness(std::io::stdin(), timeout)?
     } else {
         None
     };
 
-    match (explicit.map(str::trim).filter(|s| !s.is_empty()), piped) {
+    match (explicit_clean, piped) {
         (Some(p), Some(stdin_text)) => Ok(format!("{p}\n\n{stdin_text}")),
         (Some(p), None) => Ok(p.to_string()),
         (None, Some(stdin_text)) => Ok(stdin_text),
@@ -1292,5 +1348,28 @@ mod tests {
         let err_parsed: serde_json::Value = serde_json::from_slice(&err_buf).unwrap();
         assert_eq!(err_parsed["status"], "error");
         assert!(err_parsed["model"].is_null());
+    }
+    #[test]
+    fn read_piped_with_readiness_reads_active_pipe_and_does_not_hang_on_idle_pipe() {
+        let active = read_piped_with_readiness(
+            std::io::Cursor::new(b"diff --git a/x b/x\n".to_vec()),
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert_eq!(active.as_deref(), Some("diff --git a/x b/x"));
+
+        struct BlockingReader;
+        impl Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+        let idle =
+            read_piped_with_readiness(BlockingReader, Some(Duration::from_millis(25))).unwrap();
+        assert_eq!(
+            idle, None,
+            "idle open pipe must time out cleanly without hanging"
+        );
     }
 }
