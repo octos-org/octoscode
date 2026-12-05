@@ -26,7 +26,8 @@ octoscode 启动时（`backend_ensure` 之后、`event_loop::run` 接管终端�
   `cmd::dispatch` 已退出，天然不播。
 - **门控**：`splash::should_play(inputs) -> bool` 为纯函数（入参打包 no_splash 标志、
   `OCTOSCODE_NO_SPLASH` 环境变量、stdout `IsTerminal`、`CI` 环境变量、终端宽高与 logo
-  尺寸），任一跳过条件命中即返回 false。CLI 新增 `--no-splash` 标志。
+  尺寸），任一跳过条件命中即返回 false。为保持默认冷启动速度，CLI 默认跳过 splash（`no_splash = true`），
+  提供 `--splash` 显式开启，保留 `--no-splash` 兼容覆盖。
 - **内容**：`OCTOS` figlet 风格 ASCII art（const 字符串，约 40 列宽）+ 尾行
   `octoscode v{CARGO_PKG_VERSION}`。
 - **随机效果**：从精选列表 `SPLASH_EFFECTS`（ttfx CLI 参数列表形式，支持按效果调参）
@@ -133,10 +134,10 @@ octoscode 启动时（`backend_ensure` 之后、`event_loop::run` 接管终端�
   当 运行 run_splash 且 should_stop 恒为 false
   那么 每个效果产出至少 1 帧且 run_splash 返回 Ok
 
-场景: --no-splash 标志可被 CLI 解析
+场景: splash 默认关闭、--splash 开启、--no-splash 覆盖关闭
   测试: cli_parses_no_splash_flag
-  当 以 --no-splash 参数解析 Cli
-  那么 解析结果的 no_splash 字段为 true
+  当 分别以默认参数、--splash、以及 --splash --no-splash 解析 Cli
+  那么 默认与 --no-splash 覆盖下 no_splash 为 true，仅 --splash 时 no_splash 为 false
 
 场景: 截断后终态为完整 logo
   测试: truncated_run_ends_with_full_logo

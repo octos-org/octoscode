@@ -313,30 +313,37 @@ pub(crate) fn run_command_stdout_with_timeout(
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout concurrently on a background thread so children emitting
+    // >64 KiB never block on a full OS pipe buffer before exiting.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            use std::io::Read as _;
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let succeeded = loop {
         match child.try_wait().ok()? {
-            Some(status) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    use std::io::Read as _;
-                    let _ = stdout.read_to_end(&mut buf);
-                }
-                return Some(String::from_utf8_lossy(&buf).into_owned());
-            }
+            Some(status) => break status.success(),
             None => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader.join();
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+    };
+    let buf = reader.join().ok()?;
+    if !succeeded {
+        return None;
     }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Shared best-effort path classifier for diagnostic listings (does NOT

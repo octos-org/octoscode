@@ -325,7 +325,7 @@ pub fn instance_data_dir_for_launch(stdio_command: Option<&str>, cwd: &Path) -> 
 fn cwd_hash(cwd: &Path) -> String {
     use sha2::{Digest, Sha256};
     let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
     let mut out = String::with_capacity(16);
     for byte in &digest[..8] {
         use std::fmt::Write as _;
@@ -677,5 +677,15 @@ mod tests {
         assert_eq!(h1.len(), 16);
         assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(h1, cwd_hash(Path::new("/tmp/octoscode-other-cwd")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwd_hash_distinguishes_non_utf8_unix_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let a = Path::new(OsStr::from_bytes(b"/tmp/project-\xff"));
+        let b = Path::new(OsStr::from_bytes(b"/tmp/project-\xfe"));
+        assert_ne!(cwd_hash(a), cwd_hash(b));
     }
 }

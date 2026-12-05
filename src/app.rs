@@ -3604,6 +3604,11 @@ struct ComposerInputView {
     /// the renderer replay markdown fence state over the hidden prefix so a
     /// ``` block whose opener scrolled away keeps its interior styling.
     first_line_index: usize,
+    /// Byte offset of `lines[0]` inside the (possibly masked) display string.
+    first_line_byte_offset: usize,
+    /// Remapped chip byte range in the masked display string (if a paste chip
+    /// was supplied).
+    chip: Option<std::ops::Range<usize>>,
 }
 
 /// Max width of a per-loop chip label before truncation. Keeps the
@@ -5646,6 +5651,7 @@ fn composer_cursor_row_and_width(
             let view = composer_input_view(
                 text,
                 cursor,
+                None,
                 area.width,
                 area.height.saturating_sub(COMPOSER_CHROME_ROWS),
             );
@@ -5655,6 +5661,7 @@ fn composer_cursor_row_and_width(
             let view = composer_input_view(
                 &collapse.display,
                 collapse.cursor,
+                Some(&collapse.chip),
                 area.width,
                 area.height.saturating_sub(COMPOSER_CHROME_ROWS),
             );
@@ -5667,7 +5674,13 @@ fn composer_cursor_row_and_width(
 /// composer (`/onboard key <secret>`, `/add-model key <secret>`, `/login verify <code>`,
 /// etc.), returning the masked string and adjusted byte cursor offset so visual
 /// display and caret positioning stay in lockstep.
-fn mask_secret_composer_text(text: &str, cursor: usize) -> Option<(String, usize)> {
+type MaskedSecretView = (String, usize, Option<std::ops::Range<usize>>);
+
+fn mask_secret_composer_text(
+    text: &str,
+    cursor: usize,
+    preserve_chip: Option<&std::ops::Range<usize>>,
+) -> Option<MaskedSecretView> {
     const SECRET_PREFIXES: &[&str] = &[
         "/onboard key ",
         "/setup key ",
@@ -5689,37 +5702,63 @@ fn mask_secret_composer_text(text: &str, cursor: usize) -> Option<(String, usize
         .map(|prefix| leading_ws + prefix.len())?;
     let clamped_cursor = cursor.min(text.len());
     let mut masked = String::with_capacity(text.len());
-    masked.push_str(&text[..matched_prefix_len]);
-    let mut mapped_cursor = if clamped_cursor <= matched_prefix_len {
-        clamped_cursor
-    } else {
-        matched_prefix_len
-    };
-    for (rel_idx, ch) in text[matched_prefix_len..].char_indices() {
-        let abs_idx = matched_prefix_len + rel_idx;
-        let replacement = if ch == '\n' || ch == ' ' || ch == '\t' {
-            ch
-        } else {
-            '•'
-        };
-        if clamped_cursor > abs_idx {
-            mapped_cursor = masked.len() + replacement.len_utf8();
+    let mut mapped_cursor = 0usize;
+    let mut chip_start = preserve_chip.map(|_| 0usize);
+    let mut chip_end = preserve_chip.map(|_| 0usize);
+
+    for (abs_idx, ch) in text.char_indices() {
+        if clamped_cursor == abs_idx {
+            mapped_cursor = masked.len();
         }
+        if let Some(chip) = preserve_chip {
+            if chip.start == abs_idx {
+                chip_start = Some(masked.len());
+            }
+            if chip.end == abs_idx {
+                chip_end = Some(masked.len());
+            }
+        }
+        let in_chip = preserve_chip.is_some_and(|chip| abs_idx >= chip.start && abs_idx < chip.end);
+        let replacement =
+            if abs_idx < matched_prefix_len || in_chip || ch == '\n' || ch == ' ' || ch == '\t' {
+                ch
+            } else {
+                '•'
+            };
         masked.push(replacement);
+        if clamped_cursor > abs_idx {
+            mapped_cursor = masked.len();
+        }
+        if let Some(chip) = preserve_chip {
+            if chip.start > abs_idx {
+                chip_start = Some(masked.len());
+            }
+            if chip.end > abs_idx {
+                chip_end = Some(masked.len());
+            }
+        }
     }
-    Some((masked, mapped_cursor))
+    if clamped_cursor >= text.len() {
+        mapped_cursor = masked.len();
+    }
+    let remapped_chip = match (chip_start, chip_end) {
+        (Some(s), Some(e)) => Some(s..e),
+        _ => None,
+    };
+    Some((masked, mapped_cursor, remapped_chip))
 }
 
 fn composer_input_view(
     text: &str,
     cursor: usize,
+    chip: Option<&std::ops::Range<usize>>,
     terminal_width: u16,
     max_rows: u16,
 ) -> ComposerInputView {
-    let masked = mask_secret_composer_text(text, cursor);
-    let (text, cursor) = match masked.as_ref() {
-        Some((m, c)) => (m.as_str(), *c),
-        None => (text, cursor),
+    let masked = mask_secret_composer_text(text, cursor, chip);
+    let (text, cursor, effective_chip) = match masked.as_ref() {
+        Some((m, c, ch)) => (m.as_str(), *c, ch.clone()),
+        None => (text, cursor, chip.cloned()),
     };
     let width = composer_text_width(terminal_width);
     let max_rows = usize::from(max_rows.max(1));
@@ -5747,6 +5786,8 @@ fn composer_input_view(
             cursor_row: cursor_row as u16,
             cursor_width,
             first_line_index: cursor_line_index,
+            first_line_byte_offset: cursor_line.start,
+            chip: effective_chip,
         };
     }
 
@@ -5820,6 +5861,10 @@ fn composer_input_view(
         .map(|line| visual_rows_for_text(line, width))
         .sum::<usize>();
 
+    let first_line_byte_offset = logical_lines
+        .get(window_start)
+        .map(|l| l.start)
+        .unwrap_or(0);
     ComposerInputView {
         lines: selected,
         hidden_lines,
@@ -5827,6 +5872,8 @@ fn composer_input_view(
         cursor_row: rows_before_cursor.saturating_add(cursor_row) as u16,
         cursor_width,
         first_line_index: window_start,
+        first_line_byte_offset,
+        chip: effective_chip,
     }
 }
 

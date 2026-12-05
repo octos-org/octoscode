@@ -404,13 +404,31 @@ pub fn run(cli: Cli) -> Result<()> {
             for _ in 0..MAX_INPUT_EVENTS_PER_TICK {
                 let raw_event = event::read()?;
                 let next_event_waiting = event::poll(Duration::from_millis(0))?;
-                if !terminal_event_needs_redraw(&raw_event) {
+                // Pure no-op mouse motion/release and key-release events do not
+                // mutate state or require a redraw. Focus events DO mutate
+                // paste burst state and MUST still flow into the handler even
+                // though they do not require repainting the screen.
+                if matches!(
+                    &raw_event,
+                    Event::Key(k) if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                ) || matches!(
+                    &raw_event,
+                    Event::Mouse(m)
+                        if !matches!(
+                            m.kind,
+                            MouseEventKind::ScrollUp
+                                | MouseEventKind::ScrollDown
+                                | MouseEventKind::Down(MouseButton::Left)
+                        )
+                ) {
                     if !next_event_waiting {
                         break;
                     }
                     continue;
                 }
-                any_relevant_event = true;
+                if terminal_event_needs_redraw(&raw_event) {
+                    any_relevant_event = true;
+                }
                 let is_resize = matches!(raw_event, Event::Resize(_, _));
                 match handle_terminal_event_with_input_state(
                     &mut store,

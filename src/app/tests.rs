@@ -15440,7 +15440,7 @@ fn goal_objective_rows_never_split_a_grapheme() {
 #[test]
 fn composer_input_view_keeps_lines_below_cursor_visible_when_moving_up() {
     let draft = "line0\nline1\nline2";
-    let view = composer_input_view(draft, 5, 80, 6);
+    let view = composer_input_view(draft, 5, None, 80, 6);
     assert_eq!(view.lines, vec!["line0", "line1", "line2"]);
     assert_eq!(view.hidden_lines, 0);
     assert_eq!(view.cursor_row, 0);
@@ -15450,7 +15450,7 @@ fn composer_input_view_keeps_lines_below_cursor_visible_when_moving_up() {
         .map(|i| format!("row{i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let top_view = composer_input_view(&long_draft, 2, 80, 4);
+    let top_view = composer_input_view(&long_draft, 2, None, 80, 4);
     assert_eq!(top_view.lines, vec!["row0", "row1", "row2", "row3"]);
     assert_eq!(top_view.cursor_row, 0);
     assert_eq!(top_view.hidden_lines, 6);
@@ -15459,10 +15459,71 @@ fn composer_input_view_keeps_lines_below_cursor_visible_when_moving_up() {
 #[test]
 fn composer_input_view_masks_api_key_and_tracks_cursor_width() {
     let draft = "/onboard key sk-live-secret";
-    let view = composer_input_view(draft, draft.len(), 80, 4);
+    let view = composer_input_view(draft, draft.len(), None, 80, 4);
     assert_eq!(view.lines.len(), 1);
     assert!(view.lines[0].starts_with("/onboard key "));
     assert!(!view.lines[0].contains("sk-live-secret"));
     assert!(view.lines[0].contains("••••••••••••••"));
     assert_eq!(view.cursor_width, draft.chars().count());
+}
+
+#[test]
+fn render_composer_masks_secret_prefix_with_collapsed_paste_chip_without_panicking() {
+    let mut app = AppState::new(
+        vec![SessionView {
+            id: SessionKey("local:secret-paste".into()),
+            title: "secret-paste".into(),
+            profile_id: Some("coding".into()),
+            messages: vec![],
+            tasks: vec![],
+            live_reply: None,
+        }],
+        0,
+        "ready".into(),
+        None,
+        false,
+    );
+    let palette = Palette::for_theme(crate::cli::ThemeName::default());
+    let area = Rect::new(0, 0, 80, 8);
+
+    // Case 1: exact Codex repro — `/onboard key prefix` + 400-char bracket paste.
+    app.composer = "/onboard key prefix".into();
+    app.composer_cursor = Some(app.composer.len());
+    app.insert_pasted_text(&"k".repeat(400));
+    let ComposerPresentation::Collapsed(collapse1) = app.composer_presentation() else {
+        panic!("expected Collapsed presentation for 400-char paste");
+    };
+    let rendered1 = render::render_composer(&app, palette, area);
+    let text1 = format!("{rendered1:?}");
+    assert!(
+        !text1.contains("prefix"),
+        "prefix secret text must be masked"
+    );
+    let chip1 = &collapse1.display[collapse1.chip.clone()];
+    assert!(text1.contains(chip1), "chip `{chip1}` must stay intact");
+
+    // Case 2: huge paste + typed suffix after the chip (masks both prefix and suffix).
+    app.composer = "/onboard key prefix".into();
+    app.composer_cursor = Some(app.composer.len());
+    app.composer_pasted = false;
+    app.composer_paste_span = None;
+    app.insert_pasted_text(&"k".repeat(4000));
+    for ch in "suffix".chars() {
+        app.insert_composer_char(ch);
+    }
+    let ComposerPresentation::Collapsed(collapse2) = app.composer_presentation() else {
+        panic!("expected Collapsed presentation for 4000-char paste + suffix");
+    };
+    let rendered2 = render::render_composer(&app, palette, area);
+    let text2 = format!("{rendered2:?}");
+    assert!(
+        !text2.contains("prefix"),
+        "prefix secret text must be masked"
+    );
+    assert!(
+        !text2.contains("suffix"),
+        "suffix secret text must be masked"
+    );
+    let chip2 = &collapse2.display[collapse2.chip.clone()];
+    assert!(text2.contains(chip2), "chip `{chip2}` must stay intact");
 }

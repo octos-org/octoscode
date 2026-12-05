@@ -1727,8 +1727,14 @@ fn composer_chip_spans(
 ) -> Vec<Span<'static>> {
     // A chip entirely before this line clamps to 0..0, one entirely after
     // clamps to len..len — either way the line renders wholly as base text.
-    let start = chip.start.saturating_sub(line_start).min(line.len());
-    let end = chip.end.saturating_sub(line_start).min(line.len());
+    let mut start = chip.start.saturating_sub(line_start).min(line.len());
+    while start > 0 && !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = chip.end.saturating_sub(line_start).min(line.len());
+    while end < line.len() && !line.is_char_boundary(end) {
+        end += 1;
+    }
     let mut spans = Vec::with_capacity(3);
     if start > 0 {
         spans.push(Span::styled(line[..start].to_string(), base));
@@ -1759,6 +1765,7 @@ pub(super) fn render_composer(app: &AppState, palette: Palette, area: Rect) -> P
         ComposerPresentation::Inline(text) => Some(composer_input_view(
             text,
             app.composer_cursor_index(),
+            None,
             area.width,
             area.height.saturating_sub(COMPOSER_CHROME_ROWS),
         )),
@@ -1768,6 +1775,7 @@ pub(super) fn render_composer(app: &AppState, palette: Palette, area: Rect) -> P
         ComposerPresentation::Collapsed(collapse) => Some(composer_input_view(
             &collapse.display,
             collapse.cursor,
+            Some(&collapse.chip),
             area.width,
             area.height.saturating_sub(COMPOSER_CHROME_ROWS),
         )),
@@ -1876,16 +1884,12 @@ pub(super) fn render_composer(app: &AppState, palette: Palette, area: Rect) -> P
                 // `display`, so the chip's byte range can be intersected with
                 // each line as it is drawn. `composer_input_view` splits on
                 // '\n', so every line costs its own length plus the separator.
-                let mut offset = collapse
-                    .display
-                    .split('\n')
-                    .take(view.first_line_index)
-                    .map(|line| line.len() + 1)
-                    .sum::<usize>();
+                let chip_range = view.chip.as_ref().unwrap_or(&collapse.chip);
+                let mut offset = view.first_line_byte_offset;
                 let mut first_row = true;
                 for line in view.lines.iter() {
                     let spans =
-                        composer_chip_spans(line, offset, &collapse.chip, base_style, chip_style);
+                        composer_chip_spans(line, offset, chip_range, base_style, chip_style);
                     offset += line.len() + 1;
                     let chunks = wrap_composer_line(line, text_width);
                     for row_spans in
