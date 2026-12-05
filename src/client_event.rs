@@ -2,9 +2,10 @@ use octos_core::SessionKey;
 use octos_ui_protocol::{
     app_ui::AppUiEvent,
     ui_protocol::{
-        PermissionProfileSelection, ProfileDeleteResult, ProfileListResult,
+        CronListResult, PermissionProfileSelection, ProfileDeleteResult, ProfileListResult,
         ProfileSetDefaultResult, SessionForkResult, SessionHydrateResult, SessionListResult,
         SessionRollbackResult, TaskArtifactReadResult, ThreadGraphGetResult, TurnStateGetResult,
+        UiMonitorRecord,
     },
 };
 
@@ -55,6 +56,17 @@ pub enum ClientEvent {
     /// session picker.
     SessionList(SessionListResult),
     SessionFork(SessionForkResult),
+    GoalOperatorTransition(serde_json::Value),
+    CronList(CronListResult),
+    CronMutation {
+        method: String,
+        summary: String,
+    },
+    MonitorList(Vec<UiMonitorRecord>),
+    MonitorMutation {
+        method: String,
+        monitor: Option<UiMonitorRecord>,
+    },
     /// Result of a `launch/resolve` request: the per-project launch decision
     /// that drives whether the client resumes the folder's brain, prompts to
     /// activate the space, offers a cross-profile switch, or opens onboarding

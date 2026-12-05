@@ -112,6 +112,8 @@ pub fn wants_fullscreen_overlay(app: &AppState) -> bool {
         // scroll surface of its own — the overlay is what makes "see every
         // change" actually reachable.
         || app.diff_preview.overlay_active()
+        || app.swarm_cockpit.active
+        || app.artifact_picker.active
 }
 
 /// The detail overlays that render full-screen (alt-screen, no native scrollback
@@ -5293,10 +5295,16 @@ fn harness_context_fill(app: &AppState) -> Option<f64> {
     // (`metadata.token_cost.context_window`); fall back to the fixed default
     // only until the first cost update arrives for this session.
     let window = app
-        .session_context_window
+        .oasp_telemetry
         .get(&session.id)
-        .copied()
+        .and_then(|t| t.discovered_context_window)
         .filter(|w| *w > 0)
+        .or_else(|| {
+            app.session_context_window
+                .get(&session.id)
+                .copied()
+                .filter(|w| *w > 0)
+        })
         .unwrap_or_else(|| model_context_window_hint(app, &session.id)) as usize;
     if window == 0 {
         return None;

@@ -531,6 +531,19 @@ pub fn run(cli: Cli) -> Result<()> {
             dirty = true;
             continue;
         }
+        // Clean external `$EDITOR` handoff for file-backed artifacts (`/artifact` -> `e`).
+        if let Some(artifact_path) = store.state.artifact_picker.pending_open_in_editor.take() {
+            run_editor_on_path_with_terminal(
+                &mut terminal,
+                &mut guard,
+                &mut store,
+                &mut scrollback,
+                &artifact_path,
+            )?;
+            input_state.reset_paste_state();
+            dirty = true;
+            continue;
+        }
 
         let poll = if turn_active {
             ACTIVE_EVENT_POLL_INTERVAL
@@ -1127,6 +1140,80 @@ where
     Ok(())
 }
 
+fn run_editor_on_path_with_terminal<B>(
+    terminal: &mut InlineTerminal<B>,
+    guard: &mut TerminalGuard,
+    store: &mut Store,
+    scrollback: &mut ScrollbackTracker,
+    path: &std::path::Path,
+) -> Result<()>
+where
+    B: Backend + io::Write,
+{
+    let prior_mode = guard.mode;
+    let mouse_was_captured = guard.mouse_captured;
+    guard.sync_mouse_capture(terminal, false)?;
+    guard.leave_alt_screen(terminal)?;
+    terminal.clear()?;
+
+    #[cfg(not(test))]
+    {
+        crate::terminal_proto::try_pop_kitty_keyboard(
+            terminal.backend_mut(),
+            guard.kitty_keyboard_active,
+        );
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            DisableBracketedPaste,
+            DisableFocusChange,
+            Show
+        );
+    }
+
+    let editor = crate::composer::resolve_external_editor();
+    let tokens = crate::profiles::command_tokens(&editor);
+    let open_result = if let Some((program, extra_args)) = tokens.split_first() {
+        std::process::Command::new(program)
+            .args(extra_args)
+            .arg(path)
+            .status()
+            .map_err(|err| format!("failed to launch `{editor}`: {err}"))
+    } else {
+        Err("external editor command is empty".into())
+    };
+
+    #[cfg(not(test))]
+    {
+        let _ = enable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange
+        );
+        if guard.kitty_keyboard_active {
+            let _ = crate::terminal_proto::try_push_kitty_keyboard(terminal.backend_mut());
+        }
+    }
+
+    if prior_mode == RenderMode::AltScreen {
+        let _ = guard.enter_alt_screen(terminal);
+    }
+    if mouse_was_captured {
+        let _ = guard.sync_mouse_capture(terminal, true);
+    }
+    scrollback.mark_flushed_stale();
+    terminal.invalidate_viewport();
+    let _ = terminal.clear();
+
+    store.state.status = match open_result {
+        Ok(status) if status.success() => format!("Closed editor for {}", path.display()),
+        Ok(status) => format!("Editor exited with {status} for {}", path.display()),
+        Err(err) => format!("Artifact editor failed: {err}"),
+    };
+    Ok(())
+}
+
 fn run_local_shell_with_terminal<B>(
     terminal: &mut InlineTerminal<B>,
     guard: &mut TerminalGuard,
@@ -1572,6 +1659,8 @@ fn modal_owns_keyboard(store: &Store) -> bool {
         || store.state.turn_state_detail.active
         || store.state.diff_preview.overlay_active()
         || store.state.question_detail.active
+        || store.state.swarm_cockpit.active
+        || store.state.artifact_picker.active
 }
 
 fn question_header_available(store: &Store) -> bool {
@@ -1707,6 +1796,19 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
                         if !store.state.yank_composer_kill_ring() {
                             store.state.status = "Kill ring is empty".into();
                         }
+                        return KeyAction::Continue;
+                    }
+                    'd' => {
+                        store.open_artifact_picker();
+                        return KeyAction::Continue;
+                    }
+                    'c' => {
+                        store.state.plan_hud_collapsed = !store.state.plan_hud_collapsed;
+                        store.state.status = if store.state.plan_hud_collapsed {
+                            "Plan checklist HUD collapsed".into()
+                        } else {
+                            "Plan checklist HUD expanded".into()
+                        };
                         return KeyAction::Continue;
                     }
                     _ => {}
@@ -2348,6 +2450,14 @@ fn handle_agent_peek_key(store: &mut Store, key: KeyEvent) -> KeyAction {
 }
 
 fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    if store.state.swarm_cockpit.active {
+        return handle_swarm_cockpit_key(store, key);
+    }
+
+    if store.state.artifact_picker.active {
+        return handle_artifact_picker_key(store, key);
+    }
+
     if store.state.activity_navigator.active {
         return handle_activity_navigator_key(store, key);
     }
@@ -3622,9 +3732,7 @@ fn dispatch_bound_action(
             store.copy_last_code_block();
         }
         BoundAction::SwarmCockpit => {
-            store.open_menu(crate::menu::MenuId::from(
-                crate::menu::registry::MENU_AGENTS,
-            ));
+            store.open_swarm_cockpit();
         }
         BoundAction::ToggleWorkMode => {
             store.cycle_coding_mode();
@@ -3676,6 +3784,350 @@ fn handle_transcript_search_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             store.state.transcript_search.query.push(ch);
             store.update_transcript_search_matches();
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
+fn handle_swarm_cockpit_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    use crate::swarm_cockpit::{
+        SwarmBoardMessage, SwarmCockpitTab, WorktreeLandingAction, collect_swarm_workers,
+        execute_worktree_action, inspect_worktree_diff_stat,
+    };
+
+    if store.state.swarm_cockpit.steering {
+        match key.code {
+            KeyCode::Esc => {
+                store.state.swarm_cockpit.steering = false;
+                store.state.swarm_cockpit.steer_input.clear();
+                store.state.status = "Steer input cancelled".into();
+            }
+            KeyCode::Backspace => {
+                store.state.swarm_cockpit.steer_input.pop();
+            }
+            KeyCode::Enter => {
+                let text = store.state.swarm_cockpit.steer_input.trim().to_string();
+                store.state.swarm_cockpit.steering = false;
+                store.state.swarm_cockpit.steer_input.clear();
+                if text.is_empty() {
+                    return KeyAction::Continue;
+                }
+                let workers = collect_swarm_workers(&store.state);
+                let selected = workers.get(
+                    store
+                        .state
+                        .swarm_cockpit
+                        .selected_worker
+                        .min(workers.len().saturating_sub(1)),
+                );
+                let active_sid = store.active_session().map(|s| s.id.clone());
+                let recipient = selected
+                    .map(|w| w.label.clone())
+                    .unwrap_or_else(|| "all".into());
+                store
+                    .state
+                    .swarm_cockpit
+                    .push_board_message(SwarmBoardMessage {
+                        sender: "operator".into(),
+                        recipient: recipient.clone(),
+                        body: text.clone(),
+                        kind: "steer".into(),
+                    });
+                if store.state.readonly {
+                    store.state.status =
+                        "Read-only mode: steer message logged locally only.".into();
+                    return KeyAction::Continue;
+                }
+                if store.state.swarm_cockpit.tab == SwarmCockpitTab::Board {
+                    if let Some(sid) = active_sid {
+                        store.state.status = "Broadcasting message to workspace team…".into();
+                        return KeyAction::send(AppUiCommand::WorkspaceTeam(
+                            crate::workspace_team::Command::Message {
+                                session_id: sid,
+                                agent_id: None,
+                                broadcast: true,
+                                message: text,
+                                occurrence_id: crate::workspace_team::occurrence(),
+                            },
+                        ));
+                    }
+                } else if let Some(worker) = selected {
+                    store.state.status = format!("Steering worker `{}`…", worker.label);
+                    return KeyAction::send(AppUiCommand::SubmitPrompt(
+                        octos_ui_protocol::ui_protocol::TurnStartParams {
+                            origin: None,
+                            tool_context: None,
+                            session_id: worker.session_id.clone(),
+                            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+                            input: vec![octos_ui_protocol::ui_protocol::InputItem::Text { text }],
+                            media: Vec::new(),
+                            topic: None,
+                            rewrite_for: None,
+                            reasoning_effort: None,
+                            live_video: false,
+                        },
+                    ));
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                store.state.swarm_cockpit.steer_input.push(ch);
+            }
+            _ => {}
+        }
+        return KeyAction::Continue;
+    }
+
+    if let Some(pending) = store.state.swarm_cockpit.pending_worktree_action.clone() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                store.state.swarm_cockpit.pending_worktree_action = None;
+                if let Some(root) = store.effective_workspace_root() {
+                    match execute_worktree_action(&root, &pending) {
+                        Ok(msg) => {
+                            store.state.status = msg;
+                            let refreshed = crate::swarm_cockpit::discover_peer_worktrees(
+                                Some(&root),
+                                &store.state.peer_session_meta,
+                            );
+                            store.state.swarm_cockpit.worktrees = refreshed;
+                            if store.state.swarm_cockpit.selected_worktree
+                                >= store.state.swarm_cockpit.worktrees.len()
+                            {
+                                store.state.swarm_cockpit.selected_worktree = 0;
+                            }
+                        }
+                        Err(err) => {
+                            store.state.status = format!("Worktree action failed: {err}");
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                store.state.swarm_cockpit.pending_worktree_action = None;
+                store.state.status = "Worktree action cancelled".into();
+            }
+            _ => {}
+        }
+        return KeyAction::Continue;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            store.state.swarm_cockpit.close();
+            store.state.status = "Swarm Cockpit closed".into();
+        }
+        KeyCode::Tab => {
+            store.state.swarm_cockpit.tab = store.state.swarm_cockpit.tab.next();
+        }
+        KeyCode::BackTab => {
+            store.state.swarm_cockpit.tab = store.state.swarm_cockpit.tab.prev();
+        }
+        KeyCode::Char('1') => store.state.swarm_cockpit.tab = SwarmCockpitTab::Workers,
+        KeyCode::Char('2') => store.state.swarm_cockpit.tab = SwarmCockpitTab::Board,
+        KeyCode::Char('3') => store.state.swarm_cockpit.tab = SwarmCockpitTab::Worktrees,
+        KeyCode::Char('s') => {
+            store.state.swarm_cockpit.steering = true;
+            store.state.swarm_cockpit.steer_input.clear();
+        }
+        KeyCode::Down | KeyCode::Char('j') => match store.state.swarm_cockpit.tab {
+            SwarmCockpitTab::Workers => {
+                let count = collect_swarm_workers(&store.state).len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worker =
+                        (store.state.swarm_cockpit.selected_worker + 1) % count;
+                }
+            }
+            SwarmCockpitTab::Board => {
+                let max = store
+                    .state
+                    .swarm_cockpit
+                    .board_messages
+                    .len()
+                    .saturating_sub(1);
+                store.state.swarm_cockpit.board_scroll =
+                    (store.state.swarm_cockpit.board_scroll + 1).min(max);
+            }
+            SwarmCockpitTab::Worktrees => {
+                let count = store.state.swarm_cockpit.worktrees.len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worktree =
+                        (store.state.swarm_cockpit.selected_worktree + 1) % count;
+                }
+            }
+        },
+        KeyCode::Up | KeyCode::Char('k') => match store.state.swarm_cockpit.tab {
+            SwarmCockpitTab::Workers => {
+                let count = collect_swarm_workers(&store.state).len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worker =
+                        (store.state.swarm_cockpit.selected_worker + count - 1) % count;
+                }
+            }
+            SwarmCockpitTab::Board => {
+                store.state.swarm_cockpit.board_scroll =
+                    store.state.swarm_cockpit.board_scroll.saturating_sub(1);
+            }
+            SwarmCockpitTab::Worktrees => {
+                let count = store.state.swarm_cockpit.worktrees.len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worktree =
+                        (store.state.swarm_cockpit.selected_worktree + count - 1) % count;
+                }
+            }
+        },
+        KeyCode::Enter if store.state.swarm_cockpit.tab == SwarmCockpitTab::Workers => {
+            let workers = collect_swarm_workers(&store.state);
+            if let Some(worker) = workers.get(
+                store
+                    .state
+                    .swarm_cockpit
+                    .selected_worker
+                    .min(workers.len().saturating_sub(1)),
+            ) && let Some(idx) = store
+                .state
+                .sessions
+                .iter()
+                .position(|s| s.id == worker.session_id)
+            {
+                store.switch_selected_session_locally(idx);
+                store.state.swarm_cockpit.close();
+                store.state.status = format!("Focused worker session `{}`", worker.label);
+            }
+        }
+        KeyCode::Char(ch @ ('y' | 'n'))
+            if store.state.swarm_cockpit.tab == SwarmCockpitTab::Workers =>
+        {
+            let workers = collect_swarm_workers(&store.state);
+            if let Some(worker) = workers.get(
+                store
+                    .state
+                    .swarm_cockpit
+                    .selected_worker
+                    .min(workers.len().saturating_sub(1)),
+            ) && let Some(ref approval) = store.state.approval
+                && approval.session_id == worker.session_id
+            {
+                let approve = ch == 'y';
+                let cmd = AppUiCommand::RespondApproval(
+                    octos_ui_protocol::ui_protocol::ApprovalRespondParams {
+                        session_id: approval.session_id.clone(),
+                        approval_id: approval.approval_id.clone(),
+                        decision: if approve {
+                            octos_ui_protocol::ui_protocol::ApprovalDecision::Approve
+                        } else {
+                            octos_ui_protocol::ui_protocol::ApprovalDecision::Deny
+                        },
+                        approval_scope: None,
+                        client_note: Some(if approve {
+                            "approved in Swarm Cockpit".into()
+                        } else {
+                            "denied in Swarm Cockpit".into()
+                        }),
+                        notification_event_id: None,
+                    },
+                );
+                store.state.approval = None;
+                store.state.status = if approve {
+                    format!("Approved pending request for `{}`", worker.label)
+                } else {
+                    format!("Denied pending request for `{}`", worker.label)
+                };
+                return KeyAction::send(cmd);
+            }
+        }
+        KeyCode::Char('d') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+                .cloned()
+                && let Some(root) = store.effective_workspace_root()
+            {
+                let preview = inspect_worktree_diff_stat(&root, &wt.branch);
+                store.state.swarm_cockpit.worktree_diff_preview = Some(preview);
+            }
+        }
+        KeyCode::Char('m') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+            {
+                store.state.swarm_cockpit.pending_worktree_action =
+                    Some(WorktreeLandingAction::Merge {
+                        branch: wt.branch.clone(),
+                    });
+            }
+        }
+        KeyCode::Char('c') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+            {
+                store.state.swarm_cockpit.pending_worktree_action =
+                    Some(WorktreeLandingAction::CherryPick {
+                        branch: wt.branch.clone(),
+                    });
+            }
+        }
+        KeyCode::Char('x') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+            {
+                store.state.swarm_cockpit.pending_worktree_action =
+                    Some(WorktreeLandingAction::Discard {
+                        branch: wt.branch.clone(),
+                        path: wt.path.clone(),
+                    });
+            }
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
+fn handle_artifact_picker_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Esc => {
+            store.state.artifact_picker.close();
+            store.state.status = "Artifact Picker closed".into();
+        }
+        KeyCode::Down | KeyCode::Char('j') => store.state.artifact_picker.select_next(),
+        KeyCode::Up | KeyCode::Char('k') => store.state.artifact_picker.select_prev(),
+        KeyCode::PageDown => {
+            store.state.artifact_picker.preview_scroll = store
+                .state
+                .artifact_picker
+                .preview_scroll
+                .saturating_add(10);
+        }
+        KeyCode::PageUp => {
+            store.state.artifact_picker.preview_scroll = store
+                .state
+                .artifact_picker
+                .preview_scroll
+                .saturating_sub(10);
+        }
+        KeyCode::Char('e') => {
+            if let Some(path) = store
+                .state
+                .artifact_picker
+                .selected_entry()
+                .and_then(|e| e.file_path.clone())
+            {
+                store.state.artifact_picker.pending_open_in_editor = Some(path.clone());
+                store.state.status = format!("Opening {} in $EDITOR…", path.display());
+            } else {
+                store.state.status = "Selected artifact is in-memory (no local file path).".into();
+            }
         }
         _ => {}
     }
@@ -10420,5 +10872,230 @@ done
             matches!(custom_cmd, Some(AppUiCommand::SubmitPrompt(_))),
             "custom command in launch_cwd/.octos/commands must resolve and submit"
         );
+    }
+
+    #[test]
+    fn m5_swarm_cockpit_artifacts_workflows_schedule_and_oasp_telemetry_end_to_end() {
+        let mut backend = crate::transport::MockAppUiBackend::default();
+        let snapshot = backend.bootstrap().unwrap();
+        let mut store = Store::from_snapshot(snapshot);
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        let active_sid = store.active_session().unwrap().id.clone();
+
+        store
+            .state
+            .oasp_telemetry
+            .entry(active_sid.clone())
+            .or_default()
+            .record_envelope_usage(&octos_ui_protocol::ui_protocol::EnvelopeTokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 300,
+                reasoning_tokens: 500,
+                cache_read_tokens: 8_000,
+                cache_write_tokens: 1_000,
+            });
+        store
+            .state
+            .oasp_telemetry
+            .get_mut(&active_sid)
+            .unwrap()
+            .discovered_context_window = Some(1_048_576);
+
+        store.state.set_session_plan(
+            &active_sid,
+            Some(octos_ui_protocol::ui_protocol::UiPlanRecord {
+                items: vec![
+                    octos_ui_protocol::ui_protocol::UiPlanItem {
+                        id: "1".into(),
+                        title: "Audit architecture".into(),
+                        status: octos_ui_protocol::ui_protocol::PlanItemStatus::Completed,
+                        priority: None,
+                    },
+                    octos_ui_protocol::ui_protocol::UiPlanItem {
+                        id: "2".into(),
+                        title: "Ship Swarm Cockpit".into(),
+                        status: octos_ui_protocol::ui_protocol::PlanItemStatus::InProgress,
+                        priority: None,
+                    },
+                ],
+                title: Some("M5 Delivery".into()),
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            }),
+            None,
+        );
+
+        let tb = ratatui::backend::TestBackend::new(160, 28);
+        let mut term = ratatui::Terminal::new(tb).unwrap();
+        let palette = Palette::for_theme(crate::cli::ThemeName::Codex);
+        term.draw(|f| crate::app::render_viewport(f, &store.state, palette))
+            .unwrap();
+        let status_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            status_buf.contains("[KV: 80% L1]"),
+            "missing OASP KV cache badge in status bar"
+        );
+        assert!(
+            status_buf.contains("[plan 1/2"),
+            "missing plan HUD badge in status bar"
+        );
+
+        store.state.set_composer_text("/plan hud");
+        let _ = store.compose_command();
+        assert!(store.state.plan_hud_collapsed);
+
+        store.state.set_composer_text("/plan migrate auth layer");
+        let plan_cmd = store.compose_command();
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Plan);
+        assert!(matches!(plan_cmd, Some(AppUiCommand::SubmitPrompt(_))));
+
+        store.state.coding_mode = crate::model::CodingMode::Build;
+        store.state.run_state = crate::model::SessionRunState::Idle;
+        store.state.set_composer_text("/grill-me new cache");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::SubmitPrompt(_))
+        ));
+
+        store.state.run_state = crate::model::SessionRunState::Idle;
+        store.state.set_composer_text("/boost fix race condition");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::SubmitPrompt(_))
+        ));
+
+        store
+            .state
+            .set_composer_text("/schedule cron \"*/5 * * * *\" verify build");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::CronCreate(_))
+        ));
+
+        store
+            .state
+            .set_composer_text("/schedule watch tests --every 30 -- cargo test");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::MonitorCreate(_))
+        ));
+
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_GET,
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION,
+            ],
+            [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
+        ));
+        store
+            .state
+            .set_composer_text("/goal operator pause operator check-in");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::GoalOperatorTransition(_))
+        ));
+
+        store.state.set_composer_text("/swarm");
+        let _ = store.compose_command();
+        assert!(store.state.swarm_cockpit.active);
+        assert!(modal_owns_keyboard(&store));
+        assert!(crate::app::wants_fullscreen_overlay(&store.state));
+
+        term.draw(|f| crate::app::render(f, &store.state, palette))
+            .unwrap();
+        let cockpit_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(cockpit_buf.contains("SWARM COCKPIT"));
+
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            store.state.swarm_cockpit.tab,
+            crate::swarm_cockpit::SwarmCockpitTab::Board
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            store.state.swarm_cockpit.tab,
+            crate::swarm_cockpit::SwarmCockpitTab::Worktrees
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        );
+        let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!store.state.swarm_cockpit.active);
+
+        let dir = tempfile::tempdir().unwrap();
+        let art_dir = dir.path().join(".octos/artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::write(
+            art_dir.join("walkthrough.md"),
+            "# Walkthrough\n\n```mermaid\nflowchart LR\nClient --> Server\n```\n",
+        )
+        .unwrap();
+        store.state.workspace.root.clear();
+        store.state.launch_cwd = Some(dir.path().to_path_buf());
+
+        store.state.set_composer_text("/artifact");
+        let _ = store.compose_command();
+        assert!(store.state.artifact_picker.active);
+        assert!(modal_owns_keyboard(&store));
+
+        // Navigate down to `walkthrough.md` (marking it [REVIEWED] along the way).
+        let max_steps = store.state.artifact_picker.entries.len();
+        for _ in 0..max_steps {
+            if store
+                .state
+                .artifact_picker
+                .selected_entry()
+                .is_some_and(|e| e.title == "walkthrough.md")
+            {
+                break;
+            }
+            let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(
+            store
+                .state
+                .artifact_picker
+                .selected_entry()
+                .map(|e| e.title.as_str()),
+            Some("walkthrough.md")
+        );
+
+        term.draw(|f| crate::app::render(f, &store.state, palette))
+            .unwrap();
+        let art_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(art_buf.contains("walkthrough.md"));
+        assert!(art_buf.contains("[Client]"));
+
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        assert!(store.state.artifact_picker.pending_open_in_editor.is_some());
+        let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!store.state.artifact_picker.active);
     }
 }

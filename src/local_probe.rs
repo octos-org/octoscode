@@ -212,6 +212,60 @@ impl MenuFormState {
     }
 }
 
+/// One-click local OASP endpoint preset (WS/HTTP/UDS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OaspEndpointPreset {
+    pub label: String,
+    pub transport: &'static str,
+    pub endpoint: String,
+    pub reachable: bool,
+}
+
+/// Probe well-known local OASP Unix domain sockets (`~/.octos/oasp.sock`,
+/// `/tmp/oasp.sock`) plus loopback WS/HTTP ports for 1-click OASP onboarding.
+pub fn discover_oasp_presets() -> Vec<OaspEndpointPreset> {
+    let mut presets = Vec::new();
+    let timeout = Duration::from_millis(120);
+
+    let ws_reachable =
+        TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], 8765)), timeout).is_ok();
+    presets.push(OaspEndpointPreset {
+        label: "OASP Local Cluster (WS :8765)".into(),
+        transport: "ws",
+        endpoint: "ws://127.0.0.1:8765/oasp".into(),
+        reachable: ws_reachable,
+    });
+
+    let http_reachable =
+        TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], 8080)), timeout).is_ok();
+    presets.push(OaspEndpointPreset {
+        label: "OASP Local Server (HTTP :8080)".into(),
+        transport: "http",
+        endpoint: "http://127.0.0.1:8080/v1".into(),
+        reachable: http_reachable,
+    });
+
+    #[cfg(unix)]
+    {
+        let mut sock_candidates = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            sock_candidates.push(home.join(".octos").join("oasp.sock"));
+        }
+        sock_candidates.push(std::path::PathBuf::from("/tmp/oasp.sock"));
+        for path in sock_candidates {
+            let reachable = std::os::unix::net::UnixStream::connect(&path).is_ok();
+            presets.push(OaspEndpointPreset {
+                label: format!("OASP Unix Socket ({})", path.display()),
+                transport: "uds",
+                endpoint: format!("unix://{}", path.display()),
+                reachable,
+            });
+        }
+    }
+
+    presets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +302,19 @@ mod tests {
         assert_eq!(form.focused, 1);
         form.prev_field();
         assert_eq!(form.focused, 0);
+    }
+    #[test]
+    fn discover_oasp_presets_includes_ws_and_http_candidates() {
+        let presets = discover_oasp_presets();
+        assert!(
+            presets
+                .iter()
+                .any(|p| p.transport == "ws" && p.endpoint.contains("8765"))
+        );
+        assert!(
+            presets
+                .iter()
+                .any(|p| p.transport == "http" && p.endpoint.contains("8080"))
+        );
     }
 }

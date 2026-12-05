@@ -948,6 +948,12 @@ impl Store {
                         "rules" | "hooks" | "plugins" => {
                             return self.dispatch_extensibility_inspect_slash(custom_name);
                         }
+                        "swarm" => return self.dispatch_swarm_slash(invocation.args),
+                        "artifact" => return self.dispatch_artifact_slash(),
+                        "plan" => return self.dispatch_plan_slash(invocation.args),
+                        "grill-me" => return self.dispatch_grill_me_slash(invocation.args),
+                        "boost" => return self.dispatch_boost_slash(invocation.args),
+                        "schedule" => return self.dispatch_schedule_slash(invocation.args),
                         _ => {}
                     }
                 }
@@ -1017,6 +1023,12 @@ impl Store {
         // readonly-mutating block, bad id, no active turn). Map that Option by
         // `is_some` to Accepted/Rejected. Parse errors and `Ok(None)` (no
         // intent, e.g. bare `/turn`) are rejected — fail-closed, never recorded.
+        if let Some(rest) = draft.trim().strip_prefix("/goal") {
+            let trimmed = rest.trim();
+            if let Some(op_rest) = trimmed.strip_prefix("operator") {
+                return self.dispatch_goal_operator_slash(op_rest.trim());
+            }
+        }
         let produced = match crate::autonomy::parse_autonomy_slash(draft) {
             Ok(Some(crate::autonomy::AutonomyCommand::Agents(cmd))) => {
                 self.dispatch_agents_command(cmd)
@@ -1189,11 +1201,17 @@ impl Store {
 
     fn dispatch_local_probe_slash(&mut self) -> SlashDispatchOutcome {
         let endpoints = crate::local_probe::probe_local_endpoints();
-        let live: Vec<&str> = endpoints
+        let oasp_presets = crate::local_probe::discover_oasp_presets();
+        let mut live: Vec<String> = endpoints
             .iter()
             .filter(|e| e.reachable)
-            .map(|e| e.label)
+            .map(|e| e.label.to_string())
             .collect();
+        for preset in oasp_presets.iter().filter(|p| p.reachable) {
+            if !live.iter().any(|l| l == &preset.label) {
+                live.push(preset.label.clone());
+            }
+        }
         let env_keys = crate::local_probe::detect_env_api_keys();
         let env_names: Vec<&str> = env_keys.iter().map(|e| e.env_var).collect();
         let ep_summary = if live.is_empty() {
@@ -1208,6 +1226,172 @@ impl Store {
         };
         self.state.status = format!("Local endpoints: {ep_summary} | Env keys: {env_summary}");
         SlashDispatchOutcome::accepted(None)
+    }
+
+    pub fn open_swarm_cockpit(&mut self) {
+        let root = self.effective_workspace_root();
+        let worktrees = crate::swarm_cockpit::discover_peer_worktrees(
+            root.as_deref(),
+            &self.state.peer_session_meta,
+        );
+        self.state.swarm_cockpit.open(worktrees);
+        self.state.status =
+            "Swarm Cockpit opened (1=Workers · 2=Board · 3=Worktrees · Esc close)".into();
+    }
+
+    pub fn open_artifact_picker(&mut self) {
+        let root = self.effective_workspace_root();
+        let entries = crate::artifacts_view::collect_artifacts(&self.state, root.as_deref());
+        let count = entries.len();
+        self.state.artifact_picker.open(entries);
+        self.state.status = format!("Artifact Picker opened ({count} deliverables)");
+    }
+
+    fn dispatch_swarm_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let shards = crate::workflows::parse_swarm_shards(args);
+        if shards.is_empty() {
+            self.open_swarm_cockpit();
+            return SlashDispatchOutcome::accepted(None);
+        }
+        let Some(session_id) = self.active_session().map(|s| s.id.clone()) else {
+            self.state.status = "No active session to dispatch swarm tasks.".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        let brief = shards
+            .iter()
+            .enumerate()
+            .map(|(i, task)| format!("Shard {}: {task}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let profile_id = self.active_session_profile_id();
+        self.state.status = format!("Preparing {} swarm worker(s)…", shards.len());
+        SlashDispatchOutcome::accepted(Some(AppUiCommand::PeerPrepare(
+            crate::model::PeerPrepareParams {
+                brief,
+                n: Some(shards.len() as u32),
+                worktree: true,
+                cwd: self
+                    .effective_workspace_root()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                title: Some("swarm".into()),
+                session_id: Some(session_id),
+                profile_id,
+            },
+        )))
+    }
+
+    fn dispatch_artifact_slash(&mut self) -> SlashDispatchOutcome {
+        self.open_artifact_picker();
+        SlashDispatchOutcome::accepted(None)
+    }
+
+    fn dispatch_plan_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let trimmed = args.trim();
+        if trimmed.eq_ignore_ascii_case("hud") {
+            self.state.plan_hud_collapsed = !self.state.plan_hud_collapsed;
+            self.state.status = if self.state.plan_hud_collapsed {
+                "Plan checklist HUD collapsed".into()
+            } else {
+                "Plan checklist HUD expanded".into()
+            };
+            return SlashDispatchOutcome::accepted(None);
+        }
+        self.state.coding_mode = crate::model::CodingMode::Plan;
+        if trimmed.is_empty() {
+            self.state.status = "Coding mode set to PLAN (read-only exploration)".into();
+            return SlashDispatchOutcome::accepted(None);
+        }
+        let prompt = crate::workflows::build_plan_prompt(trimmed);
+        let effective = match self.state.coding_mode.prompt_prefix() {
+            Some(prefix) => format!("{prefix}{prompt}"),
+            None => prompt,
+        };
+        SlashDispatchOutcome::accepted(
+            self.queue_or_start_prompt_turn(effective, "Starting structured Plan turn…".into()),
+        )
+    }
+
+    fn dispatch_grill_me_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let prompt = crate::workflows::build_grill_me_prompt(args);
+        let effective = match self.state.coding_mode.prompt_prefix() {
+            Some(prefix) => format!("{prefix}{prompt}"),
+            None => prompt,
+        };
+        SlashDispatchOutcome::accepted(self.queue_or_start_prompt_turn(
+            effective,
+            "Starting /grill-me interactive design interview…".into(),
+        ))
+    }
+
+    fn dispatch_boost_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let prompt = crate::workflows::build_boost_prompt(args);
+        let effective = match self.state.coding_mode.prompt_prefix() {
+            Some(prefix) => format!("{prefix}{prompt}"),
+            None => prompt,
+        };
+        SlashDispatchOutcome::accepted(self.queue_or_start_prompt_turn(
+            effective,
+            "Starting /boost deep analysis & verification turn…".into(),
+        ))
+    }
+
+    fn dispatch_schedule_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let Some(session_id) = self.active_session().map(|s| s.id.clone()) else {
+            self.state.status = "No active session for /schedule.".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        let profile_id = self.active_session_profile_id();
+        match crate::workflows::parse_schedule_args(args) {
+            Ok(action) => {
+                let cmd =
+                    crate::workflows::schedule_action_to_command(action, session_id, profile_id);
+                let method = cmd.method();
+                let is_read = matches!(
+                    cmd,
+                    AppUiCommand::CronList(_) | AppUiCommand::MonitorList(_)
+                );
+                if !is_read && self.state.readonly {
+                    self.state.status = format!("{method} is disabled in read-only mode.");
+                    return SlashDispatchOutcome::Rejected;
+                }
+                self.state.status = format!("Dispatching {method}…");
+                SlashDispatchOutcome::accepted(Some(cmd))
+            }
+            Err(err) => {
+                self.state.status = err;
+                SlashDispatchOutcome::Rejected
+            }
+        }
+    }
+
+    fn dispatch_goal_operator_slash(&mut self, args: &str) -> SlashDispatchOutcome {
+        let Some(session_id) = self.active_autonomy_session_id() else {
+            self.state.status = "No active session for /goal operator.".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        if self.state.readonly {
+            self.state.status = "Goal operator transitions are disabled in read-only mode.".into();
+            return SlashDispatchOutcome::Rejected;
+        }
+        let mut parts = args.splitn(2, char::is_whitespace);
+        let Some(action) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            self.state.status =
+                "Usage: /goal operator <pause|resume|complete|cancel> [reason]".into();
+            return SlashDispatchOutcome::Rejected;
+        };
+        let reason = parts.next().unwrap_or("");
+        let goal_id = self
+            .state
+            .session_autonomy_for(&session_id)
+            .and_then(|a| a.goal.as_ref())
+            .map(|g| g.goal_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "active".into());
+        let profile_id = self.active_session_profile_id();
+        self.state.status = format!("Sending goal operator transition `{action}`…");
+        SlashDispatchOutcome::accepted(Some(crate::workflows::build_goal_operator_transition(
+            session_id, profile_id, goal_id, action, reason,
+        )))
     }
 
     fn dispatch_extensibility_inspect_slash(&mut self, kind: &str) -> SlashDispatchOutcome {
@@ -6843,6 +7027,8 @@ impl Store {
             permission_profile: selected_session
                 .and_then(|session| self.state.permission_profile_for(&session.id)),
             runtime_status,
+            oasp_telemetry: selected_session
+                .and_then(|session| self.state.oasp_telemetry.get(&session.id)),
             model_catalog,
             profile_llm_catalog: self.state.profile_llm_catalog.as_ref(),
             profile_llm_state: self.state.profile_llm_state.as_ref(),
@@ -8591,6 +8777,13 @@ impl Store {
         ) {
             self.state.pending_snapshot_restore = None;
         }
+        if let Some(sid) = self.active_session().map(|s| s.id.clone()) {
+            self.state
+                .oasp_telemetry
+                .entry(sid)
+                .or_default()
+                .record_error_if_eviction(&code, &message);
+        }
         let error = AppUiError { code, message };
         match AppUiEvent::Error(error) {
             AppUiEvent::Error(error) => {
@@ -9108,6 +9301,16 @@ impl Store {
                 let diagnostics = semantic_cache_advertised
                     .then_some(event.diagnostics)
                     .flatten();
+                if let Some(ref diag) = diagnostics {
+                    self.state
+                        .oasp_telemetry
+                        .entry(event.session_id.clone())
+                        .or_default()
+                        .record_cache_diagnostics(
+                            diag.cache_epoch_id.as_deref(),
+                            diag.last_cache_invalidation_reason.as_deref(),
+                        );
+                }
                 self.state
                     .context_lifecycle_mut(&event.session_id)
                     .cache_diagnostics = diagnostics;
@@ -9252,6 +9455,59 @@ impl Store {
                             },
                         ));
                     }
+                }
+                None
+            }
+            ClientEvent::GoalOperatorTransition(val) => {
+                let action = val
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("transition");
+                self.state.status = format!("Goal operator transition `{action}` applied.");
+                None
+            }
+            ClientEvent::CronList(result) => {
+                self.state.cron_jobs_count = Some(result.count);
+                let gw = if result.gateway_running {
+                    "gateway running"
+                } else {
+                    "gateway idle"
+                };
+                self.state.status = format!(
+                    "Scheduled jobs: {} ({gw}{})",
+                    result.count,
+                    if result.truncated { ", truncated" } else { "" }
+                );
+                None
+            }
+            ClientEvent::CronMutation { summary, .. } => {
+                self.state.status = format!("Schedule updated: {summary}");
+                None
+            }
+            ClientEvent::MonitorList(monitors) => {
+                let count = monitors.len();
+                self.state.monitors = monitors;
+                self.state.status = format!("Active monitors: {count}");
+                None
+            }
+            ClientEvent::MonitorMutation { method, monitor } => {
+                if let Some(rec) = monitor {
+                    if let Some(existing) = self
+                        .state
+                        .monitors
+                        .iter_mut()
+                        .find(|m| m.monitor_id == rec.monitor_id)
+                    {
+                        *existing = rec.clone();
+                    } else {
+                        self.state.monitors.push(rec.clone());
+                    }
+                    self.state.status = format!(
+                        "Monitor `{}` ({}) -> {}",
+                        rec.name, rec.monitor_id, rec.status
+                    );
+                } else {
+                    self.state.status = format!("Monitor command `{method}` completed.");
                 }
                 None
             }
@@ -12495,6 +12751,11 @@ impl Store {
                     .session_context_window
                     .insert(event.session_id.clone(), window);
             }
+            self.state
+                .oasp_telemetry
+                .entry(event.session_id.clone())
+                .or_default()
+                .record_token_cost(token_cost);
         }
         // Gap 2 fix #3: surface the `UiRetryBackoff` carried on
         // `metadata.retry` (previously ignored) so the harness status row can
@@ -12712,6 +12973,14 @@ impl Store {
                         ActivityItem::new(ActivityKind::Progress, "peer/updated", summary.clone())
                             .with_session(event.peer_session_id.clone()),
                     );
+                    self.state.swarm_cockpit.push_board_message(
+                        crate::swarm_cockpit::SwarmBoardMessage {
+                            sender: display_name,
+                            recipient: "swarm".into(),
+                            body: summary.clone(),
+                            kind: "status".into(),
+                        },
+                    );
                     self.state.status = summary;
                     None
                 }
@@ -12732,6 +13001,14 @@ impl Store {
                         summary.clone(),
                     )
                     .with_session(event.session_id.clone()),
+                );
+                self.state.swarm_cockpit.push_board_message(
+                    crate::swarm_cockpit::SwarmBoardMessage {
+                        sender: sender.to_string(),
+                        recipient: event.session_id.to_string(),
+                        body: body.to_string(),
+                        kind: "team".into(),
+                    },
                 );
                 self.state.status = summary;
                 None
@@ -13852,10 +14129,41 @@ impl Store {
             // (monitor runtime + background activity feed). This client renders
             // no UI for them yet — ignore explicitly so the match stays
             // exhaustive without changing any state.
-            UiNotification::MonitorUpdated(_)
-            | UiNotification::MonitorFired(_)
-            | UiNotification::MonitorExpired(_)
-            | UiNotification::BackgroundActivity(_) => None,
+            UiNotification::MonitorUpdated(event) => {
+                let rec = event.monitor_state;
+                if event.deleted.unwrap_or(false) {
+                    self.state
+                        .monitors
+                        .retain(|m| m.monitor_id != rec.monitor_id);
+                } else if let Some(existing) = self
+                    .state
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.monitor_id == rec.monitor_id)
+                {
+                    *existing = rec;
+                } else {
+                    self.state.monitors.push(rec);
+                }
+                None
+            }
+            UiNotification::MonitorFired(event) => {
+                let name = event.name.as_deref().unwrap_or(&event.monitor_id);
+                let lines = event.line_count.unwrap_or(1);
+                let msg = format!("Monitor `{name}` fired ({lines} line(s))");
+                self.state.push_activity(
+                    ActivityItem::new(ActivityKind::Progress, "monitor/fired", msg)
+                        .with_session(event.session_id),
+                );
+                None
+            }
+            UiNotification::MonitorExpired(event) => {
+                self.state
+                    .monitors
+                    .retain(|m| m.monitor_id != event.monitor_id);
+                None
+            }
+            UiNotification::BackgroundActivity(_) => None,
         }
     }
 
@@ -15175,6 +15483,13 @@ impl Store {
     }
 
     fn commit_live_reply(&mut self, event: TurnCompletedEvent) -> Option<AppUiCommand> {
+        if let Some(ref usage) = event.token_usage {
+            self.state
+                .oasp_telemetry
+                .entry(event.session_id.clone())
+                .or_default()
+                .record_envelope_usage(usage);
+        }
         self.state.pre_token_turns.remove(&event.session_id);
         self.discard_whitespace_only_native_segment(&event.session_id, &event.turn_id);
         self.state

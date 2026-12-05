@@ -13,15 +13,15 @@ use octos_ui_protocol::ui_protocol::{
     ApprovalCommandDetails, ApprovalDiffDetails, ApprovalFilesystemDetails, ApprovalNetworkDetails,
     ApprovalRequestedEvent, ApprovalSandboxDetails, ApprovalSandboxEscalationDetails,
     ApprovalSandboxEscalationEndpoint, ApprovalScopesListResult, ApprovalTypedDetails,
-    HydratedMessage, MessageDeltaEvent, OutputCursor, PermissionProfileListResult,
+    CronListResult, HydratedMessage, MessageDeltaEvent, OutputCursor, PermissionProfileListResult,
     PermissionProfileSelection, PermissionProfileSetResult, PreviewId, ProfileDeleteResult,
     ProfileListResult, ProfileSetDefaultResult, ProgressUpdatedEvent, SessionForkResult,
     SessionHydrateResult, SessionListResult, SessionOpenParams, SessionOpenResult, SessionOpened,
     SessionRollbackResult, TaskArtifactReadResult, TaskOutputDeltaEvent, TaskOutputReadResult,
     TaskRuntimeState, TaskUpdatedEvent, ThreadGraphGetResult, ToolCompletedEvent,
     ToolProgressEvent, ToolStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
-    TurnStateGetResult, UiCursor, UiNotification, UiPaneSnapshot, UiProtocolCapabilities,
-    WarningEvent, approval_kinds, methods, rpc_error_codes,
+    TurnStateGetResult, UiCursor, UiMonitorRecord, UiNotification, UiPaneSnapshot,
+    UiProtocolCapabilities, WarningEvent, approval_kinds, methods, rpc_error_codes,
 };
 use octos_ui_protocol::ui_protocol::{
     JSON_RPC_VERSION, MAX_TEXT_FRAME_BYTES, RpcRequest, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
@@ -3102,6 +3102,15 @@ impl ProtocolAppUiBackend {
             | AppUiCommand::ProfileLlmDelete(_)
             | AppUiCommand::SnapshotRestore(_)
             | AppUiCommand::SessionFork(_)
+            | AppUiCommand::GoalOperatorTransition(_)
+            | AppUiCommand::CronCreate(_)
+            | AppUiCommand::CronToggle(_)
+            | AppUiCommand::CronDelete(_)
+            | AppUiCommand::CronRunNow(_)
+            | AppUiCommand::MonitorCreate(_)
+            | AppUiCommand::MonitorPause(_)
+            | AppUiCommand::MonitorResume(_)
+            | AppUiCommand::MonitorDelete(_)
             | AppUiCommand::PeerPrepare(_)
             | AppUiCommand::TurnSteer(_)
             | AppUiCommand::ProfileSubProvidersUpsert(_)
@@ -3905,6 +3914,17 @@ fn rpc_request_from_command(
         AppUiCommand::SnapshotList(params) => serde_json::to_value(params),
         AppUiCommand::SnapshotRestore(params) => serde_json::to_value(params),
         AppUiCommand::SessionFork(params) => serde_json::to_value(params),
+        AppUiCommand::GoalOperatorTransition(params) => serde_json::to_value(params),
+        AppUiCommand::CronList(params) => serde_json::to_value(params),
+        AppUiCommand::CronCreate(params) => serde_json::to_value(params),
+        AppUiCommand::CronToggle(params) => serde_json::to_value(params),
+        AppUiCommand::CronDelete(params) => serde_json::to_value(params),
+        AppUiCommand::CronRunNow(params) => serde_json::to_value(params),
+        AppUiCommand::MonitorList(params) => serde_json::to_value(params),
+        AppUiCommand::MonitorCreate(params) => serde_json::to_value(params),
+        AppUiCommand::MonitorPause(params) => serde_json::to_value(params),
+        AppUiCommand::MonitorResume(params) => serde_json::to_value(params),
+        AppUiCommand::MonitorDelete(params) => serde_json::to_value(params),
         AppUiCommand::PeerPrepare(params) => serde_json::to_value(params),
         AppUiCommand::TurnSteer(params) => serde_json::to_value(params),
         AppUiCommand::PeerGather(params) => serde_json::to_value(params),
@@ -4826,6 +4846,51 @@ fn success_response_to_app_event(
             Ok(result) => Ok(Some(ClientEvent::SessionFork(result))),
             Err(err) => Ok(Some(autonomy_decode_error(methods::SESSION_FORK, err))),
         },
+        methods::SESSION_GOAL_OPERATOR_TRANSITION => {
+            Ok(Some(ClientEvent::GoalOperatorTransition(result)))
+        }
+        methods::CRON_LIST => match serde_json::from_value::<CronListResult>(result) {
+            Ok(result) => Ok(Some(ClientEvent::CronList(result))),
+            Err(err) => Ok(Some(autonomy_decode_error(methods::CRON_LIST, err))),
+        },
+        method @ (methods::CRON_CREATE
+        | methods::CRON_TOGGLE
+        | methods::CRON_DELETE
+        | methods::CRON_RUN_NOW) => {
+            let job_id = result
+                .get("job_id")
+                .or_else(|| result.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("ok");
+            Ok(Some(ClientEvent::CronMutation {
+                method: method.to_string(),
+                summary: format!("{method}: {job_id}"),
+            }))
+        }
+        methods::MONITOR_LIST => {
+            let raw_list = result
+                .get("monitors")
+                .cloned()
+                .unwrap_or_else(|| result.clone());
+            match serde_json::from_value::<Vec<UiMonitorRecord>>(raw_list) {
+                Ok(monitors) => Ok(Some(ClientEvent::MonitorList(monitors))),
+                Err(err) => Ok(Some(autonomy_decode_error(methods::MONITOR_LIST, err))),
+            }
+        }
+        method @ (methods::MONITOR_CREATE
+        | methods::MONITOR_PAUSE
+        | methods::MONITOR_RESUME
+        | methods::MONITOR_DELETE) => {
+            let monitor = result
+                .get("monitor")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<UiMonitorRecord>(v).ok())
+                .or_else(|| serde_json::from_value::<UiMonitorRecord>(result).ok());
+            Ok(Some(ClientEvent::MonitorMutation {
+                method: method.to_string(),
+                monitor,
+            }))
+        }
         methods::SESSION_ROLLBACK => {
             match serde_json::from_value::<SessionRollbackResult>(result) {
                 Ok(result) => Ok(Some(ClientEvent::SessionRollback(result))),

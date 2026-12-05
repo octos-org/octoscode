@@ -743,6 +743,8 @@ pub struct MenuAppSnapshot<'a> {
     pub reasoning_display: bool,
     pub permission_profile: Option<octos_ui_protocol::ui_protocol::PermissionProfileSelection>,
     pub runtime_status: Option<&'a SessionRuntimeStatus>,
+    /// Per-session OASP & prompt KV-cache telemetry surfaced in `/cost` and `/context`.
+    pub oasp_telemetry: Option<&'a crate::oasp_telemetry::OaspSessionTelemetry>,
     pub model_catalog: Option<&'a SessionModelCatalog>,
     pub profile_llm_catalog: Option<&'a ProfileLlmCatalogResult>,
     pub profile_llm_state: Option<&'a ProfileLlmListResult>,

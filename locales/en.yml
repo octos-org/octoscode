@@ -1179,6 +1179,18 @@ command:
     desc: Inspect configured project and user hooks.
   plugins:
     desc: Inspect configured project and user plugins.
+  swarm:
+    desc: Open the unified Swarm Cockpit (workers, team board, worktree landing).
+  artifact:
+    desc: Open the interactive artifact picker with GFM/Mermaid preview and $EDITOR handoff.
+  plan:
+    desc: Switch to read-only Plan mode, submit a planning task, or toggle `/plan hud`.
+  grill_me:
+    desc: Run an interactive design interview before implementing changes.
+  boost:
+    desc: Run deep multi-perspective analysis, planning, and rigorous verification.
+  schedule:
+    desc: Manage 5-field cron schedules and zero-token process/file monitors.
   peer:
     desc: "Spin off a peer agent session with a durable brief: /peer [--go] [--worktree] [--cwd <path>] [--n <2-8>] <brief>."
   gather:

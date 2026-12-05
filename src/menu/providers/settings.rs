@@ -655,6 +655,34 @@ pub(super) fn cost_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
                 ),
                 cost_item(usage.estimated_cost_micros_usd),
             ]);
+            if let Some(oasp) = ctx.app.oasp_telemetry
+                && oasp.has_telemetry()
+            {
+                if let Some(pct) = oasp.kv_cache_hit_rate() {
+                    items.push(
+                        MenuItem::new(
+                            "cost.oasp.kv_hit_rate",
+                            format!("KV Cache Hit Rate: {pct:.1}%"),
+                            MenuAction::Noop,
+                        )
+                        .disabled("OASP / prompt prefix cache efficiency"),
+                    );
+                }
+                if oasp.cache_write_tokens > 0 {
+                    items.push(usage_item(
+                        "cost.oasp.cache_write",
+                        "Cache Write Tokens".to_string(),
+                        Some(oasp.cache_write_tokens),
+                    ));
+                }
+                if oasp.reasoning_tokens > 0 {
+                    items.push(usage_item(
+                        "cost.oasp.reasoning",
+                        "Reasoning Tokens".to_string(),
+                        Some(oasp.reasoning_tokens),
+                    ));
+                }
+            }
         } else {
             items.push(
                 MenuItem::new(
@@ -857,41 +885,48 @@ pub(super) fn context_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
 }
 
 pub(super) fn context_cache_diagnostics_preview(ctx: &MenuContext<'_>) -> Option<MenuPreview> {
-    let diagnostics = ctx.app.context_cache_diagnostics?;
     let mut rows = Vec::new();
+    if let Some(diagnostics) = ctx.app.context_cache_diagnostics {
+        if let Some(epoch) = diagnostics.cache_epoch_id.as_deref() {
+            rows.push(MenuPreviewRow {
+                label: t!("menu.context.diagnostics.cache_epoch").into_owned(),
+                value: abbreviate_context_diagnostic_id(epoch),
+            });
+        }
 
-    if let Some(epoch) = diagnostics.cache_epoch_id.as_deref() {
-        rows.push(MenuPreviewRow {
-            label: t!("menu.context.diagnostics.cache_epoch").into_owned(),
-            value: abbreviate_context_diagnostic_id(epoch),
-        });
+        let semantic_head = match (
+            diagnostics.semantic_head_kind.as_deref(),
+            diagnostics.semantic_head_id.as_deref(),
+        ) {
+            (Some(kind), Some(id)) => Some(format!(
+                "{} · {}",
+                humanize_context_diagnostic_label(kind),
+                abbreviate_context_diagnostic_id(id)
+            )),
+            (Some(kind), None) => Some(humanize_context_diagnostic_label(kind)),
+            (None, Some(id)) => Some(abbreviate_context_diagnostic_id(id)),
+            (None, None) => None,
+        };
+        if let Some(value) = semantic_head {
+            rows.push(MenuPreviewRow {
+                label: t!("menu.context.diagnostics.semantic_head").into_owned(),
+                value,
+            });
+        }
+
+        if let Some(reason) = diagnostics.last_cache_invalidation_reason.as_deref() {
+            rows.push(MenuPreviewRow {
+                label: t!("menu.context.diagnostics.last_invalidation").into_owned(),
+                value: humanize_context_diagnostic_label(reason),
+            });
+        }
     }
-
-    let semantic_head = match (
-        diagnostics.semantic_head_kind.as_deref(),
-        diagnostics.semantic_head_id.as_deref(),
-    ) {
-        (Some(kind), Some(id)) => Some(format!(
-            "{} · {}",
-            humanize_context_diagnostic_label(kind),
-            abbreviate_context_diagnostic_id(id)
-        )),
-        (Some(kind), None) => Some(humanize_context_diagnostic_label(kind)),
-        (None, Some(id)) => Some(abbreviate_context_diagnostic_id(id)),
-        (None, None) => None,
-    };
-    if let Some(value) = semantic_head {
-        rows.push(MenuPreviewRow {
-            label: t!("menu.context.diagnostics.semantic_head").into_owned(),
-            value,
-        });
-    }
-
-    if let Some(reason) = diagnostics.last_cache_invalidation_reason.as_deref() {
-        rows.push(MenuPreviewRow {
-            label: t!("menu.context.diagnostics.last_invalidation").into_owned(),
-            value: humanize_context_diagnostic_label(reason),
-        });
+    if let Some(oasp) = ctx.app.oasp_telemetry
+        && oasp.has_telemetry()
+    {
+        for (label, value) in oasp.telemetry_rows() {
+            rows.push(MenuPreviewRow { label, value });
+        }
     }
 
     (!rows.is_empty()).then(|| MenuPreview::KeyValues {

@@ -4,6 +4,14 @@
 use super::*;
 
 pub fn render(frame: &mut impl FrameLike, app: &AppState, palette: Palette) {
+    if app.swarm_cockpit.active {
+        crate::swarm_cockpit::render_swarm_cockpit_overlay(frame, app, palette);
+        return;
+    }
+    if app.artifact_picker.active {
+        crate::artifacts_view::render_artifact_picker_overlay(frame, app, palette);
+        return;
+    }
     if pinned_question::detail_visible(app) {
         pinned_question::render_detail(frame, app, palette);
         return;
@@ -2094,6 +2102,12 @@ pub(super) fn render_status(app: &AppState, palette: Palette) -> Paragraph<'stat
         .as_ref()
         .and_then(|d| d.badge())
         .map(|b| format!("[{b}]"));
+    let kv_chip = active_session_id
+        .as_ref()
+        .and_then(|sid| app.oasp_telemetry.get(sid))
+        .and_then(|t| t.status_badge())
+        .map(|b| format!("[{b}]"));
+    let plan_chip = crate::artifacts_view::plan_checklist_badge(app).map(|b| format!("[{b}]"));
     let (state_marker, state_label, state_style) = if waiting_on_operator {
         (
             "?".to_string(),
@@ -2173,6 +2187,19 @@ pub(super) fn render_status(app: &AppState, palette: Palette) -> Paragraph<'stat
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD)
                 .bg(palette.surface_alt),
+        ),
+        Span::styled(
+            kv_chip.map(|chip| format!(" | {chip}")).unwrap_or_default(),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD)
+                .bg(palette.surface_alt),
+        ),
+        Span::styled(
+            plan_chip
+                .map(|chip| format!(" | {chip}"))
+                .unwrap_or_default(),
+            palette.title().bg(palette.surface_alt),
         ),
         Span::styled(
             cursor_chip

@@ -245,7 +245,10 @@ it by hand.
 | AppUI command | Wire method |
 |---|---|
 | `SnapshotList` | `snapshot/list` |
-| `SnapshotRestore`, `SessionFork` | `snapshot/restore` |
+| `SnapshotRestore`, `SessionFork` | `snapshot/restore`, `session/fork` |
+| `GoalOperatorTransition` | `session/goal/operator_transition` |
+| `CronList`, `CronCreate`, `CronToggle`, `CronDelete`, `CronRunNow` | `cron/list`, `cron/create`, `cron/toggle`, `cron/delete`, `cron/run_now` |
+| `MonitorList`, `MonitorCreate`, `MonitorPause`, `MonitorResume`, `MonitorDelete` | `monitor/list`, `monitor/create`, `monitor/pause`, `monitor/resume`, `monitor/delete` |
 
 ### `peer/`
 
@@ -585,6 +588,10 @@ added without a row here.
 | `src/custom_commands.rs` | Dynamic `.octos/commands/*.md` & `~/.octos/commands/*.md` slash commands with `$ARGUMENTS` expansion. |
 | `src/local_probe.rs` | Loopback local LLM/OASP endpoint prober, presence-only `*_API_KEY` env discovery, neutral sort, and `MenuFormState`. |
 | `src/lsp_diag.rs` | Background workspace toolchain diagnostics (`cargo check`/`tsc`/`ruff`) and `/init` `AGENTS.md` scaffolder. |
+| `src/oasp_telemetry.rs` | First-class OASP local-cluster & KV-cache observability (hit rate %, cache write, 1M context window, `ctx_id` continuations, L1 residency, `-32010` eviction alerts). |
+| `src/swarm_cockpit.rs` | Unified tabbed Swarm Cockpit overlay (workers + budget bars, team message board, macOS-safe inline approvals/steering, safe git worktree landing). |
+| `src/artifacts_view.rs` | Interactive `/artifact` picker overlay with GFM + Unicode ASCII Mermaid preview, `$EDITOR` handoff, and collapsible live `plan/updated` checklist HUD. |
+| `src/workflows.rs` | Antigravity-grade workflow templates (`/plan`, `/grill-me`, `/boost`), `/goal operator`, and `/schedule` parser for 5-field `cron/*` & zero-token `monitor/*` watchers. |
 | `src/markdown.rs` | ~340 | `pulldown-cmark` CommonMark + GFM table/tasklist renderer and fenced code-block extractor. |
 | `src/keymap_config.rs` | ~220 | Declarative `~/.config/octoscode/keymap.toml` bindings and `Ctrl+X` leader-key chord resolver. |
 | `src/fuzzy.rs` | ~120 | Subsequence fuzzy scorer with boundary/basename bonuses for `@` file picker, `Ctrl+P` palette, and `Ctrl+R` history. |

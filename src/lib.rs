@@ -7,6 +7,7 @@ extern crate rust_i18n;
 rust_i18n::i18n!("locales", fallback = "en");
 
 pub mod app;
+pub mod artifacts_view;
 pub mod autonomy;
 pub mod backend_ensure;
 pub mod cli;
@@ -28,17 +29,20 @@ pub mod lsp_diag;
 pub mod markdown;
 pub mod menu;
 pub mod model;
+pub mod oasp_telemetry;
 pub mod profiles;
 pub mod sanitize;
 mod shared_instance;
 pub mod splash;
 pub mod store;
+pub mod swarm_cockpit;
 pub mod terminal_probe;
 pub mod terminal_proto;
 pub mod theme;
 pub mod transport;
 pub mod tui_terminal;
 pub mod viewport;
+pub mod workflows;
 pub mod workspace_team;
 
 #[cfg(test)]

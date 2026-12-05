@@ -267,6 +267,95 @@ impl AppUiBackend for MockAppUiBackend {
                 self.enqueue_turn_script(&params.session_id, params.turn_id);
                 Ok(())
             }
+            AppUiCommand::GoalOperatorTransition(params) => {
+                self.queue
+                    .push_back(ClientEvent::GoalOperatorTransition(serde_json::json!({
+                        "session_id": params.session_id,
+                        "goal_id": params.goal_id,
+                        "action": params.action,
+                        "ok": true,
+                    })));
+                Ok(())
+            }
+            AppUiCommand::CronList(_) => {
+                self.queue.push_back(ClientEvent::CronList(CronListResult {
+                    folder_trigger_supported: false,
+                    jobs: serde_json::json!([]),
+                    count: 0,
+                    gateway_running: true,
+                    truncated: false,
+                }));
+                Ok(())
+            }
+            AppUiCommand::CronCreate(params) => {
+                self.queue.push_back(ClientEvent::CronMutation {
+                    method: methods::CRON_CREATE.into(),
+                    summary: format!("created scheduled job: {}", params.message),
+                });
+                Ok(())
+            }
+            AppUiCommand::CronToggle(params) => {
+                self.queue.push_back(ClientEvent::CronMutation {
+                    method: methods::CRON_TOGGLE.into(),
+                    summary: format!("toggled {} -> {}", params.job_id, params.enabled),
+                });
+                Ok(())
+            }
+            AppUiCommand::CronDelete(params) => {
+                self.queue.push_back(ClientEvent::CronMutation {
+                    method: methods::CRON_DELETE.into(),
+                    summary: format!("deleted {}", params.job_id),
+                });
+                Ok(())
+            }
+            AppUiCommand::CronRunNow(params) => {
+                self.queue.push_back(ClientEvent::CronMutation {
+                    method: methods::CRON_RUN_NOW.into(),
+                    summary: format!("triggered {}", params.job_id),
+                });
+                Ok(())
+            }
+            AppUiCommand::MonitorList(_) => {
+                self.queue.push_back(ClientEvent::MonitorList(Vec::new()));
+                Ok(())
+            }
+            AppUiCommand::MonitorCreate(params) => {
+                let now = Utc::now().timestamp_millis();
+                self.queue.push_back(ClientEvent::MonitorMutation {
+                    method: methods::MONITOR_CREATE.into(),
+                    monitor: Some(UiMonitorRecord {
+                        monitor_id: format!("mon-{}", TurnId::new().0),
+                        session_id: params.session_id,
+                        profile_id: params.profile_id,
+                        name: params.name,
+                        argv: params.argv,
+                        filter_regex: params.filter_regex,
+                        mode: params.mode.unwrap_or_else(|| "poll".into()),
+                        interval_seconds: params.interval_seconds,
+                        batch_ms: params.batch_ms.unwrap_or(500),
+                        max_events_per_hour: params.max_events_per_hour.unwrap_or(60),
+                        persistent: params.persistent.unwrap_or(true),
+                        status: "active".into(),
+                        pause_reason: None,
+                        goal_id: params.goal_id,
+                        last_fired_at_ms: None,
+                        fires_used: 0,
+                        expires_at_ms: None,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    }),
+                });
+                Ok(())
+            }
+            AppUiCommand::MonitorPause(_)
+            | AppUiCommand::MonitorResume(_)
+            | AppUiCommand::MonitorDelete(_) => {
+                self.queue.push_back(ClientEvent::MonitorMutation {
+                    method,
+                    monitor: None,
+                });
+                Ok(())
+            }
             AppUiCommand::SessionFork(params) => {
                 let new_id = SessionKey::new("local", &params.new_chat_id);
                 self.queue

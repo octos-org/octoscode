@@ -964,12 +964,23 @@ pub enum AppUiCommand {
     GetSessionGoal(SessionGoalGetParams),
     SetSessionGoal(SessionGoalSetParams),
     ClearSessionGoal(SessionGoalClearParams),
+    GoalOperatorTransition(octos_ui_protocol::autonomy_rpc::GoalOperatorTransitionParams),
     CreateLoop(LoopCreateParams),
     ListLoops(LoopListParams),
     DeleteLoop(LoopIdParams),
     PauseLoop(LoopIdParams),
     ResumeLoop(LoopIdParams),
     FireLoopNow(LoopIdParams),
+    CronList(octos_ui_protocol::ui_protocol::CronListParams),
+    CronCreate(octos_ui_protocol::ui_protocol::CronCreateParams),
+    CronToggle(octos_ui_protocol::ui_protocol::CronToggleParams),
+    CronDelete(octos_ui_protocol::ui_protocol::CronDeleteParams),
+    CronRunNow(octos_ui_protocol::ui_protocol::CronRunNowParams),
+    MonitorList(octos_ui_protocol::autonomy_rpc::AutonomyListParams),
+    MonitorCreate(octos_ui_protocol::autonomy_rpc::MonitorCreateParams),
+    MonitorPause(octos_ui_protocol::autonomy_rpc::MonitorIdParams),
+    MonitorResume(octos_ui_protocol::autonomy_rpc::MonitorIdParams),
+    MonitorDelete(octos_ui_protocol::autonomy_rpc::MonitorIdParams),
     /// `!`-bang client-local shell exec (Claude Code's `!` model). Runs a
     /// native shell command on the machine octoscode runs on — NOT the
     /// agent's sandboxed server `shell` tool — so it intentionally bypasses
@@ -1079,12 +1090,25 @@ impl AppUiCommand {
             Self::GetSessionGoal(_) => APPUI_METHOD_SESSION_GOAL_GET,
             Self::SetSessionGoal(_) => APPUI_METHOD_SESSION_GOAL_SET,
             Self::ClearSessionGoal(_) => APPUI_METHOD_SESSION_GOAL_CLEAR,
+            Self::GoalOperatorTransition(_) => {
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION
+            }
             Self::CreateLoop(_) => APPUI_METHOD_LOOP_CREATE,
             Self::ListLoops(_) => APPUI_METHOD_LOOP_LIST,
             Self::DeleteLoop(_) => APPUI_METHOD_LOOP_DELETE,
             Self::PauseLoop(_) => APPUI_METHOD_LOOP_PAUSE,
             Self::ResumeLoop(_) => APPUI_METHOD_LOOP_RESUME,
             Self::FireLoopNow(_) => APPUI_METHOD_LOOP_FIRE_NOW,
+            Self::CronList(_) => octos_ui_protocol::ui_protocol::methods::CRON_LIST,
+            Self::CronCreate(_) => octos_ui_protocol::ui_protocol::methods::CRON_CREATE,
+            Self::CronToggle(_) => octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE,
+            Self::CronDelete(_) => octos_ui_protocol::ui_protocol::methods::CRON_DELETE,
+            Self::CronRunNow(_) => octos_ui_protocol::ui_protocol::methods::CRON_RUN_NOW,
+            Self::MonitorList(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_LIST,
+            Self::MonitorCreate(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_CREATE,
+            Self::MonitorPause(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_PAUSE,
+            Self::MonitorResume(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_RESUME,
+            Self::MonitorDelete(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_DELETE,
             // `!`-bang local exec never crosses the wire; the event loop
             // intercepts it before backend dispatch. This pseudo
             // method only exists so diagnostics can name the command.
@@ -5124,6 +5148,19 @@ pub struct AppState {
     pub startup_continue_last: bool,
     /// True when `--fork` was passed at launch to branch the initial session after hydration.
     pub startup_fork_session: bool,
+    /// Per-session OASP & prompt KV-cache telemetry (hit rate, L1 residency, -32010 evictions).
+    pub oasp_telemetry:
+        std::collections::HashMap<SessionKey, crate::oasp_telemetry::OaspSessionTelemetry>,
+    /// Unified Multi-Agent & Swarm Cockpit overlay state (`/swarm`, `Ctrl+X a`).
+    pub swarm_cockpit: crate::swarm_cockpit::SwarmCockpitState,
+    /// Interactive `/artifact` picker & GFM/Mermaid preview overlay state.
+    pub artifact_picker: crate::artifacts_view::ArtifactPickerState,
+    /// Whether the live `plan/updated` checklist HUD chip is collapsed (`/plan hud`).
+    pub plan_hud_collapsed: bool,
+    /// Cached zero-token monitor watchers (`monitor/list`, `monitor/updated`).
+    pub monitors: Vec<octos_ui_protocol::ui_protocol::UiMonitorRecord>,
+    /// Last reported cron job count (`cron/list`).
+    pub cron_jobs_count: Option<usize>,
     /// True when the composer currently holds a large UNEDITED paste, so it
     /// renders as a compact `[paste]` block. Set only by the paste path (real
     /// paste events), cleared on any manual edit (type/delete/clear/submit) —
@@ -7567,6 +7604,12 @@ impl AppState {
             startup_model_override: None,
             startup_continue_last: false,
             startup_fork_session: false,
+            oasp_telemetry: std::collections::HashMap::new(),
+            swarm_cockpit: crate::swarm_cockpit::SwarmCockpitState::default(),
+            artifact_picker: crate::artifacts_view::ArtifactPickerState::default(),
+            plan_hud_collapsed: false,
+            monitors: Vec::new(),
+            cron_jobs_count: None,
             composer_pasted: false,
             composer_paste_span: None,
             composer_drafts: Vec::new(),
@@ -8573,6 +8616,7 @@ impl AppState {
         self.orchestration.remove(session_id);
         self.session_usage.remove(session_id);
         self.session_context_window.remove(session_id);
+        self.oasp_telemetry.remove(session_id);
         self.completed_turns.remove(session_id);
         self.live_reply_epochs.remove(session_id);
         self.errored_turns.remove(session_id);
