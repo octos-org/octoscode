@@ -3878,6 +3878,32 @@ pub(super) enum DiffRowFit {
     Clip,
 }
 
+fn push_diff_content_line_with_spans(
+    lines: &mut Vec<Line<'static>>,
+    palette: Palette,
+    line: &crate::model::DiffPreviewLine,
+    content_spans: Vec<Span<'static>>,
+) {
+    let sign = diff_line_sign(&line.kind);
+    let old_line = line
+        .old_line
+        .map(|line| line.to_string())
+        .unwrap_or_else(|| "-".into());
+    let new_line = line
+        .new_line
+        .map(|line| line.to_string())
+        .unwrap_or_else(|| "-".into());
+    let marker_style = diff_line_marker_style(&line.kind, palette);
+    let gutter_style = diff_line_gutter_style(&line.kind, palette);
+    let mut spans = vec![
+        Span::styled("    ", gutter_style),
+        Span::styled(format!("{sign} "), marker_style),
+        Span::styled(format!("{old_line:>4} {new_line:>4} "), gutter_style),
+    ];
+    spans.extend(content_spans);
+    lines.push(Line::from(spans));
+}
+
 pub(super) fn push_diff_content_line(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
@@ -4051,8 +4077,68 @@ pub(super) fn push_diff_hunk_body(
         rows.len() - shown
     } else {
         let shown = max_rows.unwrap_or(hunk_lines.len()).min(hunk_lines.len());
-        for line in hunk_lines.iter().take(shown) {
-            push_diff_content_line(lines, palette, line, wrap_width, fit);
+        let slice = &hunk_lines[..shown];
+        if matches!(fit, DiffRowFit::Clip) {
+            // Pair contiguous `-` and `+` runs for intra-line word-level emphasis
+            // while keeping an exact 1:1 row mapping for modal scroll geometry.
+            let mut idx = 0;
+            while idx < slice.len() {
+                if diff_line_sign(&slice[idx].kind) == "-" {
+                    let del_start = idx;
+                    while idx < slice.len() && diff_line_sign(&slice[idx].kind) == "-" {
+                        idx += 1;
+                    }
+                    let del_end = idx;
+                    let add_start = idx;
+                    while idx < slice.len() && diff_line_sign(&slice[idx].kind) == "+" {
+                        idx += 1;
+                    }
+                    let add_end = idx;
+                    let pair_count = (del_end - del_start).min(add_end - add_start);
+                    let mut paired_old: Vec<Vec<Span<'static>>> = Vec::with_capacity(pair_count);
+                    let mut paired_new: Vec<Vec<Span<'static>>> = Vec::with_capacity(pair_count);
+                    for p in 0..pair_count {
+                        let (o, n) = crate::diff_view::highlight_word_diff_pair(
+                            &slice[del_start + p].content,
+                            &slice[add_start + p].content,
+                            palette,
+                        );
+                        paired_old.push(o);
+                        paired_new.push(n);
+                    }
+                    for (offset, line) in slice[del_start..del_end].iter().enumerate() {
+                        if let Some(word_spans) = paired_old.get(offset) {
+                            push_diff_content_line_with_spans(
+                                lines,
+                                palette,
+                                line,
+                                word_spans.clone(),
+                            );
+                        } else {
+                            push_diff_content_line(lines, palette, line, wrap_width, fit);
+                        }
+                    }
+                    for (offset, line) in slice[add_start..add_end].iter().enumerate() {
+                        if let Some(word_spans) = paired_new.get(offset) {
+                            push_diff_content_line_with_spans(
+                                lines,
+                                palette,
+                                line,
+                                word_spans.clone(),
+                            );
+                        } else {
+                            push_diff_content_line(lines, palette, line, wrap_width, fit);
+                        }
+                    }
+                } else {
+                    push_diff_content_line(lines, palette, &slice[idx], wrap_width, fit);
+                    idx += 1;
+                }
+            }
+        } else {
+            for line in slice {
+                push_diff_content_line(lines, palette, line, wrap_width, fit);
+            }
         }
         hunk_lines.len() - shown
     }

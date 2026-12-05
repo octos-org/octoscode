@@ -263,3 +263,79 @@ pub(super) fn file_picker_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
         mode: MenuMode::SingleSelect,
     })
 }
+
+/// Fuzzy Command Palette (`Ctrl+P` / `Ctrl+X p`): quick TUI actions + every
+/// visible slash command in one searchable fuzzy picker.
+pub(super) fn command_palette_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
+    let mut items = vec![
+        MenuItem::new(
+            "palette.editor",
+            "Edit prompt in $EDITOR (Ctrl+X e)",
+            MenuAction::Local(LocalAction::OpenExternalEditor),
+        )
+        .with_description("Suspend TUI and edit the current composer draft in $VISUAL/$EDITOR"),
+        MenuItem::new(
+            "palette.copy_code",
+            "Copy last code block (Ctrl+X y)",
+            MenuAction::Local(LocalAction::CopyLastCodeBlock),
+        )
+        .with_description("Copy the most recent assistant fenced code block to the clipboard"),
+        MenuItem::new(
+            "palette.transcript_search",
+            "Search transcript (Ctrl+X f)",
+            MenuAction::Local(LocalAction::OpenTranscriptSearch),
+        )
+        .with_description("Find matching messages in the active conversation"),
+        MenuItem::new(
+            "palette.history_search",
+            "Reverse history search (Ctrl+R / Ctrl+X r)",
+            MenuAction::Local(LocalAction::OpenHistorySearch),
+        )
+        .with_description("Fuzzy-search previously submitted prompts"),
+        MenuItem::new(
+            "palette.sessions",
+            "Switch session (Ctrl+S)",
+            MenuAction::OpenMenu(MenuId::from(crate::menu::registry::MENU_SESSIONS)),
+        )
+        .with_description("Open the session and peer switcher"),
+        MenuItem::new(
+            "palette.theme",
+            "Switch color theme (/theme)",
+            MenuAction::OpenMenu(MenuId::from(MENU_THEME)),
+        )
+        .with_description("Choose a built-in or custom TOML palette"),
+        MenuItem::new(
+            "palette.model",
+            "Switch model (/model)",
+            MenuAction::OpenMenu(MenuId::from(MENU_MODEL)),
+        )
+        .with_description("Inspect or switch the active LLM model"),
+    ];
+
+    for spec in crate::menu::core_command_specs() {
+        let slash = spec.slash_name();
+        let mut item = MenuItem::new(
+            format!("cmd.{}", spec.name),
+            slash.clone(),
+            MenuAction::Local(LocalAction::RunSlashCommand(slash)),
+        );
+        if !spec.description.is_empty() {
+            item = item.with_description(spec.description.to_string());
+        }
+        items.push(item);
+    }
+
+    let _ = ctx;
+    MenuBuildResult::Ready(MenuSpec {
+        id: MenuId::from(crate::menu::registry::MENU_COMMAND_PALETTE),
+        title: "Command Palette".to_string(),
+        subtitle: Some("Type to fuzzy-filter actions and slash commands".to_string()),
+        items,
+        tabs: Vec::new(),
+        searchable: true,
+        search_placeholder: Some("Type a command or action...".to_string()),
+        footer_hint: Some("Enter run · Esc close".to_string()),
+        preview: None,
+        mode: MenuMode::SingleSelect,
+    })
+}

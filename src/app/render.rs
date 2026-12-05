@@ -135,6 +135,7 @@ pub fn render_viewport_with_finalization(
         // distinct top pane instead of mingling with the streaming reply.
         render_btw_overlay(frame, app, palette, root[0]);
     }
+    render_inline_search_overlay(frame, app, palette, root[0]);
     if let Some(menu) = active_menu.as_ref() {
         menu_render::render_menu_surface(frame, root[1], menu, palette);
     }
@@ -365,6 +366,7 @@ pub(super) fn render_chat_layout(frame: &mut impl FrameLike, app: &AppState, pal
         // `/btw` aside floats over the top of the transcript as a distinct pane.
         render_btw_overlay(frame, app, palette, areas.transcript);
     }
+    render_inline_search_overlay(frame, app, palette, areas.transcript);
     if let Some(menu) = active_menu.as_ref() {
         menu_render::render_menu_surface(frame, areas.menu, menu, palette);
     }
@@ -2382,7 +2384,17 @@ fn diff_preview_modal_lines(
 
     lines
         .into_iter()
-        .map(|line| Line::from(clip_line_spans(line.spans, inner_width)))
+        .map(|line| {
+            if diff.scroll_x > 0 {
+                Line::from(crate::diff_view::slice_spans_horizontal(
+                    &line.spans,
+                    diff.scroll_x,
+                    inner_width,
+                ))
+            } else {
+                Line::from(clip_line_spans(line.spans, inner_width))
+            }
+        })
         .collect()
 }
 
@@ -2481,12 +2493,23 @@ pub(super) fn render_artifact_detail_modal(
         Line::from(""),
     ];
 
-    lines.extend(
-        artifact
-            .content
-            .lines()
-            .map(|line| Line::from(Span::styled(line.to_string(), palette.text()))),
-    );
+    let body_width = usize::from(area.width.saturating_sub(4)).max(24);
+    if crate::markdown::contains_gfm_table_or_tasklist(&artifact.content)
+        || artifact.content.contains("```")
+    {
+        lines.extend(crate::markdown::render_gfm_markdown(
+            &artifact.content,
+            body_width,
+            palette,
+        ));
+    } else {
+        lines.extend(
+            artifact
+                .content
+                .lines()
+                .map(|line| Line::from(Span::styled(line.to_string(), palette.text()))),
+        );
+    }
 
     let visible_height = usize::from(area.height.saturating_sub(2)).max(1);
     let max_scroll = lines.len().saturating_sub(visible_height);
@@ -2592,4 +2615,90 @@ pub(super) fn render_turn_state_detail_modal(
 
     frame.render_widget(Clear, area);
     frame.render_widget(pane, area);
+}
+
+/// Sleek floating bottom overlay for inline transcript search (`Ctrl+X f`) and
+/// fuzzy reverse-history search (`Ctrl+R` / `Ctrl+X r`). Renders over the
+/// bottom rows of the transcript/live-tail pane without altering viewport height.
+pub(super) fn render_inline_search_overlay(
+    frame: &mut impl FrameLike,
+    app: &AppState,
+    palette: Palette,
+    host: Rect,
+) {
+    if host.width < 12 || host.height < 3 {
+        return;
+    }
+    if app.history_search.active {
+        let row_count = (app.history_search.matches.len().clamp(1, 6) + 2) as u16;
+        let height = row_count.min(host.height);
+        let area = Rect::new(host.x, host.y + host.height - height, host.width, height);
+        let mut lines = Vec::new();
+        if app.history_search.matches.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No matching prompt history",
+                palette.muted(),
+            )));
+        } else {
+            for (idx, entry) in app.history_search.matches.iter().take(6).enumerate() {
+                let selected = idx == app.history_search.selected;
+                let prefix = if selected { "› " } else { "  " };
+                let style = if selected {
+                    palette.selected()
+                } else {
+                    palette.text()
+                };
+                let one_line = entry.replace(['\n', '\r'], " ↵ ");
+                lines.push(Line::from(Span::styled(
+                    format!("{prefix}{one_line}"),
+                    style,
+                )));
+            }
+        }
+        let title = format!("Reverse History Search: {}", app.history_search.query);
+        let widget = Paragraph::new(Text::from(lines)).block(
+            titled_block(
+                title,
+                palette,
+                true,
+                Some("Enter accept · ↑/↓ select · Esc cancel".into()),
+            )
+            .border_style(palette.selected()),
+        );
+        frame.render_widget(Clear, area);
+        frame.render_widget(widget, area);
+        return;
+    }
+
+    if app.transcript_search.active {
+        let height = 3u16.min(host.height);
+        let area = Rect::new(host.x, host.y + host.height - height, host.width, height);
+        let match_info = if app.transcript_search.query.trim().is_empty() {
+            "Type to search transcript".to_string()
+        } else if app.transcript_search.matches.is_empty() {
+            "0 matches".to_string()
+        } else {
+            let cur = app.transcript_search.selected + 1;
+            let total = app.transcript_search.matches.len();
+            let excerpt = app
+                .transcript_search
+                .matches
+                .get(app.transcript_search.selected)
+                .map(|(_, ex)| ex.as_str())
+                .unwrap_or_default();
+            format!("[{cur}/{total}] {excerpt}")
+        };
+        let title = format!("Find: {}", app.transcript_search.query);
+        let widget = Paragraph::new(Line::from(Span::styled(match_info, palette.text()))).block(
+            titled_block(
+                title,
+                palette,
+                true,
+                Some("Enter/↓ next · ↑ prev · Esc close".into()),
+            )
+            .border_style(palette.selected()),
+        );
+        frame.render_widget(Clear, area);
+        frame.render_widget(widget, area);
+    }
 }

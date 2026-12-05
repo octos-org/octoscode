@@ -13,6 +13,8 @@ use crate::menu::types::{
 };
 
 pub const MENU_HELP: &str = "help";
+/// Fuzzy command palette (`Ctrl+P` / `Ctrl+X p`) listing quick actions and slash commands.
+pub const MENU_COMMAND_PALETTE: &str = "command-palette";
 pub const MENU_ONBOARD: &str = "onboard";
 pub const MENU_ONBOARD_LANGUAGE: &str = "onboard-language";
 pub const MENU_ONBOARD_FAMILY: &str = "onboard-family";

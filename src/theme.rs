@@ -145,6 +145,199 @@ impl Palette {
     }
 }
 
+/// Terminal color capability tier detected from `NO_COLOR`, `COLORTERM`, and `TERM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    TrueColor,
+    Ansi256,
+    Ansi16,
+    NoColor,
+}
+
+impl ColorDepth {
+    pub fn detect() -> Self {
+        Self::detect_from(
+            std::env::var_os("NO_COLOR").is_some(),
+            std::env::var("COLORTERM").ok().as_deref(),
+            std::env::var("TERM").ok().as_deref(),
+        )
+    }
+
+    pub fn detect_from(no_color: bool, colorterm: Option<&str>, term: Option<&str>) -> Self {
+        if no_color {
+            return Self::NoColor;
+        }
+        if let Some(ct) = colorterm {
+            let low = ct.to_ascii_lowercase();
+            if low.contains("truecolor") || low.contains("24bit") {
+                return Self::TrueColor;
+            }
+        }
+        if let Some(t) = term {
+            let low = t.to_ascii_lowercase();
+            if low.contains("256color")
+                || low.contains("kitty")
+                || low.contains("wezterm")
+                || low.contains("ghostty")
+            {
+                return Self::Ansi256;
+            }
+            if low == "dumb" {
+                return Self::NoColor;
+            }
+        }
+        Self::Ansi16
+    }
+
+    /// Degrade an RGB color cleanly to the target terminal capability tier.
+    pub fn adapt_color(self, color: Color) -> Color {
+        match (self, color) {
+            (Self::TrueColor, c) => c,
+            (Self::NoColor, _) => Color::Reset,
+            (Self::Ansi256, Color::Rgb(r, g, b)) => Color::Indexed(rgb_to_ansi256(r, g, b)),
+            (Self::Ansi16, Color::Rgb(r, g, b)) => rgb_to_ansi16(r, g, b),
+            (_, c) => c,
+        }
+    }
+}
+
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    if r.abs_diff(g) < 8 && g.abs_diff(b) < 8 {
+        if r < 8 {
+            return 16;
+        }
+        if r > 248 {
+            return 231;
+        }
+        let gray = (((r as u16).saturating_sub(8) * 24) / 247) as u8;
+        return 232 + gray.min(23);
+    }
+    let ri = (r as u16 * 5 / 255) as u8;
+    let gi = (g as u16 * 5 / 255) as u8;
+    let bi = (b as u16 * 5 / 255) as u8;
+    16 + 36 * ri + 6 * gi + bi
+}
+
+fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> Color {
+    let bright = r > 170 || g > 170 || b > 170;
+    let r_on = r >= 110;
+    let g_on = g >= 110;
+    let b_on = b >= 110;
+    match (r_on, g_on, b_on, bright) {
+        (false, false, false, _) => Color::Black,
+        (true, false, false, false) => Color::Red,
+        (true, false, false, true) => Color::LightRed,
+        (false, true, false, false) => Color::Green,
+        (false, true, false, true) => Color::LightGreen,
+        (true, true, false, false) => Color::Yellow,
+        (true, true, false, true) => Color::LightYellow,
+        (false, false, true, false) => Color::Blue,
+        (false, false, true, true) => Color::LightBlue,
+        (true, false, true, false) => Color::Magenta,
+        (true, false, true, true) => Color::LightMagenta,
+        (false, true, true, false) => Color::Cyan,
+        (false, true, true, true) => Color::LightCyan,
+        (true, true, true, false) => Color::Gray,
+        (true, true, true, true) => Color::White,
+    }
+}
+
+fn parse_hex_color(hex: &str) -> Option<Color> {
+    let s = hex.trim().strip_prefix('#')?;
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CustomThemeToml {
+    surface: Option<String>,
+    surface_alt: Option<String>,
+    frame: Option<String>,
+    accent: Option<String>,
+    highlight: Option<String>,
+    text: Option<String>,
+    muted: Option<String>,
+    success: Option<String>,
+    success_bg: Option<String>,
+    danger: Option<String>,
+    danger_bg: Option<String>,
+    diff_context_bg: Option<String>,
+}
+
+impl Palette {
+    pub fn adapted_for(mut self, depth: ColorDepth) -> Self {
+        self.surface = depth.adapt_color(self.surface);
+        self.surface_alt = depth.adapt_color(self.surface_alt);
+        self.frame = depth.adapt_color(self.frame);
+        self.accent = depth.adapt_color(self.accent);
+        self.highlight = depth.adapt_color(self.highlight);
+        self.text = depth.adapt_color(self.text);
+        self.muted = depth.adapt_color(self.muted);
+        self.success = depth.adapt_color(self.success);
+        self.success_bg = depth.adapt_color(self.success_bg);
+        self.danger = depth.adapt_color(self.danger);
+        self.danger_bg = depth.adapt_color(self.danger_bg);
+        self.diff_context_bg = depth.adapt_color(self.diff_context_bg);
+        self
+    }
+
+    pub fn from_toml_str(toml_src: &str, base: Self) -> Result<Self, toml::de::Error> {
+        let parsed: CustomThemeToml = toml::from_str(toml_src)?;
+        let mut p = base;
+        if let Some(c) = parsed.surface.as_deref().and_then(parse_hex_color) {
+            p.surface = c;
+        }
+        if let Some(c) = parsed.surface_alt.as_deref().and_then(parse_hex_color) {
+            p.surface_alt = c;
+        }
+        if let Some(c) = parsed.frame.as_deref().and_then(parse_hex_color) {
+            p.frame = c;
+        }
+        if let Some(c) = parsed.accent.as_deref().and_then(parse_hex_color) {
+            p.accent = c;
+        }
+        if let Some(c) = parsed.highlight.as_deref().and_then(parse_hex_color) {
+            p.highlight = c;
+        }
+        if let Some(c) = parsed.text.as_deref().and_then(parse_hex_color) {
+            p.text = c;
+        }
+        if let Some(c) = parsed.muted.as_deref().and_then(parse_hex_color) {
+            p.muted = c;
+        }
+        if let Some(c) = parsed.success.as_deref().and_then(parse_hex_color) {
+            p.success = c;
+        }
+        if let Some(c) = parsed.success_bg.as_deref().and_then(parse_hex_color) {
+            p.success_bg = c;
+        }
+        if let Some(c) = parsed.danger.as_deref().and_then(parse_hex_color) {
+            p.danger = c;
+        }
+        if let Some(c) = parsed.danger_bg.as_deref().and_then(parse_hex_color) {
+            p.danger_bg = c;
+        }
+        if let Some(c) = parsed.diff_context_bg.as_deref().and_then(parse_hex_color) {
+            p.diff_context_bg = c;
+        }
+        Ok(p)
+    }
+
+    pub fn load_custom_theme(name: &str) -> Option<Self> {
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return None;
+        }
+        let dir = crate::cli::default_config_path()?.parent()?.join("themes");
+        let body = std::fs::read_to_string(dir.join(format!("{name}.toml"))).ok()?;
+        Self::from_toml_str(&body, Self::for_theme(ThemeName::Codex)).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::style::Color;
@@ -200,5 +393,31 @@ mod tests {
         assert_ne!(palette.highlight, Color::LightGreen);
         assert_ne!(palette.success, Color::Green);
         assert_ne!(palette.success, Color::LightGreen);
+    }
+
+    #[test]
+    fn color_depth_degrades_rgb_and_loads_custom_toml_theme() {
+        assert_eq!(
+            super::ColorDepth::detect_from(false, Some("truecolor"), Some("xterm-256color")),
+            super::ColorDepth::TrueColor
+        );
+        assert_eq!(
+            super::ColorDepth::detect_from(false, None, Some("xterm-256color")),
+            super::ColorDepth::Ansi256
+        );
+        assert_eq!(
+            super::ColorDepth::detect_from(true, Some("truecolor"), Some("xterm-256color")),
+            super::ColorDepth::NoColor
+        );
+        let p256 = Palette::for_theme(ThemeName::Codex).adapted_for(super::ColorDepth::Ansi256);
+        assert!(matches!(p256.accent, Color::Indexed(_)));
+        let custom = Palette::from_toml_str(
+            r##"accent = "#ff5500"
+text = "#eeeeee""##,
+            Palette::for_theme(ThemeName::Codex),
+        )
+        .expect("custom toml parses");
+        assert_eq!(custom.accent, Color::Rgb(0xff, 0x55, 0x00));
+        assert_eq!(custom.text, Color::Rgb(0xee, 0xee, 0xee));
     }
 }

@@ -70,6 +70,11 @@ rustix = "1.1.4"
 # SIGCONT via the async-signal-safe flag pattern (0.3.18 is already in the
 # tree transitively via crossterm/signal-hook-mio).
 signal-hook = "0.3.18"
+# M3 TUI engine upgrades: .gitignore-aware file picker, GFM markdown, intra-line word diff, TOML themes/keymaps.
+ignore = "0.4"
+toml = "0.8"
+pulldown-cmark = { version = "0.13", default-features = false }
+similar = "2"
 # Optional in-process OLP fallback so single-binary installs (`cargo install`,
 # Homebrew, npm) keep `octoscode olp` / `outer-duty` working when sibling
 # `octoloop` is not separately installed.

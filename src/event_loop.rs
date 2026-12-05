@@ -44,12 +44,18 @@ use crate::{
 /// Poll timeout while idle. Short enough that input stays responsive; we redraw
 /// on change (see `draw_dirty`), not on this tick, so this does not cause the
 /// 40×/sec repaint that wiped selections in the old alt-screen model.
-const UI_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Active streaming / animation poll timeout (~60fps) for butter-smooth TUI motion.
+const ACTIVE_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Idle poll cadence when no turn is active (wakes immediately on keystrokes,
+/// zero redraws while idle).
+const UI_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const INITIAL_CAPABILITIES_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 const INITIAL_CAPABILITIES_HANDSHAKE_POLL: Duration = Duration::from_millis(10);
-/// Redraw cadence while a turn is active, so the spinner/status animates without
-/// a fixed-rate repaint when nothing is happening.
-const ANIMATION_INTERVAL: Duration = Duration::from_millis(120);
+/// Redraw cadence while a turn is active, so the spinner/status animates smoothly
+/// without fixed-rate repaints when idle.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
+/// Leader-key chord timeout (`Ctrl+X` followed by a letter).
+const LEADER_CHORD_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_BACKEND_EVENTS_PER_TICK: usize = 512;
 /// Cap on queued terminal input events handled per frame. High enough that a
 /// momentum-scroll burst coalesces into one repaint, low enough that a
@@ -130,6 +136,13 @@ fn restore_terminal_for_suspend(guard: &mut TerminalGuard) {
         guard.saved_visible_history_extent = None;
         guard.saved_inline_screen_size = None;
     }
+    crate::terminal_proto::try_pop_kitty_keyboard(&mut stdout, guard.kitty_keyboard_active);
+    let _ = std::io::Write::write_all(
+        &mut stdout,
+        crate::terminal_proto::CursorShape::Default
+            .decscusr_sequence()
+            .as_bytes(),
+    );
     let _ = disable_raw_mode();
     let _ = execute!(stdout, DisableBracketedPaste, DisableFocusChange, Show);
     let _ = io::Write::flush(&mut stdout);
@@ -173,6 +186,9 @@ where
     let mut stdout = io::stdout();
     enable_raw_mode()?;
     execute!(stdout, EnableBracketedPaste, EnableFocusChange)?;
+    if guard.kitty_keyboard_active {
+        let _ = crate::terminal_proto::try_push_kitty_keyboard(&mut stdout);
+    }
     if app::wants_mouse_capture(&store.state) {
         execute!(stdout, EnableMouseCapture)?;
         guard.mouse_captured = true;
@@ -211,6 +227,7 @@ pub fn run(cli: Cli) -> Result<()> {
     // NO app mode key. We also deliberately do NOT `EnableMouseCapture`, which
     // would route click-drag to the app and defeat native selection.
     execute!(stdout, EnableBracketedPaste, EnableFocusChange)?;
+    let kitty_keyboard_active = crate::terminal_proto::try_push_kitty_keyboard(&mut stdout);
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = InlineTerminal::new(backend)?;
     let mut guard = TerminalGuard {
@@ -219,6 +236,7 @@ pub fn run(cli: Cli) -> Result<()> {
         saved_visible_history_extent: None,
         saved_inline_screen_size: None,
         mouse_captured: false,
+        kitty_keyboard_active,
         live_inline_viewport: None,
     };
     // Track the inline viewport from frame one so Drop can clear exactly the
@@ -244,6 +262,7 @@ pub fn run(cli: Cli) -> Result<()> {
     // recall works from the first keystroke; preserved across snapshot replays
     // by `Store::apply_event`.
     store.state.composer_history = crate::history::ComposerHistory::load_from_default_path();
+    store.state.keymap = crate::keymap_config::KeymapConfig::load_default();
     // Suspend/resume resilience (OUTER_LOOP_REVIEW #10.1): Ctrl+Z delivers
     // SIGTSTP; the flag handler defers the real work to the main loop, which
     // restores the terminal, re-raises SIGTSTP under the default disposition
@@ -320,6 +339,14 @@ pub fn run(cli: Cli) -> Result<()> {
         dirty = true;
     }
     let mut last_animation = Instant::now();
+    let mut was_turn_active = store.state.run_state.is_active();
+    let mut had_pending_decision = app::active_session_has_pending_decision(&store.state);
+    let mut last_window_title = String::new();
+    let mut last_cursor_shape = crate::terminal_proto::CursorShape::Default;
+    let project_label = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "workspace".to_string());
 
     loop {
         // SIGTSTP/SIGCONT recovery (OUTER_LOOP_REVIEW #10.1). Order matters:
@@ -388,8 +415,77 @@ pub fn run(cli: Cli) -> Result<()> {
             dirty = false;
         }
 
+        // Sync OSC 0 dynamic window title and DECSCUSR Vim cursor shape only on transitions.
+        {
+            use std::io::Write as _;
+            let mut out = io::stdout();
+            let title_seq = crate::terminal_proto::osc_window_title(&project_label, turn_active);
+            if title_seq != last_window_title {
+                let _ = out.write_all(title_seq.as_bytes());
+                let _ = out.flush();
+                last_window_title = title_seq;
+            }
+            let desired_shape = if store.state.vim_mode {
+                match store.state.composer_mode {
+                    crate::model::ComposerMode::Normal => {
+                        crate::terminal_proto::CursorShape::SteadyBlock
+                    }
+                    crate::model::ComposerMode::Insert => {
+                        crate::terminal_proto::CursorShape::SteadyBar
+                    }
+                }
+            } else {
+                crate::terminal_proto::CursorShape::Default
+            };
+            if desired_shape != last_cursor_shape {
+                let _ = out.write_all(desired_shape.decscusr_sequence().as_bytes());
+                let _ = out.flush();
+                last_cursor_shape = desired_shape;
+            }
+            // Emit OSC 9/777 desktop notification when unfocused and a turn finishes or needs input.
+            let has_pending_decision = app::active_session_has_pending_decision(&store.state);
+            let use_osc9 = std::env::var("TERM_PROGRAM")
+                .map(|v| v.eq_ignore_ascii_case("iTerm.app") || v.eq_ignore_ascii_case("WezTerm"))
+                .unwrap_or(false);
+            if !store.state.terminal_focused {
+                if was_turn_active && !turn_active {
+                    let seq = crate::terminal_proto::osc_desktop_notification(
+                        "octoscode",
+                        "Turn complete",
+                        use_osc9,
+                    );
+                    let _ = out.write_all(seq.as_bytes());
+                    let _ = out.flush();
+                } else if !had_pending_decision && has_pending_decision {
+                    let seq = crate::terminal_proto::osc_desktop_notification(
+                        "octoscode",
+                        "Input required",
+                        use_osc9,
+                    );
+                    let _ = out.write_all(seq.as_bytes());
+                    let _ = out.flush();
+                }
+            }
+            was_turn_active = turn_active;
+            had_pending_decision = has_pending_decision;
+        }
+
+        // Clean external `$EDITOR` handoff (`Ctrl+X e` or Command Palette).
+        if store.state.pending_external_editor {
+            store.state.pending_external_editor = false;
+            run_external_editor_with_terminal(
+                &mut terminal,
+                &mut guard,
+                &mut store,
+                &mut scrollback,
+            )?;
+            input_state.reset_paste_state();
+            dirty = true;
+            continue;
+        }
+
         let poll = if turn_active {
-            ANIMATION_INTERVAL.min(UI_EVENT_POLL_INTERVAL)
+            ACTIVE_EVENT_POLL_INTERVAL
         } else {
             UI_EVENT_POLL_INTERVAL
         };
@@ -546,7 +642,11 @@ fn draw<B>(
 where
     B: Backend + io::Write,
 {
+    #[cfg(test)]
     let palette = Palette::for_theme(store.state.theme);
+    #[cfg(not(test))]
+    let palette =
+        Palette::for_theme(store.state.theme).adapted_for(crate::theme::ColorDepth::detect());
 
     if app::wants_fullscreen_overlay(&store.state)
         || store.state.scroll_mode == crate::cli::ScrollMode::Sticky
@@ -751,6 +851,10 @@ where
 /// swallowed: the copy is best-effort UX, never load-bearing, and the status
 /// line already reflected the attempt.
 fn flush_pending_clipboard(store: &mut Store) -> bool {
+    #[cfg(not(test))]
+    if let Some(text) = store.state.pending_clipboard.as_deref() {
+        let _ = crate::clipboard::try_write_native_clipboard(text);
+    }
     flush_pending_clipboard_to(store, &mut io::stdout())
 }
 
@@ -903,6 +1007,78 @@ struct LocalShellHandoffOutcome {
 /// restore the inline TUI afterwards. The handoff stays on the normal screen:
 /// child output remains in native scrollback after return instead of flashing
 /// briefly in an alternate screen and disappearing.
+/// Cleanly suspend TUI modes, launch `$VISUAL`/`$EDITOR` on the current
+/// composer draft, and restore raw/paste/focus/Kitty modes afterwards.
+fn run_external_editor_with_terminal<B>(
+    terminal: &mut InlineTerminal<B>,
+    guard: &mut TerminalGuard,
+    store: &mut Store,
+    scrollback: &mut ScrollbackTracker,
+) -> Result<()>
+where
+    B: Backend + io::Write,
+{
+    let prior_mode = guard.mode;
+    let mouse_was_captured = guard.mouse_captured;
+    guard.sync_mouse_capture(terminal, false)?;
+    guard.leave_alt_screen(terminal)?;
+    terminal.clear()?;
+
+    #[cfg(not(test))]
+    {
+        crate::terminal_proto::try_pop_kitty_keyboard(
+            terminal.backend_mut(),
+            guard.kitty_keyboard_active,
+        );
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            DisableBracketedPaste,
+            DisableFocusChange,
+            Show
+        );
+    }
+
+    let edit_result = crate::composer::edit_in_external_editor(&store.state.composer);
+
+    #[cfg(not(test))]
+    {
+        let _ = enable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange
+        );
+        if guard.kitty_keyboard_active {
+            let _ = crate::terminal_proto::try_push_kitty_keyboard(terminal.backend_mut());
+        }
+    }
+
+    if prior_mode == RenderMode::AltScreen {
+        let _ = guard.enter_alt_screen(terminal);
+    }
+    if mouse_was_captured {
+        let _ = guard.sync_mouse_capture(terminal, true);
+    }
+    scrollback.mark_flushed_stale();
+    terminal.invalidate_viewport();
+    let _ = terminal.clear();
+
+    match edit_result {
+        Ok(Some(updated)) => {
+            store.state.replace_composer_from_external_editor(updated);
+            store.state.status = "Updated composer draft from external editor".into();
+        }
+        Ok(None) => {
+            store.state.status = "External editor closed without changes".into();
+        }
+        Err(err) => {
+            store.state.status = format!("External editor failed: {err}");
+        }
+    }
+    Ok(())
+}
+
 fn run_local_shell_with_terminal<B>(
     terminal: &mut InlineTerminal<B>,
     guard: &mut TerminalGuard,
@@ -926,6 +1102,10 @@ where
 
     #[cfg(not(test))]
     {
+        crate::terminal_proto::try_pop_kitty_keyboard(
+            terminal.backend_mut(),
+            guard.kitty_keyboard_active,
+        );
         disable_raw_mode()?;
         if let Err(error) = execute!(
             terminal.backend_mut(),
@@ -942,6 +1122,9 @@ where
                 EnableBracketedPaste,
                 EnableFocusChange
             );
+            if guard.kitty_keyboard_active {
+                let _ = crate::terminal_proto::try_push_kitty_keyboard(terminal.backend_mut());
+            }
             return Err(error.into());
         }
     }
@@ -970,6 +1153,9 @@ where
         ) && restore_error.is_none()
         {
             restore_error = Some(error.into());
+        }
+        if guard.kitty_keyboard_active {
+            let _ = crate::terminal_proto::try_push_kitty_keyboard(terminal.backend_mut());
         }
     }
 
@@ -1234,7 +1420,15 @@ pub fn handle_terminal_event(store: &mut Store, event: Event) -> KeyAction {
         Event::Key(key) => handle_key(store, key),
         Event::Paste(text) => handle_paste(store, &text),
         Event::Mouse(mouse) => handle_mouse(store, mouse),
-        Event::FocusGained | Event::FocusLost | Event::Resize(_, _) => KeyAction::Continue,
+        Event::FocusGained => {
+            store.state.terminal_focused = true;
+            KeyAction::Continue
+        }
+        Event::FocusLost => {
+            store.state.terminal_focused = false;
+            KeyAction::Continue
+        }
+        Event::Resize(_, _) => KeyAction::Continue,
     }
 }
 
@@ -1443,6 +1637,48 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         return handle_agent_peek_key(store, key);
     }
 
+    // Active leader-key chord (`Ctrl+X <letter>`): resolve if still within timeout.
+    if let Some(armed_at) = store.state.leader_pending_since.take() {
+        if armed_at.elapsed() <= LEADER_CHORD_TIMEOUT {
+            if key.code == KeyCode::Esc {
+                store.state.status = "Leader chord cancelled".into();
+                return KeyAction::Continue;
+            }
+            if let Some(action) = store.state.keymap.resolve_leader(&key) {
+                return dispatch_bound_action(store, action);
+            }
+            if let KeyCode::Char(ch) = key.code {
+                match ch.to_ascii_lowercase() {
+                    'z' => {
+                        if !store.state.undo_composer() {
+                            store.state.status = "Nothing to undo".into();
+                        }
+                        return KeyAction::Continue;
+                    }
+                    'v' => {
+                        if !store.state.yank_composer_kill_ring() {
+                            store.state.status = "Kill ring is empty".into();
+                        }
+                        return KeyAction::Continue;
+                    }
+                    _ => {}
+                }
+            }
+            store.state.status = "Unknown leader chord".into();
+            return KeyAction::Continue;
+        }
+    }
+
+    // Inline Reverse History Search (`Ctrl+R` / `Ctrl+X r`) owns keys while active.
+    if store.state.history_search.active {
+        return handle_history_search_key(store, key);
+    }
+
+    // Inline Transcript Search (`Ctrl+X f`) owns keys while active.
+    if store.state.transcript_search.active {
+        return handle_transcript_search_key(store, key);
+    }
+
     if is_control_char(&key, 'u') {
         // Swallowed (not cleared) while a modal owns the keyboard: clearing
         // staged messages / the hidden draft under a dialog is invisible data
@@ -1499,9 +1735,17 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
     // (Ctrl+P — Ctrl+G collides with browser bindings, Ctrl+E is the composer's
     // cursor-to-end-of-line, and Alt/Option+E is a dead accent key on macOS
     // unless "Option as Meta" is enabled. Ctrl+P is free and works everywhere.)
-    if is_control_char(&key, 'p') && app::active_session_has_goal(&store.state) {
-        store.state.toggle_goal_objective_fold();
-        return KeyAction::Continue;
+    if is_control_char(&key, 'p') {
+        if app::active_session_has_goal(&store.state) {
+            store.state.toggle_goal_objective_fold();
+            return KeyAction::Continue;
+        }
+        if !modal_owns_keyboard(store) && store.state.file_picker.is_none() {
+            store.open_menu(crate::menu::MenuId::from(
+                crate::menu::registry::MENU_COMMAND_PALETTE,
+            ));
+            return KeyAction::Continue;
+        }
     }
 
     // Modified-key composer edits are gated on no modal owning the keyboard:
@@ -1527,11 +1771,37 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
 
     if is_alt_char(&key, 'a') || is_ctrl_char(&key, 'r') {
         // Recovery key: re-open a hidden pending modal so an accidental Esc never
-        // wedges the turn (DO-NOT-SHIP #1). Precedence is deterministic — a hidden
-        // question is re-shown FIRST, since a pending AskUserQuestion blocks the
-        // turn at the same boundary as an approval but is answered through a
-        // distinct picker; an approval is only re-shown if there is no hidden
-        // question to recover.
+        // wedges the turn (DO-NOT-SHIP #1). When no hidden modal exists and Ctrl+R
+        // was pressed in the composer, open fuzzy reverse-history search!
+        let has_hidden_question = store
+            .state
+            .user_question
+            .as_ref()
+            .is_some_and(|picker| !picker.visible);
+        let has_hidden_approval = store
+            .state
+            .approval
+            .as_ref()
+            .is_some_and(|approval| !approval.visible);
+        if has_hidden_question || has_hidden_approval || is_alt_char(&key, 'a') {
+            if !store.show_pending_user_question() {
+                store.show_pending_approval();
+            }
+            return KeyAction::Continue;
+        }
+        if !modal_owns_keyboard(store)
+            && !store.state.menu_stack.is_active()
+            && store.state.focus == FocusPane::Composer
+        {
+            if store.state.vim_mode
+                && store.state.composer_mode == crate::model::ComposerMode::Normal
+            {
+                store.state.redo_composer();
+            } else {
+                store.open_history_search();
+            }
+            return KeyAction::Continue;
+        }
         if !store.show_pending_user_question() {
             store.show_pending_approval();
         }
@@ -1600,9 +1870,16 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         && store.state.focus == FocusPane::Composer
         && !store.state.transcript_pager_active
     {
-        return store
-            .send_pending_now_command()
-            .map_or(KeyAction::Continue, KeyAction::send);
+        if let Some(command) = store.send_pending_now_command() {
+            return KeyAction::send(command);
+        }
+        if !modal_owns_keyboard(store) && !store.state.menu_stack.is_active() {
+            store.state.leader_pending_since = Some(Instant::now());
+            store.state.status =
+                "Leader (Ctrl+X): e=editor · y=copy code · p=palette · f=find · r=history · z=undo"
+                    .into();
+        }
+        return KeyAction::Continue;
     }
 
     // ONE key, cycling. `select_next_hunk` wraps ((current + 1) % len), so a
@@ -2451,6 +2728,22 @@ fn handle_composer_modified_key(store: &mut Store, key: KeyEvent) -> bool {
                 store.state.delete_composer_prev_word();
                 return true;
             }
+            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                store.state.redo_composer();
+                return true;
+            }
+            KeyCode::Char('Z') => {
+                store.state.redo_composer();
+                return true;
+            }
+            KeyCode::Char('z') => {
+                store.state.undo_composer();
+                return true;
+            }
+            KeyCode::Char('Y') => {
+                store.state.yank_composer_kill_ring();
+                return true;
+            }
             _ => {}
         }
     }
@@ -2495,6 +2788,10 @@ fn handle_composer_modified_key(store: &mut Store, key: KeyEvent) -> bool {
             }
             KeyCode::Char('k') => {
                 store.state.kill_composer_to_line_end();
+                return true;
+            }
+            KeyCode::Char('_') => {
+                store.state.undo_composer();
                 return true;
             }
             _ => {}
@@ -2595,6 +2892,9 @@ fn handle_composer_vim_key(store: &mut Store, key: &KeyEvent) -> Option<KeyActio
         'G' => store.state.move_composer_cursor_buffer_end(),
         // Edits.
         'x' => store.state.delete_composer_next_char(),
+        'u' => {
+            store.state.undo_composer();
+        }
         // Operator/jump prefixes — wait for the second key.
         'g' | 'd' | 'c' => store.state.composer_vim_pending = Some(c),
         // Enter Insert mode (positioning variants).
@@ -3208,6 +3508,91 @@ fn clamp_diff_overlay_scroll(store: &mut Store) {
 /// diff-specific keys (hunk nav / stage / view toggle) and adds the same
 /// scroll keys the other full-screen detail panes have, so a long diff is
 /// actually readable end-to-end.
+fn dispatch_bound_action(
+    store: &mut Store,
+    action: crate::keymap_config::BoundAction,
+) -> KeyAction {
+    use crate::keymap_config::BoundAction;
+    match action {
+        BoundAction::CommandPalette => {
+            store.open_menu(crate::menu::MenuId::from(
+                crate::menu::registry::MENU_COMMAND_PALETTE,
+            ));
+        }
+        BoundAction::ReverseHistorySearch => {
+            store.open_history_search();
+        }
+        BoundAction::TranscriptSearch => {
+            store.open_transcript_search();
+        }
+        BoundAction::OpenExternalEditor => {
+            store.state.pending_external_editor = true;
+            store.state.status = "Opening composer in external editor…".into();
+        }
+        BoundAction::CopyLastCodeBlock => {
+            store.copy_last_code_block();
+        }
+        BoundAction::SwarmCockpit => {
+            store.open_menu(crate::menu::MenuId::from(
+                crate::menu::registry::MENU_AGENTS,
+            ));
+        }
+        BoundAction::ToggleWorkMode => {
+            store.state.status = "Work mode toggle ready (use /mode in M4)".into();
+        }
+        BoundAction::ComposerUndo => {
+            store.state.undo_composer();
+        }
+        BoundAction::ComposerRedo => {
+            store.state.redo_composer();
+        }
+        BoundAction::LeaderPrefix => {
+            store.state.leader_pending_since = Some(Instant::now());
+        }
+    }
+    KeyAction::Continue
+}
+
+fn handle_history_search_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Esc => store.cancel_history_search(),
+        KeyCode::Enter => store.accept_history_search(),
+        KeyCode::Down => store.state.history_search.select_next(),
+        KeyCode::Up => store.state.history_search.select_prev(),
+        KeyCode::Backspace => {
+            store.state.history_search.query.pop();
+            store.refresh_history_search_matches();
+        }
+        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            store.state.history_search.select_next();
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            store.state.history_search.query.push(ch);
+            store.refresh_history_search_matches();
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
+fn handle_transcript_search_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Esc => store.state.transcript_search.close(),
+        KeyCode::Enter | KeyCode::Down => store.state.transcript_search.select_next(),
+        KeyCode::Up => store.state.transcript_search.select_prev(),
+        KeyCode::Backspace => {
+            store.state.transcript_search.query.pop();
+            store.update_transcript_search_matches();
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            store.state.transcript_search.query.push(ch);
+            store.update_transcript_search_matches();
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
 fn handle_diff_preview_key(store: &mut Store, key: KeyEvent) -> KeyAction {
     if store.state.diff_preview.browsing {
         if key.code == KeyCode::Tab || key.code == KeyCode::Char('r') {
@@ -3273,6 +3658,15 @@ fn handle_diff_preview_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         }
         KeyCode::End => {
             store.state.diff_preview.scroll = 0;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            store.state.diff_preview.scroll_right(8);
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            store.state.diff_preview.scroll_left(8);
+        }
+        KeyCode::Char('0') => {
+            store.state.diff_preview.scroll_x = 0;
         }
         KeyCode::Char(']') => {
             store.select_next_diff_hunk();
@@ -3648,6 +4042,9 @@ struct TerminalGuard {
     /// scrolls the pager). It must never be on in the inline chat flow, where
     /// it would defeat native terminal selection/copy.
     mouse_captured: bool,
+    /// Whether Kitty keyboard protocol progressive enhancement was pushed at startup.
+    #[cfg_attr(test, allow(dead_code))]
+    kitty_keyboard_active: bool,
     /// The live inline viewport while running in Inline mode. On drop we
     /// clear from this row down so the composer's last frames (status bar,
     /// menu, spinner) don't fossilize in the user's scrollback — the inline
@@ -3776,6 +4173,17 @@ impl Drop for TerminalGuard {
         #[cfg(not(test))]
         {
             let mut stdout = io::stdout();
+            crate::terminal_proto::try_pop_kitty_keyboard(&mut stdout, self.kitty_keyboard_active);
+            let _ = std::io::Write::write_all(
+                &mut stdout,
+                crate::terminal_proto::CursorShape::Default
+                    .decscusr_sequence()
+                    .as_bytes(),
+            );
+            let _ = std::io::Write::write_all(
+                &mut stdout,
+                crate::terminal_proto::osc_reset_title().as_bytes(),
+            );
             self.restore_render_surface_on_exit(&mut stdout);
             let _ = disable_raw_mode();
             let _ = execute!(stdout, DisableBracketedPaste, DisableFocusChange, Show);
@@ -5658,6 +6066,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut scrollback = ScrollbackTracker::new();
@@ -5793,6 +6202,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut scrollback = ScrollbackTracker::new();
@@ -5851,6 +6261,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut scrollback = ScrollbackTracker::new();
@@ -5924,6 +6335,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut scrollback = ScrollbackTracker::new();
@@ -6087,6 +6499,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut scrollback = ScrollbackTracker::new();
@@ -6154,6 +6567,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
 
@@ -6206,6 +6620,7 @@ done
             saved_visible_history_extent: Some((0, 19)),
             saved_inline_screen_size: Some(Size::new(80, 24)),
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut written = Vec::new();
@@ -6238,6 +6653,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: Some(Rect::new(0, 20, 80, 4)),
         };
         let mut written = Vec::new();
@@ -6261,6 +6677,7 @@ done
             saved_visible_history_extent: Some((0, 0)),
             saved_inline_screen_size: Some(Size::new(80, 24)),
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut written = Vec::new();
@@ -6295,6 +6712,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
 
@@ -6343,6 +6761,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: None,
         };
         let mut scrollback = ScrollbackTracker::new();
@@ -8369,6 +8788,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: Some(terminal.viewport_area),
         };
 
@@ -8409,6 +8829,7 @@ done
             saved_visible_history_extent: None,
             saved_inline_screen_size: None,
             mouse_captured: false,
+            kitty_keyboard_active: false,
             live_inline_viewport: Some(terminal.viewport_area),
         };
         guard.enter_alt_screen(&mut terminal).unwrap();
@@ -9354,5 +9775,104 @@ done
             modifiers: KeyModifiers::NONE,
         });
         assert!(terminal_event_needs_redraw(&wheel));
+    }
+
+    #[test]
+    fn m3_grapheme_cursor_sticky_col_undo_redo_and_kill_ring() {
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        store.state.insert_composer_text("a👨‍👩‍👧‍👦b\nxy\n12345");
+        // Move cursor left across a multi-codepoint ZWJ emoji grapheme
+        store.state.composer_cursor = Some("a👨‍👩‍👧‍👦b".len());
+        store.state.move_composer_cursor_left(); // before 'b'
+        assert_eq!(store.state.composer_cursor_index(), "a👨‍👩‍👧‍👦".len());
+        store.state.move_composer_cursor_left(); // before whole ZWJ emoji grapheme!
+        assert_eq!(store.state.composer_cursor_index(), 1);
+        store.state.delete_composer_next_char(); // deletes whole ZWJ emoji in 1 stroke
+        assert!(store.state.composer.starts_with("ab\n"));
+        assert!(store.state.undo_composer());
+        assert!(store.state.composer.starts_with("a👨‍👩‍👧‍👦b\n"));
+        assert!(store.state.redo_composer());
+        assert!(store.state.composer.starts_with("ab\n"));
+
+        // Kill to line end + yank kill ring
+        store.state.set_composer_text("hello world");
+        store.state.composer_cursor = Some(5);
+        store.state.kill_composer_to_line_end();
+        assert_eq!(store.state.composer, "hello");
+        assert!(store.state.yank_composer_kill_ring());
+        assert_eq!(store.state.composer, "hello world");
+    }
+
+    #[test]
+    fn m3_leader_chord_palette_search_history_and_diff_pan() {
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        store
+            .state
+            .composer_history
+            .record("cargo test --workspace");
+        store.state.composer_history.record("git status -sb");
+
+        // Ctrl+X with empty queue arms leader chord; then `p` opens Command Palette
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+        assert!(store.state.leader_pending_since.is_some());
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        );
+        assert!(store.state.leader_pending_since.is_none());
+        assert_eq!(
+            store
+                .state
+                .menu_stack
+                .active()
+                .map(|frame| frame.id.as_str()),
+            Some(crate::menu::registry::MENU_COMMAND_PALETTE)
+        );
+        store.close_all_menus();
+
+        // Ctrl+R with no hidden modal opens reverse history search
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        assert!(store.state.history_search.active);
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert!(!store.state.history_search.matches.is_empty());
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(!store.state.history_search.active);
+        assert_eq!(store.state.composer, "cargo test --workspace");
+
+        // FocusGained / FocusLost tracks terminal_focused
+        let _ = handle_terminal_event(&mut store, Event::FocusLost);
+        assert!(!store.state.terminal_focused);
+        let _ = handle_terminal_event(&mut store, Event::FocusGained);
+        assert!(store.state.terminal_focused);
+
+        // Diff horizontal scroll
+        store.state.diff_preview.scroll_right(16);
+        assert_eq!(store.state.diff_preview.scroll_x, 16);
+        store.state.diff_preview.scroll_left(8);
+        assert_eq!(store.state.diff_preview.scroll_x, 8);
     }
 }

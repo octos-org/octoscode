@@ -14,8 +14,9 @@
 //! files the picker exists to find. Symlinks are skipped entirely (no cycle
 //! chasing, no walking out of the workspace).
 
-use std::collections::VecDeque;
 use std::path::Path;
+
+use ignore::WalkBuilder;
 
 /// Maximum number of files the picker lists (the "~2000 entries" cap).
 pub const FILE_PICKER_MAX_FILES: usize = 2000;
@@ -63,64 +64,109 @@ impl FilePickerState {
 /// inserted prompt text is stable. Entries within each directory are sorted by
 /// name; directories in [`SKIPPED_DIRS`] and all symlinks are skipped.
 pub fn scan_workspace_files(root: &Path) -> (Vec<String>, bool) {
-    let mut files = Vec::new();
+    if !root.is_dir() {
+        return (Vec::new(), false);
+    }
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(false)
+        .ignore(true)
+        .parents(false)
+        .max_depth(Some(FILE_PICKER_MAX_DEPTH))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.path_is_symlink() {
+                return false;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let name = entry.file_name().to_string_lossy();
+                if SKIPPED_DIRS.contains(&name.as_ref()) {
+                    return false;
+                }
+            }
+            true
+        });
+
+    let mut entries: Vec<(usize, String)> = Vec::new();
     let mut truncated = false;
     let mut dirs_visited = 0usize;
-    // Queue of (absolute dir, relative prefix, depth). Depth 0 = root itself.
-    let mut queue = VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]);
+    let soft_collect_cap = FILE_PICKER_MAX_FILES.saturating_mul(2);
 
-    'walk: while let Some((dir, rel_prefix, depth)) = queue.pop_front() {
-        if dirs_visited >= FILE_PICKER_MAX_DIRS {
-            truncated = true;
-            break;
-        }
-        dirs_visited += 1;
-
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            // Unreadable directory (permissions, raced deletion): skip quietly.
+    for result in builder.build() {
+        let Ok(entry) = result else {
             continue;
         };
-        let mut children: Vec<(String, bool)> = entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let file_type = entry.file_type().ok()?;
-                // `DirEntry::file_type` does not follow symlinks, so a symlink
-                // reports `is_symlink` and is dropped here — never followed.
-                if file_type.is_symlink() {
-                    return None;
-                }
-                let name = entry.file_name().into_string().ok()?;
-                Some((name, file_type.is_dir()))
-            })
-            .collect();
-        children.sort();
-
-        for (name, is_dir) in children {
-            let rel = if rel_prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            if is_dir {
-                if SKIPPED_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                if depth + 1 > FILE_PICKER_MAX_DEPTH {
-                    truncated = true;
-                    continue;
-                }
-                queue.push_back((dir.join(&name), rel, depth + 1));
-            } else {
-                if files.len() >= FILE_PICKER_MAX_FILES {
-                    truncated = true;
-                    break 'walk;
-                }
-                files.push(rel);
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.path_is_symlink() {
+            continue;
+        }
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if is_dir {
+            dirs_visited += 1;
+            if dirs_visited >= FILE_PICKER_MAX_DIRS {
+                truncated = true;
+                break;
             }
+            continue;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+            let Ok(rel_path) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel.is_empty() {
+                continue;
+            }
+            if entries.len() >= soft_collect_cap {
+                truncated = true;
+                break;
+            }
+            entries.push((entry.depth(), rel));
         }
     }
 
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if entries.len() > FILE_PICKER_MAX_FILES {
+        entries.truncate(FILE_PICKER_MAX_FILES);
+        truncated = true;
+    }
+    let files = entries.into_iter().map(|(_, path)| path).collect();
     (files, truncated)
+}
+
+/// Split an `@file#L10-20` mention query into `(path_query, optional_line_range)`.
+pub fn parse_file_mention_query(raw: &str) -> (&str, Option<&str>) {
+    if let Some((path, range)) = raw.split_once('#')
+        && !range.is_empty()
+    {
+        return (path, Some(range));
+    }
+    (raw, None)
+}
+
+/// Rank candidate paths against `query` using `crate::fuzzy::fuzzy_match`.
+pub fn rank_files_fuzzy(files: &[String], query: &str) -> Vec<(usize, crate::fuzzy::FuzzyMatch)> {
+    let (path_query, _) = parse_file_mention_query(query);
+    let mut ranked: Vec<(usize, crate::fuzzy::FuzzyMatch)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, path)| crate::fuzzy::fuzzy_match(path_query, path).map(|m| (idx, m)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
+    ranked
 }
 
 #[cfg(test)]
@@ -250,5 +296,31 @@ mod tests {
         assert_eq!(state.root, dir.path().display().to_string());
         assert_eq!(state.files, vec!["x.txt"]);
         assert!(!state.truncated);
+    }
+
+    #[test]
+    fn scan_respects_gitignore_and_ranks_fuzzy_queries() {
+        let dir = TempDir::new("gitignore");
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "ignored_dir/
+*.log
+",
+        )
+        .expect("write");
+        touch(dir.path(), "src/event_loop.rs");
+        touch(dir.path(), "ignored_dir/secret.txt");
+        touch(dir.path(), "debug.log");
+
+        let (files, _) = scan_workspace_files(dir.path());
+        assert!(files.contains(&"src/event_loop.rs".to_string()));
+        assert!(!files.contains(&"ignored_dir/secret.txt".to_string()));
+        assert!(!files.contains(&"debug.log".to_string()));
+
+        let (q, range) = parse_file_mention_query("evlp#L10-20");
+        assert_eq!(q, "evlp");
+        assert_eq!(range, Some("L10-20"));
+        let ranked = rank_files_fuzzy(&files, "evlp#L10-20");
+        assert_eq!(files[ranked[0].0], "src/event_loop.rs");
     }
 }

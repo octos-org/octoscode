@@ -491,7 +491,10 @@ impl Store {
             if matches!(outcome, SlashDispatchOutcome::Accepted(_))
                 && should_record_in_history(&prompt)
             {
+                #[cfg(test)]
                 self.state.composer_history.record(&prompt);
+                #[cfg(not(test))]
+                self.state.composer_history.record_async(&prompt);
             }
             return outcome.into_command();
         }
@@ -534,7 +537,10 @@ impl Store {
         // returned above; readonly/empty/no-session were rejected above, so only
         // genuinely-submitted prompts reach here (rejected ones never persist).
         if should_record_in_history(&prompt) {
+            #[cfg(test)]
             self.state.composer_history.record(&prompt);
+            #[cfg(not(test))]
+            self.state.composer_history.record_async(&prompt);
         }
         if let Some(session_id) = self.active_session().map(|session| session.id.clone()) {
             // A settled `/btw` aside is ephemeral — the next prompt dismisses
@@ -2737,6 +2743,27 @@ impl Store {
             }
             LocalAction::ShowHelp => {
                 self.open_menu(MenuId::from(crate::menu::registry::MENU_HELP));
+                None
+            }
+            LocalAction::OpenExternalEditor => {
+                self.close_all_menus();
+                self.state.pending_external_editor = true;
+                self.state.status = "Opening composer in external editor…".into();
+                None
+            }
+            LocalAction::CopyLastCodeBlock => {
+                self.close_all_menus();
+                self.copy_last_code_block();
+                None
+            }
+            LocalAction::OpenTranscriptSearch => {
+                self.close_all_menus();
+                self.open_transcript_search();
+                None
+            }
+            LocalAction::OpenHistorySearch => {
+                self.close_all_menus();
+                self.open_history_search();
                 None
             }
             LocalAction::SwitchChatView(target) => {
@@ -7568,6 +7595,111 @@ impl Store {
                 self.state.status = t!("status.nothing_to_copy").into_owned();
             }
         }
+    }
+
+    /// Stage the most recent fenced code block from the active session's
+    /// assistant replies for clipboard copy (`Ctrl+X y`).
+    pub fn copy_last_code_block(&mut self) {
+        match crate::clipboard::copyable_last_code_block(&self.state) {
+            Some(code) => {
+                let lines = code.lines().count().max(1);
+                let chars = code.chars().count();
+                self.state.pending_clipboard = Some(code);
+                self.state.status =
+                    format!("Copied last code block ({lines} lines, {chars} chars)");
+            }
+            None => {
+                self.state.status = "No code block found in recent assistant replies".into();
+            }
+        }
+    }
+
+    pub fn open_transcript_search(&mut self) {
+        self.state.history_search.close();
+        self.state.transcript_search.active = true;
+        self.state.transcript_search.query.clear();
+        self.state.transcript_search.matches.clear();
+        self.state.transcript_search.selected = 0;
+        self.update_transcript_search_matches();
+    }
+
+    pub fn update_transcript_search_matches(&mut self) {
+        let query = self
+            .state
+            .transcript_search
+            .query
+            .trim()
+            .to_ascii_lowercase();
+        self.state.transcript_search.matches.clear();
+        self.state.transcript_search.selected = 0;
+        if query.is_empty() {
+            return;
+        }
+        let Some(session) = self.active_session() else {
+            return;
+        };
+        let mut found = Vec::new();
+        for (idx, msg) in session.messages.iter().enumerate() {
+            let text = &msg.content;
+            let lower = text.to_ascii_lowercase();
+            if let Some(pos) = lower.find(&query) {
+                let start = crate::composer::clamp_char_boundary(text, pos.saturating_sub(24));
+                let end = crate::composer::clamp_char_boundary(
+                    text,
+                    (pos + query.len() + 48).min(text.len()),
+                );
+                let excerpt = text[start..end].replace(['\n', '\r'], " ");
+                found.push((idx, excerpt));
+            }
+        }
+        self.state.transcript_search.matches = found;
+    }
+
+    pub fn open_history_search(&mut self) {
+        self.state.transcript_search.close();
+        let stashed = self.state.composer.clone();
+        self.state.history_search = crate::model::HistorySearchState {
+            active: true,
+            query: String::new(),
+            stashed_draft: stashed,
+            matches: Vec::new(),
+            selected: 0,
+        };
+        self.refresh_history_search_matches();
+    }
+
+    pub fn refresh_history_search_matches(&mut self) {
+        let query = self.state.history_search.query.clone();
+        self.state.history_search.matches = self
+            .state
+            .composer_history
+            .fuzzy_search(&query)
+            .into_iter()
+            .take(8)
+            .map(|(_, entry, _)| entry.to_owned())
+            .collect();
+        self.state.history_search.selected = 0;
+    }
+
+    pub fn accept_history_search(&mut self) {
+        if let Some(entry) = self
+            .state
+            .history_search
+            .selected_entry()
+            .map(str::to_owned)
+        {
+            self.state.record_composer_undo_snapshot();
+            self.state.set_composer_text(entry);
+            self.state.composer_cursor = Some(self.state.composer.len());
+        }
+        self.state.history_search.close();
+    }
+
+    pub fn cancel_history_search(&mut self) {
+        let stashed = std::mem::take(&mut self.state.history_search.stashed_draft);
+        self.state.history_search.close();
+        self.state.set_composer_text(stashed);
+        self.state.composer_cursor = Some(self.state.composer.len());
     }
 
     /// A decision taking keyboard focus must also enter the visible pane.
@@ -16765,18 +16897,67 @@ fn active_menu_item_len(menu: Option<&MenuBuildResult>) -> usize {
 }
 
 fn filter_menu_result_for_search(mut result: MenuBuildResult, query: &str) -> MenuBuildResult {
-    let tokens = query
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .filter(|token| !token.is_empty())
-        .collect::<Vec<_>>();
-    if tokens.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return result;
     }
 
     if let MenuBuildResult::Ready(spec) = &mut result
         && spec.searchable
     {
+        let menu_id = spec.id.as_str();
+        if menu_id == crate::menu::registry::MENU_FILE_PICKER {
+            let (path_query, line_suffix) = crate::file_picker::parse_file_mention_query(trimmed);
+            let mut scored: Vec<(i32, crate::menu::MenuItem)> = Vec::new();
+            for mut item in std::mem::take(&mut spec.items) {
+                if item.state.non_selectable || !item.is_enabled() {
+                    continue;
+                }
+                let score = if path_query.is_empty() {
+                    Some(0)
+                } else {
+                    crate::fuzzy::fuzzy_match(path_query, &item.label).map(|m| m.score)
+                };
+                if let Some(score) = score {
+                    if let Some(suffix) = line_suffix
+                        && let MenuAction::Local(LocalAction::InsertComposerText(ref mut text)) =
+                            item.action
+                    {
+                        let base = text.trim_end();
+                        *text = format!("{base}{suffix} ");
+                    }
+                    scored.push((score, item));
+                }
+            }
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.label.len().cmp(&b.1.label.len()))
+            });
+            spec.items = scored.into_iter().map(|(_, item)| item).collect();
+            return result;
+        }
+        if menu_id == crate::menu::registry::MENU_COMMAND_PALETTE {
+            let mut scored: Vec<(i32, crate::menu::MenuItem)> = Vec::new();
+            for item in std::mem::take(&mut spec.items) {
+                let haystack = format!(
+                    "{} {}",
+                    item.label,
+                    item.description.as_deref().unwrap_or_default()
+                );
+                if let Some(m) = crate::fuzzy::fuzzy_match(trimmed, &haystack) {
+                    scored.push((m.score, item));
+                }
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
+            spec.items = scored.into_iter().map(|(_, item)| item).collect();
+            return result;
+        }
+
+        let tokens = trimmed
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
         spec.items
             .retain(|item| menu_item_matches_search_tokens(item, &tokens));
     }

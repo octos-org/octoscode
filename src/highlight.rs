@@ -17,13 +17,13 @@ use std::sync::OnceLock;
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::highlighting::{HighlightState, Highlighter, Theme, ThemeSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
-/// Blocks longer than this fall back to single-color rendering: the live tail
-/// re-renders every frame while a block is still streaming, and the frame
-/// budget must not scale with pathological block sizes.
-pub const HIGHLIGHT_MAX_LINES: usize = 300;
+/// Maximum highlighted lines per code block. With incremental line-checkpointed
+/// streaming (`StreamingHighlightCache`), growing blocks highlight only the
+/// changed tail line in O(1) per frame, comfortably supporting up to 2,000 lines.
+pub const HIGHLIGHT_MAX_LINES: usize = 2_000;
 
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
@@ -152,8 +152,179 @@ impl LruBlockCache {
     }
 }
 
+struct StreamingBlockCheckpoint {
+    language: String,
+    theme_name: String,
+    fallback: Style,
+    /// Lines finalized up to `stable_len` (everything strictly before the
+    /// still-mutating tail line).
+    lines: Vec<String>,
+    spans: Vec<Vec<Span<'static>>>,
+    /// Syntect parser + highlight states right AFTER `lines[..stable_len]`.
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+}
+
+const STREAMING_CACHE_SLOTS: usize = 4;
+
 thread_local! {
     static BLOCK_CACHE: RefCell<LruBlockCache> = RefCell::new(LruBlockCache::new());
+    static STREAMING_CACHE: RefCell<Vec<StreamingBlockCheckpoint>> = const { RefCell::new(Vec::new()) };
+}
+
+fn highlight_line_with_states(
+    line: &str,
+    parse_state: &mut ParseState,
+    highlight_state: &mut HighlightState,
+    highlighter: &Highlighter<'static>,
+    fallback: Style,
+) -> Vec<Span<'static>> {
+    let with_newline = format!("{line}\n");
+    let Ok(ops) = parse_state.parse_line(&with_newline, syntax_set()) else {
+        return vec![Span::styled(line.to_string(), fallback)];
+    };
+    syntect::highlighting::HighlightIterator::new(highlight_state, &ops, &with_newline, highlighter)
+        .filter_map(|(style, text)| {
+            let text = text.trim_end_matches('\n');
+            if text.is_empty() {
+                return None;
+            }
+            let fg = style.foreground;
+            Some(Span::styled(
+                text.to_string(),
+                Style::default().fg(Color::Rgb(fg.r, fg.g, fg.b)),
+            ))
+        })
+        .collect()
+}
+
+/// Incremental line-checkpointed highlighting for a streaming (unclosed) code
+/// block: reuses already-highlighted stable prefix lines and resumes syntect
+/// from the checkpointed `(ParseState, HighlightState)`, turning streaming
+/// highlights from O(L²) into O(Δlines).
+fn highlight_streaming_incremental(
+    language: &str,
+    body: &[String],
+    fallback: Style,
+    theme_name: &str,
+) -> Rc<Vec<Vec<Span<'static>>>> {
+    let token = language.trim();
+    let syntax = if token.is_empty() || token == "code" {
+        None
+    } else {
+        syntax_set().find_syntax_by_token(token)
+    };
+    let Some(syntax) = syntax else {
+        return Rc::new(
+            body.iter()
+                .map(|line| vec![Span::styled(line.clone(), fallback)])
+                .collect(),
+        );
+    };
+    let theme_ref = theme(theme_name);
+    let highlighter = Highlighter::new(theme_ref);
+
+    STREAMING_CACHE.with(|cache| {
+        let mut slots = cache.borrow_mut();
+        // Find a slot matching `(language, theme_name, fallback)` whose stored
+        // stable lines are an exact prefix of `body`.
+        let matched_idx = slots.iter().position(|slot| {
+            slot.language == language
+                && slot.theme_name == theme_name
+                && slot.fallback == fallback
+                && slot.lines.len() <= body.len()
+                && !slot.lines.is_empty()
+                && body[..slot.lines.len()] == slot.lines[..]
+        });
+
+        let (mut stable_lines, mut stable_spans, mut parse_state, mut highlight_state) =
+            if let Some(idx) = matched_idx {
+                let slot = slots.remove(idx);
+                (
+                    slot.lines,
+                    slot.spans,
+                    slot.parse_state,
+                    slot.highlight_state,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    ParseState::new(syntax),
+                    HighlightState::new(&highlighter, ScopeStack::new()),
+                )
+            };
+
+        // Advance stable checkpoint through all lines strictly before the
+        // live last line (the last line may still be receiving tokens).
+        let target_stable = body.len().saturating_sub(1);
+        while stable_lines.len() < target_stable {
+            let idx = stable_lines.len();
+            let line = &body[idx];
+            let rendered = if idx < HIGHLIGHT_MAX_LINES {
+                highlight_line_with_states(
+                    line,
+                    &mut parse_state,
+                    &mut highlight_state,
+                    &highlighter,
+                    fallback,
+                )
+            } else {
+                vec![Span::styled(line.clone(), fallback)]
+            };
+            stable_lines.push(line.clone());
+            stable_spans.push(rendered);
+        }
+
+        // Render the current tail line using a cloned state so the stable
+        // checkpoint remains valid as more characters stream onto this line.
+        let mut full_spans = stable_spans.clone();
+        if let Some(tail) = body.last() {
+            let idx = body.len() - 1;
+            let rendered = if idx < HIGHLIGHT_MAX_LINES {
+                let mut tmp_parse = parse_state.clone();
+                let mut tmp_hl = highlight_state.clone();
+                highlight_line_with_states(
+                    tail,
+                    &mut tmp_parse,
+                    &mut tmp_hl,
+                    &highlighter,
+                    fallback,
+                )
+            } else {
+                vec![Span::styled(tail.clone(), fallback)]
+            };
+            full_spans.push(rendered);
+        }
+
+        if !stable_lines.is_empty() {
+            if slots.len() >= STREAMING_CACHE_SLOTS {
+                slots.remove(0);
+            }
+            slots.push(StreamingBlockCheckpoint {
+                language: language.to_string(),
+                theme_name: theme_name.to_string(),
+                fallback,
+                lines: stable_lines,
+                spans: stable_spans,
+                parse_state,
+                highlight_state,
+            });
+        }
+
+        Rc::new(full_spans)
+    })
+}
+
+/// Convenience wrapper for `&[&str]` slices (used by `crate::markdown`).
+pub fn highlight_block_cached(
+    language: &str,
+    theme_name: &str,
+    body: &[&str],
+    fallback: Style,
+) -> Rc<Vec<Vec<Span<'static>>>> {
+    let owned: Vec<String> = body.iter().map(|s| (*s).to_string()).collect();
+    highlight_block(language, &owned, fallback, true, theme_name)
 }
 
 thread_local! {
@@ -222,7 +393,7 @@ pub fn highlight_block(
     };
 
     if !cacheable {
-        return Rc::new(render(language, body));
+        return highlight_streaming_incremental(language, body, fallback, theme_name);
     }
 
     let mut hasher = DefaultHasher::new();

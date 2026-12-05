@@ -99,6 +99,7 @@ pub fn core_menu_registry() -> MenuRegistry {
         Provider::UndoConfirm,
         Provider::Sessions,
         Provider::FilePicker,
+        Provider::CommandPalette,
     ] {
         registry
             .register_provider(provider)
@@ -153,6 +154,7 @@ enum Provider {
     Undo,
     UndoConfirm,
     Sessions,
+    CommandPalette,
 }
 
 impl MenuProvider for Provider {
@@ -202,6 +204,7 @@ impl MenuProvider for Provider {
             Self::Undo => crate::menu::registry::MENU_UNDO,
             Self::UndoConfirm => crate::menu::registry::MENU_UNDO_CONFIRM,
             Self::Sessions => crate::menu::registry::MENU_SESSIONS,
+            Self::CommandPalette => crate::menu::registry::MENU_COMMAND_PALETTE,
         })
     }
 
@@ -251,6 +254,7 @@ impl MenuProvider for Provider {
             Self::Undo => undo_menu(ctx),
             Self::UndoConfirm => undo_confirm_menu(ctx),
             Self::Sessions => sessions_menu(ctx),
+            Self::CommandPalette => command_palette_menu(ctx),
         }
     }
 

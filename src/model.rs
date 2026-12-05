@@ -5077,6 +5077,25 @@ pub struct AppState {
     pub git: GitPaneState,
     pub composer: String,
     pub composer_cursor: Option<usize>,
+    /// Sticky display-width column preserved across consecutive Up/Down
+    /// vertical cursor motions inside multi-line composer drafts.
+    pub composer_sticky_col: Option<usize>,
+    /// Bounded undo/redo stack for the composer buffer.
+    pub composer_undo: crate::composer::ComposerUndoStack,
+    /// Bounded Emacs-style kill ring (`Ctrl+K`/`Ctrl+U`/`Ctrl+W`/`dd`).
+    pub composer_kill_ring: crate::composer::ComposerKillRing,
+    /// Active keymap configuration (loaded from `~/.config/octoscode/keymap.toml`).
+    pub keymap: crate::keymap_config::KeymapConfig,
+    /// Armed leader-key timestamp (set when `Ctrl+X` has no pending prompt to send).
+    pub leader_pending_since: Option<std::time::Instant>,
+    /// Flag polled by the event loop to cleanly suspend the TUI and open `$EDITOR`.
+    pub pending_external_editor: bool,
+    /// Whether the host terminal window currently has OS focus (for OSC 9/777).
+    pub terminal_focused: bool,
+    /// Inline transcript search overlay state (`Ctrl+X f`).
+    pub transcript_search: TranscriptSearchState,
+    /// Inline fuzzy reverse-history search state (`Ctrl+R` / `Ctrl+X r`).
+    pub history_search: HistorySearchState,
     /// True when the composer currently holds a large UNEDITED paste, so it
     /// renders as a compact `[paste]` block. Set only by the paste path (real
     /// paste events), cleared on any manual edit (type/delete/clear/submit) —
@@ -6592,6 +6611,66 @@ pub fn transcript_wrap_width_for(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
 }
 
+/// Inline transcript search bar state (`Ctrl+X f`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptSearchState {
+    pub active: bool,
+    pub query: String,
+    /// `(message_index, excerpt)` matches in the active session's transcript.
+    pub matches: Vec<(usize, String)>,
+    pub selected: usize,
+}
+
+impl TranscriptSearchState {
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + 1) % self.matches.len();
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
+        }
+    }
+}
+
+/// Inline reverse-history fuzzy search bar state (`Ctrl+R` / `Ctrl+X r`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistorySearchState {
+    pub active: bool,
+    pub query: String,
+    pub stashed_draft: String,
+    pub matches: Vec<String>,
+    pub selected: usize,
+}
+
+impl HistorySearchState {
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + 1) % self.matches.len();
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&str> {
+        self.matches.get(self.selected).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffPreviewPaneState {
     pub workspace: bool,
@@ -6607,6 +6686,8 @@ pub struct DiffPreviewPaneState {
     pub preview: Option<DiffPreview>,
     pub error: Option<String>,
     pub scroll: usize,
+    /// Horizontal pan offset (display columns) for wide lines in the diff modal.
+    pub scroll_x: usize,
     pub selected_file: usize,
     pub selected_hunk: usize,
     /// `v` toggles unified <-> side-by-side while the preview is open. A view
@@ -6640,6 +6721,7 @@ impl DiffPreviewPaneState {
             preview: None,
             error: None,
             scroll: 0,
+            scroll_x: 0,
             selected_file: 0,
             selected_hunk: 0,
             side_by_side: self.side_by_side,
@@ -6673,6 +6755,7 @@ impl DiffPreviewPaneState {
         self.preview = Some(result.preview);
         self.error = None;
         self.scroll = 0;
+        self.scroll_x = 0;
         self.clamp_selection();
     }
 
@@ -6715,6 +6798,14 @@ impl DiffPreviewPaneState {
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    pub fn scroll_right(&mut self, cols: usize) {
+        self.scroll_x = self.scroll_x.saturating_add(cols).min(4_096);
+    }
+
+    pub fn scroll_left(&mut self, cols: usize) {
+        self.scroll_x = self.scroll_x.saturating_sub(cols);
     }
 
     pub fn select_next_hunk(&mut self) {
@@ -7348,6 +7439,15 @@ impl AppState {
             git: panes.git,
             composer: String::new(),
             composer_cursor: None,
+            composer_sticky_col: None,
+            composer_undo: crate::composer::ComposerUndoStack::default(),
+            composer_kill_ring: crate::composer::ComposerKillRing::default(),
+            keymap: crate::keymap_config::KeymapConfig::default(),
+            leader_pending_since: None,
+            pending_external_editor: false,
+            terminal_focused: true,
+            transcript_search: TranscriptSearchState::default(),
+            history_search: HistorySearchState::default(),
             composer_pasted: false,
             composer_paste_span: None,
             composer_drafts: Vec::new(),
@@ -10826,10 +10926,63 @@ impl AppState {
         self.composer_cursor = None;
     }
 
+    pub fn record_composer_undo_snapshot(&mut self) {
+        let cursor = self.composer_cursor_index();
+        self.composer_undo.record(&self.composer, cursor);
+    }
+
+    pub fn undo_composer(&mut self) -> bool {
+        let cursor = self.composer_cursor_index();
+        let Some(prev) = self.composer_undo.undo(&self.composer, cursor) else {
+            return false;
+        };
+        self.composer = prev.text;
+        self.composer_cursor = Some(self.clamp_composer_cursor(prev.cursor));
+        self.composer_sticky_col = None;
+        self.composer_pasted = false;
+        self.composer_paste_span = None;
+        true
+    }
+
+    pub fn redo_composer(&mut self) -> bool {
+        let cursor = self.composer_cursor_index();
+        let Some(next) = self.composer_undo.redo(&self.composer, cursor) else {
+            return false;
+        };
+        self.composer = next.text;
+        self.composer_cursor = Some(self.clamp_composer_cursor(next.cursor));
+        self.composer_sticky_col = None;
+        self.composer_pasted = false;
+        self.composer_paste_span = None;
+        true
+    }
+
+    pub fn yank_composer_kill_ring(&mut self) -> bool {
+        let Some(text) = self.composer_kill_ring.latest().map(str::to_owned) else {
+            return false;
+        };
+        self.insert_composer_text(&text);
+        true
+    }
+
+    pub fn replace_composer_from_external_editor(&mut self, text: String) {
+        self.record_composer_undo_snapshot();
+        self.composer = text;
+        self.composer_cursor = Some(self.composer.len());
+        self.composer_sticky_col = None;
+        self.composer_pasted = false;
+        self.composer_paste_span = None;
+    }
+
     pub fn clear_current_composer_draft(&mut self) {
         let session_id = self.active_session().map(|session| session.id.clone());
+        if !self.composer.is_empty() {
+            self.record_composer_undo_snapshot();
+            self.composer_kill_ring.push(self.composer.clone());
+        }
         self.composer.clear();
         self.composer_cursor = None;
+        self.composer_sticky_col = None;
         self.composer_pasted = false;
         self.composer_paste_span = None;
         // Clearing the composer (e.g. Ctrl+U) ends any history browse, so the
@@ -10870,9 +11023,11 @@ impl AppState {
             return;
         }
 
+        self.record_composer_undo_snapshot();
         let cursor = self.composer_cursor_index();
         self.composer.insert_str(cursor, text);
         self.composer_cursor = Some(cursor + text.len());
+        self.composer_sticky_col = None;
 
         // Record the pasted byte range; a second paste while collapsed unions
         // with the existing span (the chip presents them as one block), shifting
@@ -10932,8 +11087,10 @@ impl AppState {
             }
         }
 
+        self.record_composer_undo_snapshot();
         self.composer.insert_str(cursor, text);
         self.composer_cursor = Some(cursor + text.len());
+        self.composer_sticky_col = None;
         self.composer_pasted = false;
 
         if let Some(span) = paste_span.as_mut()
@@ -11015,11 +11172,14 @@ impl AppState {
         }
         self.composer_pasted = false;
         self.composer_paste_span = None;
+        self.composer_sticky_col = None;
         let cursor = self.composer_cursor_index();
-        let Some(prev) = prev_char_boundary(&self.composer, cursor) else {
+        if cursor == 0 {
             self.composer_cursor = Some(0);
             return;
-        };
+        }
+        let prev = crate::composer::prev_grapheme_boundary(&self.composer, cursor);
+        self.record_composer_undo_snapshot();
         self.composer.drain(prev..cursor);
         self.composer_cursor = Some(prev);
     }
@@ -11031,24 +11191,34 @@ impl AppState {
         }
         self.composer_pasted = false;
         self.composer_paste_span = None;
+        self.composer_sticky_col = None;
         let cursor = self.composer_cursor_index();
-        let Some(next) = next_char_boundary(&self.composer, cursor) else {
+        if cursor >= self.composer.len() {
             self.composer_cursor = Some(self.composer.len());
             return;
-        };
+        }
+        let next = crate::composer::next_grapheme_boundary(&self.composer, cursor);
+        self.record_composer_undo_snapshot();
         self.composer.drain(cursor..next);
         self.composer_cursor = Some(cursor);
     }
 
     pub fn move_composer_cursor_left(&mut self) {
         let cursor = self.composer_cursor_index();
-        self.composer_cursor = Some(prev_char_boundary(&self.composer, cursor).unwrap_or(0));
+        self.composer_sticky_col = None;
+        self.composer_cursor = Some(crate::composer::prev_grapheme_boundary(
+            &self.composer,
+            cursor,
+        ));
     }
 
     pub fn move_composer_cursor_right(&mut self) {
         let cursor = self.composer_cursor_index();
-        self.composer_cursor =
-            Some(next_char_boundary(&self.composer, cursor).unwrap_or(self.composer.len()));
+        self.composer_sticky_col = None;
+        self.composer_cursor = Some(crate::composer::next_grapheme_boundary(
+            &self.composer,
+            cursor,
+        ));
     }
 
     pub fn move_composer_cursor_line_start(&mut self) {
@@ -11057,6 +11227,7 @@ impl AppState {
             .rfind('\n')
             .map(|idx| idx + 1)
             .unwrap_or(0);
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(line_start);
     }
 
@@ -11066,54 +11237,44 @@ impl AppState {
             .find('\n')
             .map(|offset| cursor + offset)
             .unwrap_or(self.composer.len());
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(line_end);
     }
 
-    /// Move the cursor up one logical line (`\n`-separated), preserving the
-    /// column (char offset within the line). Returns `false` when already on the
-    /// first line so the caller can fall back to scrolling the transcript.
+    /// Move the cursor up one logical line (`\n`-separated), preserving a
+    /// sticky Unicode display-width column across short intermediate lines.
+    /// Returns `false` when already on the first line so the caller can fall
+    /// back to scrolling the transcript.
     pub fn move_composer_cursor_up(&mut self) -> bool {
         let cursor = self.composer_cursor_index();
-        let line_start = self.composer[..cursor]
-            .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        if line_start == 0 {
+        let Some((next, col)) = crate::composer::move_vertical_with_sticky_col(
+            &self.composer,
+            cursor,
+            -1,
+            self.composer_sticky_col,
+        ) else {
             return false;
-        }
-        let column = self.composer[line_start..cursor].chars().count();
-        let prev_line_start = self.composer[..line_start - 1]
-            .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        let prev_line = &self.composer[prev_line_start..line_start - 1];
-        self.composer_cursor = Some(prev_line_start + byte_offset_for_column(prev_line, column));
+        };
+        self.composer_cursor = Some(next);
+        self.composer_sticky_col = Some(col);
         true
     }
 
-    /// Move the cursor down one logical line, preserving the column. Returns
-    /// `false` when already on the last line so the caller can fall back to
-    /// scrolling the transcript.
+    /// Move the cursor down one logical line, preserving the sticky display-width
+    /// column. Returns `false` when already on the last line so the caller can
+    /// fall back to scrolling the transcript.
     pub fn move_composer_cursor_down(&mut self) -> bool {
         let cursor = self.composer_cursor_index();
-        let Some(newline) = self.composer[cursor..]
-            .find('\n')
-            .map(|offset| cursor + offset)
-        else {
+        let Some((next, col)) = crate::composer::move_vertical_with_sticky_col(
+            &self.composer,
+            cursor,
+            1,
+            self.composer_sticky_col,
+        ) else {
             return false;
         };
-        let line_start = self.composer[..cursor]
-            .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        let column = self.composer[line_start..cursor].chars().count();
-        let next_line_start = newline + 1;
-        let next_line_end = self.composer[next_line_start..]
-            .find('\n')
-            .map(|offset| next_line_start + offset)
-            .unwrap_or(self.composer.len());
-        let next_line = &self.composer[next_line_start..next_line_end];
-        self.composer_cursor = Some(next_line_start + byte_offset_for_column(next_line, column));
+        self.composer_cursor = Some(next);
+        self.composer_sticky_col = Some(col);
         true
     }
 
@@ -11234,7 +11395,12 @@ impl AppState {
         }
         let cursor = self.composer_cursor_index();
         let start = prev_word_boundary(&self.composer, cursor);
-        self.composer.drain(start..cursor);
+        if start < cursor {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(start..cursor).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(start);
     }
 
@@ -11246,7 +11412,12 @@ impl AppState {
         }
         let cursor = self.composer_cursor_index();
         let end = next_word_boundary(&self.composer, cursor);
-        self.composer.drain(cursor..end);
+        if cursor < end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(cursor..end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(cursor);
     }
 
@@ -11261,7 +11432,12 @@ impl AppState {
             .find('\n')
             .map(|offset| cursor + offset)
             .unwrap_or(self.composer.len());
-        self.composer.drain(cursor..end);
+        if cursor < end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(cursor..end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(cursor);
     }
 
@@ -11294,16 +11470,6 @@ fn is_protocol_target(target: &str) -> bool {
         || target
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("stdio:"))
-}
-
-/// Byte offset within `line` at the given column (char count), clamped to the
-/// end of the line when it is shorter than `column`. `line` must not contain a
-/// `\n` (callers pass a single logical line).
-fn byte_offset_for_column(line: &str, column: usize) -> usize {
-    line.char_indices()
-        .nth(column)
-        .map(|(idx, _)| idx)
-        .unwrap_or(line.len())
 }
 
 fn prev_char_boundary(text: &str, cursor: usize) -> Option<usize> {

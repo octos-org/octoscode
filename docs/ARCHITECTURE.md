@@ -579,6 +579,12 @@ added without a row here.
 |---|---:|---|
 | `src/autonomy.rs` | 1097 | M15-E autonomy command parsing for `/agents`, `/goal`, and `/loop`. |
 | `src/clipboard.rs` | 378 | Clipboard copy support for the TUI. |
+| `src/terminal_proto.rs` | ~170 | Sanitized OSC 8 hyperlinks, OSC 0 window titles, OSC 9/777 unfocused desktop notifications, DECSCUSR cursor shapes, and Kitty CSI-u wrappers. |
+| `src/markdown.rs` | ~340 | `pulldown-cmark` CommonMark + GFM table/tasklist renderer and fenced code-block extractor. |
+| `src/keymap_config.rs` | ~220 | Declarative `~/.config/octoscode/keymap.toml` bindings and `Ctrl+X` leader-key chord resolver. |
+| `src/fuzzy.rs` | ~120 | Subsequence fuzzy scorer with boundary/basename bonuses for `@` file picker, `Ctrl+P` palette, and `Ctrl+R` history. |
+| `src/diff_view.rs` | ~140 | Intra-line word-level diff highlighter (`similar`), language inference, and Unicode-width horizontal span slicing. |
+| `src/composer.rs` | ~230 | Grapheme-safe cursor movement, sticky column, undo/redo stack, kill ring, and `$EDITOR` handoff (`Ctrl+X E`). |
 | `src/file_picker.rs` | 254 | `@` composer file picker (#363, v1: path insert only). |
 | `src/history.rs` | 743 | Composer command-history navigation (codex / claude-code style). |
 
