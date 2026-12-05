@@ -164,6 +164,7 @@ fn self_suspend() -> Result<()> {
 fn resume_after_sigcont<B>(
     guard: &mut TerminalGuard,
     terminal: &mut InlineTerminal<B>,
+    scrollback: &mut ScrollbackTracker,
     store: &Store,
 ) -> Result<()>
 where
@@ -177,8 +178,12 @@ where
         guard.mouse_captured = true;
     }
     // Relayout the viewport against whatever geometry the emulator has NOW —
-    // the user may have resized the window while we were stopped.
+    // the user may have resized the window while we were stopped. Mark the
+    // scrollback watermark stale BEFORE overwriting `last_known_screen_size`,
+    // otherwise the next inline `draw` sees `size == last_known_screen_size`
+    // and never re-flushes the cleared screen.
     let size = terminal.size()?;
+    scrollback.mark_flushed_stale();
     if guard.mode == RenderMode::Inline {
         terminal.last_known_screen_size = size;
         // Force the next `draw` down the full-relayout path.
@@ -324,7 +329,7 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(all(unix, not(test)))]
         if let Some(ref flags) = suspend_flags {
             if flags.take_cont() {
-                resume_after_sigcont(&mut guard, &mut terminal, &store)?;
+                resume_after_sigcont(&mut guard, &mut terminal, &mut scrollback, &store)?;
                 input_state.reset_paste_state();
                 dirty = true;
             }
@@ -335,7 +340,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     // Could not stop (e.g. SIGTSTP blocked): re-enter the TUI
                     // state so we don't sit here with a half-restored tty.
                     store.apply_event(AppUiEvent::error("suspend_failed", format!("{err:#}")));
-                    let _ = resume_after_sigcont(&mut guard, &mut terminal, &store);
+                    let _ =
+                        resume_after_sigcont(&mut guard, &mut terminal, &mut scrollback, &store);
                 }
                 // If the stop succeeded, SIGCONT already ran the flag-handler;
                 // the next loop iteration's `take_cont` drives the repaint.
@@ -394,9 +400,17 @@ pub fn run(cli: Cli) -> Result<()> {
             // pager scrolling feel laggy. One frame per batch, with a cap so
             // a pathological event stream can never starve rendering.
             let mut quit = false;
+            let mut any_relevant_event = false;
             for _ in 0..MAX_INPUT_EVENTS_PER_TICK {
                 let raw_event = event::read()?;
                 let next_event_waiting = event::poll(Duration::from_millis(0))?;
+                if !terminal_event_needs_redraw(&raw_event) {
+                    if !next_event_waiting {
+                        break;
+                    }
+                    continue;
+                }
+                any_relevant_event = true;
                 let is_resize = matches!(raw_event, Event::Resize(_, _));
                 match handle_terminal_event_with_input_state(
                     &mut store,
@@ -435,7 +449,9 @@ pub fn run(cli: Cli) -> Result<()> {
                     break;
                 }
             }
-            dirty = true;
+            if any_relevant_event {
+                dirty = true;
+            }
             if quit {
                 break;
             }
@@ -525,17 +541,20 @@ where
         store.state.last_terminal_height = size.height;
         let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         let resized = size != terminal.last_known_screen_size || terminal.viewport_area != area;
-        if resized {
-            terminal.set_viewport_area(area);
-            terminal.clear_visible_screen()?;
-            terminal.invalidate_viewport();
-            terminal.last_known_screen_size = size;
-        }
-        terminal.draw(|frame| {
-            // `render_inline_overlay` is generic over `FrameLike`, so it renders
-            // the legacy full-screen layout straight into the inline `Frame`'s
-            // buffer (no `ratatui::Terminal` needed for the overlay path).
-            app::render_inline_overlay(frame, &store.state, palette);
+        synchronized_terminal_update(terminal, |terminal| {
+            if resized {
+                terminal.set_viewport_area(area);
+                terminal.clear_visible_screen()?;
+                terminal.invalidate_viewport();
+                terminal.last_known_screen_size = size;
+            }
+            terminal.draw(|frame| {
+                // `render_inline_overlay` is generic over `FrameLike`, so it renders
+                // the legacy full-screen layout straight into the inline `Frame`'s
+                // buffer (no `ratatui::Terminal` needed for the overlay path).
+                app::render_inline_overlay(frame, &store.state, palette);
+            })?;
+            Ok(())
         })?;
         return Ok(());
     }
@@ -1306,8 +1325,22 @@ fn question_header_available(store: &Store) -> bool {
         && !app::agent_view_active(&store.state)
 }
 
+fn terminal_event_needs_redraw(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat),
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::Down(MouseButton::Left)
+        ),
+        Event::Paste(_) | Event::Resize(_, _) => true,
+        Event::FocusGained | Event::FocusLost => false,
+    }
+}
+
 pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
-    if key.kind != KeyEventKind::Press {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return KeyAction::Continue;
     }
 
@@ -9264,5 +9297,41 @@ done
             params.approval_scope.as_deref(),
             Some(approval_scopes::REQUEST)
         );
+    }
+
+    #[test]
+    fn mouse_move_and_key_release_do_not_trigger_redraws() {
+        use crossterm::event::{KeyEventKind, KeyEventState, MouseEvent};
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!terminal_event_needs_redraw(&moved));
+
+        let release = Event::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        });
+        assert!(!terminal_event_needs_redraw(&release));
+
+        let repeat = Event::Key(KeyEvent {
+            code: KeyCode::Down,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: KeyEventState::NONE,
+        });
+        assert!(terminal_event_needs_redraw(&repeat));
+
+        let wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(terminal_event_needs_redraw(&wheel));
     }
 }

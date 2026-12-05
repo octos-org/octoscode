@@ -7378,8 +7378,14 @@ mod tests {
         assert!(text.contains("└─"));
         assert!(!text.contains("end code"));
         assert!(text.contains("let value ="));
-        assert!(text.contains(" ..."));
-        assert!(!text.contains("TAIL_UNIQUE_SHOULD_NOT_RENDER"));
+        assert!(
+            text.contains("TAIL_UNIQUE_SHOULD_NOT_RENDER"),
+            "long code lines must soft-wrap instead of silently truncating at 120 cols"
+        );
+        assert!(
+            lines.len() >= 4,
+            "long code line should soft-wrap across multiple rows"
+        );
     }
 
     #[test]
@@ -15429,4 +15435,34 @@ fn goal_objective_rows_never_split_a_grapheme() {
         chunks.iter().any(|c| c.contains("👩‍👩‍👧‍👦")),
         "the family emoji must stay within a single row, got: {chunks:?}"
     );
+}
+
+#[test]
+fn composer_input_view_keeps_lines_below_cursor_visible_when_moving_up() {
+    let draft = "line0\nline1\nline2";
+    let view = composer_input_view(draft, 5, 80, 6);
+    assert_eq!(view.lines, vec!["line0", "line1", "line2"]);
+    assert_eq!(view.hidden_lines, 0);
+    assert_eq!(view.cursor_row, 0);
+    assert_eq!(view.cursor_width, 5);
+
+    let long_draft = (0..10)
+        .map(|i| format!("row{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let top_view = composer_input_view(&long_draft, 2, 80, 4);
+    assert_eq!(top_view.lines, vec!["row0", "row1", "row2", "row3"]);
+    assert_eq!(top_view.cursor_row, 0);
+    assert_eq!(top_view.hidden_lines, 6);
+}
+
+#[test]
+fn composer_input_view_masks_api_key_and_tracks_cursor_width() {
+    let draft = "/onboard key sk-live-secret";
+    let view = composer_input_view(draft, draft.len(), 80, 4);
+    assert_eq!(view.lines.len(), 1);
+    assert!(view.lines[0].starts_with("/onboard key "));
+    assert!(!view.lines[0].contains("sk-live-secret"));
+    assert!(view.lines[0].contains("••••••••••••••"));
+    assert_eq!(view.cursor_width, draft.chars().count());
 }

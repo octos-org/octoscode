@@ -18,7 +18,6 @@ pub mod file_picker;
 pub mod highlight;
 pub mod history;
 pub mod insert_history;
-pub mod keymap;
 pub mod menu;
 pub mod model;
 pub mod olp_mcp;

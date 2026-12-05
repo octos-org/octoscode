@@ -1115,7 +1115,6 @@ fn wrap_composer_line(text: &str, width: usize) -> Vec<String> {
     chunks
 }
 
-const CODE_BLOCK_LINE_LIMIT: usize = 120;
 const COLLAPSED_TOOL_PREVIEW_LINES: usize = 1;
 const EXPANDED_TOOL_PREVIEW_LINES: usize = 24;
 
@@ -5664,12 +5663,64 @@ fn composer_cursor_row_and_width(
     }
 }
 
+/// Mask secret values in slash commands that accept API keys or OTP codes in the
+/// composer (`/onboard key <secret>`, `/add-model key <secret>`, `/login verify <code>`,
+/// etc.), returning the masked string and adjusted byte cursor offset so visual
+/// display and caret positioning stay in lockstep.
+fn mask_secret_composer_text(text: &str, cursor: usize) -> Option<(String, usize)> {
+    const SECRET_PREFIXES: &[&str] = &[
+        "/onboard key ",
+        "/setup key ",
+        "/wizard key ",
+        "/add-model key ",
+        "/add_model key ",
+        "/provider key ",
+        "/providers key ",
+        "/login verify ",
+        "/auth verify ",
+        "/research key ",
+    ];
+    let leading_ws = text.len() - text.trim_start().len();
+    let trimmed = &text[leading_ws..];
+    let lower = trimmed.to_ascii_lowercase();
+    let matched_prefix_len = SECRET_PREFIXES
+        .iter()
+        .find(|prefix| lower.starts_with(**prefix))
+        .map(|prefix| leading_ws + prefix.len())?;
+    let clamped_cursor = cursor.min(text.len());
+    let mut masked = String::with_capacity(text.len());
+    masked.push_str(&text[..matched_prefix_len]);
+    let mut mapped_cursor = if clamped_cursor <= matched_prefix_len {
+        clamped_cursor
+    } else {
+        matched_prefix_len
+    };
+    for (rel_idx, ch) in text[matched_prefix_len..].char_indices() {
+        let abs_idx = matched_prefix_len + rel_idx;
+        let replacement = if ch == '\n' || ch == ' ' || ch == '\t' {
+            ch
+        } else {
+            '•'
+        };
+        if clamped_cursor > abs_idx {
+            mapped_cursor = masked.len() + replacement.len_utf8();
+        }
+        masked.push(replacement);
+    }
+    Some((masked, mapped_cursor))
+}
+
 fn composer_input_view(
     text: &str,
     cursor: usize,
     terminal_width: u16,
     max_rows: u16,
 ) -> ComposerInputView {
+    let masked = mask_secret_composer_text(text, cursor);
+    let (text, cursor) = match masked.as_ref() {
+        Some((m, c)) => (m.as_str(), *c),
+        None => (text, cursor),
+    };
     let width = composer_text_width(terminal_width);
     let max_rows = usize::from(max_rows.max(1));
     let logical_lines = composer_logical_lines(text);
@@ -5678,56 +5729,89 @@ fn composer_input_view(
         .iter()
         .position(|line| cursor <= line.end)
         .unwrap_or_else(|| logical_lines.len().saturating_sub(1));
-    let line_window_end = if cursor == text.len() {
-        logical_lines.len().saturating_sub(1)
+
+    let cursor_line = &logical_lines[cursor_line_index];
+    let cursor_line_rows = visual_rows_for_text(cursor_line.text, width);
+    if cursor_line_rows > max_rows {
+        let line_cursor = cursor
+            .saturating_sub(cursor_line.start)
+            .min(cursor_line.text.len());
+        let visible = tail_around_cursor(cursor_line.text, line_cursor, width, max_rows);
+        let cursor_row = cursor_row_for_text(&visible.before_cursor, width);
+        let cursor_width = cursor_width_for_text(&visible.before_cursor, width);
+        let hidden_lines = logical_lines.len().saturating_sub(1);
+        return ComposerInputView {
+            lines: vec![visible.text],
+            hidden_lines,
+            hidden_prefix: true,
+            cursor_row: cursor_row as u16,
+            cursor_width,
+            first_line_index: cursor_line_index,
+        };
+    }
+
+    // Build a sliding window `[window_start..=window_end]` containing
+    // `cursor_line_index` and filling remaining `max_rows` both above and
+    // below the cursor so moving up in a multiline draft never hides lines
+    // below the cursor.
+    let mut window_start = cursor_line_index;
+    let mut window_end = cursor_line_index;
+    let mut used_rows = cursor_line_rows;
+    let last_line = logical_lines.len().saturating_sub(1);
+
+    if cursor_line_index == last_line {
+        while window_start > 0 {
+            let next_rows = visual_rows_for_text(logical_lines[window_start - 1].text, width);
+            if used_rows + next_rows > max_rows {
+                break;
+            }
+            window_start -= 1;
+            used_rows += next_rows;
+        }
     } else {
-        cursor_line_index
-    };
-    let mut selected = Vec::new();
-    let mut used_rows = 0usize;
-    let mut hidden_prefix = false;
-    let mut selected_cursor_line = 0usize;
-    let mut cursor_width = 0usize;
-    let mut cursor_row = 0usize;
-    let mut first_line_index = 0usize;
-
-    for index in (0..=line_window_end).rev() {
-        let line = &logical_lines[index];
-        let rows = visual_rows_for_text(line.text, width);
-        if used_rows == 0 && rows > max_rows {
-            let line_cursor = cursor.saturating_sub(line.start).min(line.text.len());
-            let visible = tail_around_cursor(line.text, line_cursor, width, max_rows);
-            cursor_row = cursor_row_for_text(&visible.before_cursor, width);
-            cursor_width = cursor_width_for_text(&visible.before_cursor, width);
-            selected_cursor_line = 0;
-            selected.push(visible.text);
-            first_line_index = index;
-            hidden_prefix = true;
-            break;
+        let mut try_above = true;
+        let mut above_blocked = false;
+        let mut below_blocked = false;
+        while !(above_blocked && below_blocked) {
+            if try_above && !above_blocked {
+                if window_start > 0 {
+                    let rows = visual_rows_for_text(logical_lines[window_start - 1].text, width);
+                    if used_rows + rows <= max_rows {
+                        window_start -= 1;
+                        used_rows += rows;
+                    } else {
+                        above_blocked = true;
+                    }
+                } else {
+                    above_blocked = true;
+                }
+            } else if !below_blocked {
+                if window_end < last_line {
+                    let rows = visual_rows_for_text(logical_lines[window_end + 1].text, width);
+                    if used_rows + rows <= max_rows {
+                        window_end += 1;
+                        used_rows += rows;
+                    } else {
+                        below_blocked = true;
+                    }
+                } else {
+                    below_blocked = true;
+                }
+            }
+            try_above = !try_above;
         }
-        if used_rows + rows > max_rows {
-            break;
-        }
-        if index == cursor_line_index {
-            let before_cursor =
-                &line.text[..cursor.saturating_sub(line.start).min(line.text.len())];
-            cursor_row = cursor_row_for_text(before_cursor, width);
-            cursor_width = cursor_width_for_text(before_cursor, width);
-            selected_cursor_line = selected.len();
-        }
-        selected.push(line.text.to_string());
-        first_line_index = index;
-        used_rows += rows;
     }
 
-    selected.reverse();
-    selected_cursor_line = selected
-        .len()
-        .saturating_sub(1)
-        .saturating_sub(selected_cursor_line);
-    if selected.is_empty() {
-        selected.push(String::new());
-    }
+    let selected: Vec<String> = logical_lines[window_start..=window_end]
+        .iter()
+        .map(|line| line.text.to_string())
+        .collect();
+    let selected_cursor_line = cursor_line_index - window_start;
+    let before_cursor = &cursor_line.text[..cursor
+        .saturating_sub(cursor_line.start)
+        .min(cursor_line.text.len())];
+    let cursor_row = cursor_row_for_text(before_cursor, width);
+    let cursor_width = cursor_width_for_text(before_cursor, width);
 
     let hidden_lines = logical_lines.len().saturating_sub(selected.len());
     let rows_before_cursor = selected
@@ -5739,10 +5823,10 @@ fn composer_input_view(
     ComposerInputView {
         lines: selected,
         hidden_lines,
-        hidden_prefix,
+        hidden_prefix: false,
         cursor_row: rows_before_cursor.saturating_add(cursor_row) as u16,
         cursor_width,
-        first_line_index,
+        first_line_index: window_start,
     }
 }
 

@@ -291,7 +291,11 @@ struct CliArgs {
     #[arg(long = "steer-mid-turn")]
     pub steer_mid_turn: bool,
 
-    /// Skip the startup logo animation.
+    /// Play the startup logo animation (opt-in for fast default cold start).
+    #[arg(long = "splash")]
+    pub splash: bool,
+
+    /// Skip the startup logo animation (now the default; kept for compatibility).
     #[arg(long = "no-splash")]
     pub no_splash: bool,
 }
@@ -464,7 +468,7 @@ impl Cli {
             steer_mid_turn: args.steer_mid_turn || file_config.steer_mid_turn.unwrap_or(true),
             // Flag + OCTOSCODE_NO_SPLASH env only — no config-file key
             // (CliFileConfig is deny_unknown_fields; spec gates via these two).
-            no_splash: args.no_splash,
+            no_splash: !args.splash || args.no_splash,
         })
     }
 }
@@ -998,13 +1002,17 @@ mod tests {
         assert!(err.to_string().contains("cannot be used with"));
     }
 
-    /// specs/task-startup-splash.spec: --no-splash disables the startup animation.
+    /// specs/task-startup-splash.spec: splash is opt-in (`--splash`), and
+    /// `--no-splash` continues to suppress it for backwards compatibility.
     #[test]
     fn cli_parses_no_splash_flag() {
-        let cli = Cli::try_parse_from(["octoscode", "--no-splash"]).expect("cli parses");
-        assert!(cli.no_splash);
         let cli = Cli::try_parse_from(["octoscode"]).expect("cli parses");
-        assert!(!cli.no_splash);
+        assert!(cli.no_splash, "default cold start skips splash");
+        let cli = Cli::try_parse_from(["octoscode", "--splash"]).expect("cli parses");
+        assert!(!cli.no_splash, "--splash opts into the startup animation");
+        let cli =
+            Cli::try_parse_from(["octoscode", "--splash", "--no-splash"]).expect("cli parses");
+        assert!(cli.no_splash, "--no-splash overrides --splash");
     }
 
     #[test]

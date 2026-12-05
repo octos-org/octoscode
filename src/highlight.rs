@@ -107,13 +107,53 @@ impl CodeHighlighter {
     }
 }
 
-/// Upper bound on memoized blocks; on overflow the cache is simply cleared
-/// (correctness is unaffected — entries are pure functions of their key).
-const BLOCK_CACHE_CAP: usize = 256;
+/// Upper bound on memoized blocks. When full, evicts only the oldest quarter
+/// by access tick (LRU) so active sessions with >256 blocks never hit a
+/// clear-all thrash cliff.
+const BLOCK_CACHE_CAP: usize = 1024;
+const BLOCK_CACHE_EVICT_BATCH: usize = 256;
+
+type HighlightedBlock = Rc<Vec<Vec<Span<'static>>>>;
+
+struct LruBlockCache {
+    tick: u64,
+    entries: HashMap<u64, (u64, HighlightedBlock)>,
+}
+
+impl LruBlockCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<HighlightedBlock> {
+        let entry = self.entries.get_mut(&key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some(Rc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: u64, value: HighlightedBlock) {
+        if self.entries.len() >= BLOCK_CACHE_CAP && !self.entries.contains_key(&key) {
+            let mut ages: Vec<(u64, u64)> = self
+                .entries
+                .iter()
+                .map(|(&k, &(last_used, _))| (last_used, k))
+                .collect();
+            ages.sort_unstable_by_key(|&(last_used, _)| last_used);
+            for &(_, old_key) in ages.iter().take(BLOCK_CACHE_EVICT_BATCH) {
+                self.entries.remove(&old_key);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, value));
+    }
+}
 
 thread_local! {
-    static BLOCK_CACHE: RefCell<HashMap<u64, Rc<Vec<Vec<Span<'static>>>>>> =
-        RefCell::new(HashMap::new());
+    static BLOCK_CACHE: RefCell<LruBlockCache> = RefCell::new(LruBlockCache::new());
 }
 
 thread_local! {
@@ -195,15 +235,41 @@ pub fn highlight_block(
     let key = hasher.finish();
 
     BLOCK_CACHE.with(|cache| {
-        if let Some(hit) = cache.borrow().get(&key) {
-            return Rc::clone(hit);
+        if let Some(hit) = cache.borrow_mut().get(key) {
+            return hit;
         }
         let rendered = Rc::new(render(language, body));
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= BLOCK_CACHE_CAP {
-            cache.clear();
-        }
-        cache.insert(key, Rc::clone(&rendered));
+        cache.borrow_mut().insert(key, Rc::clone(&rendered));
         rendered
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_cache_evicts_oldest_batch_without_clearing_hot_entries() {
+        let mut cache = LruBlockCache::new();
+        let hot = Rc::new(vec![vec![Span::raw("hot")]]);
+        cache.insert(999_999, Rc::clone(&hot));
+        for k in 0..(BLOCK_CACHE_CAP as u64) {
+            if k == (BLOCK_CACHE_CAP as u64) - 10 {
+                assert!(cache.get(999_999).is_some());
+            }
+            cache.insert(k, Rc::new(vec![vec![Span::raw("cold")]]));
+        }
+        assert!(
+            cache.get(999_999).is_some(),
+            "hot entry must survive LRU batch eviction past cap"
+        );
+        assert!(
+            cache.entries.len() <= BLOCK_CACHE_CAP,
+            "cache size must stay bounded"
+        );
+        assert!(
+            cache.get(0).is_none(),
+            "oldest untouched entry should be evicted"
+        );
+    }
 }

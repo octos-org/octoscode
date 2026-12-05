@@ -2109,7 +2109,7 @@ pub(super) fn push_formatted_body_marked_seeded(
         }
 
         if let Some((_, body)) = in_code.as_mut() {
-            body.push(truncate_terminal_line(line, CODE_BLOCK_LINE_LIMIT));
+            body.push(line.to_string());
             last_blank = false;
             continue;
         }

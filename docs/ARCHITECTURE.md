@@ -572,7 +572,6 @@ added without a row here.
 | `src/clipboard.rs` | 378 | Clipboard copy support for the TUI. |
 | `src/file_picker.rs` | 254 | `@` composer file picker (#363, v1: path insert only). |
 | `src/history.rs` | 743 | Composer command-history navigation (codex / claude-code style). |
-| `src/keymap.rs` | 1 | The status-bar key-hint string. |
 
 ## Menu Framework
 

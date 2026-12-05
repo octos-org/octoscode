@@ -92,7 +92,7 @@ fn show(path: &Path) -> Result<i32> {
         }
         Ok(contents) => {
             println!("# {}", path.display());
-            println!("{}", contents.trim_end());
+            println!("{}", redact_config_for_display(&contents));
             print_edit_hint(path);
             Ok(0)
         }
@@ -107,6 +107,49 @@ fn show(path: &Path) -> Result<i32> {
 
 /// The "how to change settings" hint shown by `show`. There is no interactive
 /// wizard, so edit the JSON by hand or use the runtime toggles / CLI flags.
+fn is_sensitive_config_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+}
+
+fn redact_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_config_key(key) {
+                    if let serde_json::Value::String(s) = val
+                        && !s.is_empty()
+                    {
+                        *val = serde_json::Value::String("<redacted>".to_owned());
+                    }
+                } else {
+                    redact_json_value(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_config_for_display(contents: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(contents) {
+        Ok(mut parsed) => {
+            redact_json_value(&mut parsed);
+            serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| "<unprintable json>".into())
+        }
+        Err(_) => "<invalid JSON config — inspect file directly; raw output suppressed to avoid leaking secrets>".to_owned(),
+    }
+}
+
 fn print_edit_hint(path: &Path) {
     println!(
         "\nEdit {} directly to change settings, or use the runtime commands \
@@ -141,6 +184,30 @@ mod tests {
             args.config.as_deref(),
             Some(std::path::Path::new("/tmp/c.json"))
         );
+    }
+
+    #[test]
+    fn redacts_auth_token_and_secrets_in_displayed_config() {
+        let raw =
+            r#"{"theme":"codex","auth-token":"octos_secret_123","nested":{"api_key":"sk-live"}}"#;
+        let shown = redact_config_for_display(raw);
+        assert!(
+            !shown.contains("octos_secret_123"),
+            "token must be redacted: {shown}"
+        );
+        assert!(
+            !shown.contains("sk-live"),
+            "api_key must be redacted: {shown}"
+        );
+        assert!(shown.contains("<redacted>"));
+        assert!(shown.contains("codex"));
+    }
+
+    #[test]
+    fn suppresses_raw_output_on_invalid_json_config() {
+        let raw = r#"{"auth-token": "secret_leak", broken"#;
+        let shown = redact_config_for_display(raw);
+        assert!(!shown.contains("secret_leak"));
     }
 
     #[test]

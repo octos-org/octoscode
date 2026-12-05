@@ -1809,115 +1809,52 @@ fn onboarding_menu(ctx: &MenuContext<'_>) -> MenuBuildResult {
         return onboarding_provider_setup_menu(ctx, state, current_profile);
     }
 
-    let mut items = if local_profile_create {
-        vec![
-            onboarding_language_row(),
-            MenuItem::new(
-                "onboard.local.status",
-                onboarding_local_profile_label(state),
-                MenuAction::Noop,
-            )
-            .with_description(t!("menu.onboard.item.local_status.desc")),
-            MenuItem::new(
-                "onboard.local.name",
-                if state.has_name() {
-                    format!("{}: {}", t!("onboarding.field.full_name"), state.name)
-                } else {
-                    format!(
-                        "{}: {}",
-                        t!("onboarding.field.full_name"),
-                        t!("onboarding.value_not_set")
-                    )
-                },
-                MenuAction::Noop,
-            )
-            .with_description(t!("menu.onboard.item.local_name.desc"))
-            .with_state(MenuItemState::required(state.has_name())),
-            MenuItem::new(
-                "onboard.local.username",
-                if state.has_username() {
-                    format!("{}: {}", t!("onboarding.field.username"), state.username)
-                } else {
-                    format!(
-                        "{}: {}",
-                        t!("onboarding.field.username"),
-                        t!("onboarding.value_not_set")
-                    )
-                },
-                MenuAction::Noop,
-            )
-            .with_description(t!("menu.onboard.item.local_username.desc"))
-            .with_state(MenuItemState::required(state.has_username())),
-            MenuItem::new(
-                "onboard.local.email",
-                if state.has_email() {
-                    format!("{}: {}", t!("onboarding.field.email"), state.email)
-                } else {
-                    format!(
-                        "{}: {}",
-                        t!("onboarding.field.email"),
-                        t!("onboarding.value_not_set")
-                    )
-                },
-                MenuAction::Noop,
-            )
-            .with_description(t!("menu.onboard.item.local_email.desc"))
-            .with_state(MenuItemState::required(state.has_email())),
-            MenuItem::new(
-                "onboard.local.create",
-                t!("menu.onboard.item.local_create.label"),
-                MenuAction::Local(LocalAction::Onboarding(
-                    OnboardingAction::CreateLocalProfile,
-                )),
-            )
-            .with_description(t!("menu.onboard.item.local_create.desc"))
-            .maybe_disabled(onboarding_local_profile_disabled_reason(state)),
-        ]
-    } else {
-        vec![
-            onboarding_language_row(),
-            MenuItem::new(
-                "onboard.status.auth",
-                onboarding_auth_label(state),
-                MenuAction::Noop,
-            )
-            .with_description(t!("menu.onboard.item.auth_status.desc")),
-            MenuItem::new(
-                "onboard.auth.status",
-                t!("menu.onboard.item.auth_refresh.label"),
-                MenuAction::send_appui(AppUiCommand::AuthStatus(AuthStatusParams::default())),
-            )
-            .with_description(t!("menu.protocol.uses_method", method = "auth/status"))
-            .maybe_disabled(action_missing_reason(ctx, APPUI_METHOD_AUTH_STATUS)),
-            MenuItem::new(
-                "onboard.auth.send",
-                t!("menu.onboard.item.auth_send.label"),
-                MenuAction::Local(LocalAction::Onboarding(OnboardingAction::SendCode)),
-            )
-            .with_description(t!("menu.onboard.item.auth_send.desc"))
-            .maybe_disabled(onboarding_disabled_reason(
-                ctx,
-                state,
-                APPUI_METHOD_AUTH_SEND_CODE,
-            )),
-            MenuItem::new(
-                "onboard.auth.verify",
-                t!("menu.onboard.item.auth_verify.label"),
-                MenuAction::Local(LocalAction::Onboarding(OnboardingAction::VerifyCode)),
-            )
-            .with_description(t!("menu.onboard.item.auth_verify.desc"))
-            .maybe_disabled(onboarding_verify_disabled_reason(ctx, state)),
-            MenuItem::new(
-                "onboard.auth.me",
-                t!("menu.onboard.item.auth_me.label"),
-                MenuAction::send_appui(AppUiCommand::AuthMe(AuthMeParams {
-                    token: state.auth_token.clone(),
-                })),
-            )
-            .with_description(t!("menu.protocol.uses_method", method = "auth/me"))
-            .maybe_disabled(action_missing_reason(ctx, APPUI_METHOD_AUTH_ME)),
-        ]
-    };
+    // Both `local_profile_create && effective_profile_id.is_none()` and
+    // `effective_profile_id.is_some()` already returned above; here we are in
+    // legacy pre-local-create onboarding.
+    let mut items = vec![
+        onboarding_language_row(),
+        MenuItem::new(
+            "onboard.status.auth",
+            onboarding_auth_label(state),
+            MenuAction::Noop,
+        )
+        .with_description(t!("menu.onboard.item.auth_status.desc")),
+        MenuItem::new(
+            "onboard.auth.status",
+            t!("menu.onboard.item.auth_refresh.label"),
+            MenuAction::send_appui(AppUiCommand::AuthStatus(AuthStatusParams::default())),
+        )
+        .with_description(t!("menu.protocol.uses_method", method = "auth/status"))
+        .maybe_disabled(action_missing_reason(ctx, APPUI_METHOD_AUTH_STATUS)),
+        MenuItem::new(
+            "onboard.auth.send",
+            t!("menu.onboard.item.auth_send.label"),
+            MenuAction::Local(LocalAction::Onboarding(OnboardingAction::SendCode)),
+        )
+        .with_description(t!("menu.onboard.item.auth_send.desc"))
+        .maybe_disabled(onboarding_disabled_reason(
+            ctx,
+            state,
+            APPUI_METHOD_AUTH_SEND_CODE,
+        )),
+        MenuItem::new(
+            "onboard.auth.verify",
+            t!("menu.onboard.item.auth_verify.label"),
+            MenuAction::Local(LocalAction::Onboarding(OnboardingAction::VerifyCode)),
+        )
+        .with_description(t!("menu.onboard.item.auth_verify.desc"))
+        .maybe_disabled(onboarding_verify_disabled_reason(ctx, state)),
+        MenuItem::new(
+            "onboard.auth.me",
+            t!("menu.onboard.item.auth_me.label"),
+            MenuAction::send_appui(AppUiCommand::AuthMe(AuthMeParams {
+                token: state.auth_token.clone(),
+            })),
+        )
+        .with_description(t!("menu.protocol.uses_method", method = "auth/me"))
+        .maybe_disabled(action_missing_reason(ctx, APPUI_METHOD_AUTH_ME)),
+    ];
 
     items.push(
         MenuItem::new(
@@ -3875,24 +3812,6 @@ fn onboarding_auth_label(state: &OnboardingWizardState) -> String {
     }
 }
 
-fn onboarding_local_profile_label(state: &OnboardingWizardState) -> String {
-    if state.local_profile_created {
-        t!(
-            "onboarding.profile.created",
-            profile = state.profile_label(None)
-        )
-        .into_owned()
-    } else if state.local_profile_ready() {
-        t!(
-            "onboarding.profile.ready",
-            username = state.username.clone()
-        )
-        .into_owned()
-    } else {
-        t!("onboarding.profile.required").into_owned()
-    }
-}
-
 /// M22-D: human label for the staged permission profile in the
 /// onboarding menu. Mirrors `permission_profile_items` mode labels
 /// so the onboarding step and the `/permissions` menu use the same
@@ -4412,6 +4331,11 @@ fn catalog_choices(families: &serde_json::Map<String, Value>) -> Vec<CatalogChoi
             .and_then(Value::as_str)
             .filter(|env| !env.is_empty())
             .map(str::to_owned);
+        let family_api_type = family
+            .get("api_type")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
         let Some(models) = family.get("models").and_then(Value::as_array) else {
             continue;
         };
@@ -4426,11 +4350,19 @@ fn catalog_choices(families: &serde_json::Map<String, Value>) -> Vec<CatalogChoi
                         model_id,
                         model,
                         family_env.clone(),
+                        family_api_type.clone(),
                         endpoint,
                     ));
                 }
             } else {
                 let route_id = family_id.clone();
+                let api_type = model
+                    .get("api_type")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| family_api_type.clone())
+                    .or_else(|| Some("openai".into()));
                 let selection = LlmSelectionConfig {
                     family_id: family_id.clone(),
                     model_id: model_id.to_owned(),
@@ -4439,7 +4371,7 @@ fn catalog_choices(families: &serde_json::Map<String, Value>) -> Vec<CatalogChoi
                         label: Some("Official API".into()),
                         base_url: None,
                         api_key_env: family_env.clone(),
-                        api_type: Some("openai".into()),
+                        api_type,
                     },
                     model_hints: model.get("model_hints").cloned(),
                     cost_per_m: model.get("cost_per_m").cloned(),
@@ -4468,6 +4400,7 @@ fn catalog_endpoint_choice(
     model_id: &str,
     model: &Value,
     family_env: Option<String>,
+    family_api_type: Option<String>,
     endpoint: &Value,
 ) -> CatalogChoice {
     let route_id = endpoint
@@ -4491,6 +4424,20 @@ fn catalog_endpoint_choice(
         .filter(|env| !env.is_empty())
         .map(str::to_owned)
         .or(family_env);
+    let api_type = endpoint
+        .get("api_type")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            model
+                .get("api_type")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        })
+        .or(family_api_type)
+        .or_else(|| Some("openai".into()));
     let selection = LlmSelectionConfig {
         family_id: family_id.to_owned(),
         model_id: model_id.to_owned(),
@@ -4499,7 +4446,7 @@ fn catalog_endpoint_choice(
             label: Some(label.clone()),
             base_url: base_url.clone(),
             api_key_env: api_key_env.clone(),
-            api_type: Some("openai".into()),
+            api_type,
         },
         model_hints: model.get("model_hints").cloned(),
         cost_per_m: model.get("cost_per_m").cloned(),

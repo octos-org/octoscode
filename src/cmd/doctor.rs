@@ -611,33 +611,17 @@ const CAT_INSTALLS: &str = "Installations";
 /// Best-effort install-method guess from a binary's on-disk path, so the user
 /// knows which package manager put each copy there when cleaning up duplicates.
 fn install_method_label(path: &Path) -> &'static str {
-    let p = path.to_string_lossy();
-    if p.contains("/.cargo/bin/") {
-        "cargo"
-    } else if p.contains("node_modules") {
-        "npm"
-    } else if p.contains("/homebrew/") || p.contains("/Cellar/") || p.starts_with("/usr/local/") {
-        "brew"
-    } else if p.contains("/.octos/bin/") {
-        "octoscode auto-install"
-    } else if p.contains("/.local/bin/") {
-        "shell installer"
-    } else if p.starts_with("/usr/bin/") || p.starts_with("/bin/") {
-        "system"
-    } else {
-        "unknown"
-    }
+    crate::cmd::install_method::classify_binary_path_label(path)
 }
 
-/// Run `<path> --version` and return its first non-empty line, or `None` if the
-/// binary can't be run / prints nothing. No timeout — these are our own
-/// fast-responding binaries (same as the backend probe in `backend_ensure`).
+/// Run `<path> --version` with a bounded 2s timeout and return its first
+/// non-empty line, or `None` if the binary hangs, fails, or prints nothing.
 fn probe_version(path: &Path) -> Option<String> {
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = crate::cmd::install_method::run_command_stdout_with_timeout(
+        path.as_os_str(),
+        &["--version"],
+        std::time::Duration::from_secs(2),
+    )?;
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())

@@ -301,14 +301,77 @@ fn live_classifier_input() -> PathClassifierInput {
 /// would print the wrong (brew) command. Binaries under a real Cellar dir still
 /// classify as Homebrew via the `/Cellar/` segment match in [`classify_path`],
 /// independent of these prefixes.
+pub(crate) fn run_command_stdout_with_timeout(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read as _;
+                    let _ = stdout.read_to_end(&mut buf);
+                }
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Shared best-effort path classifier for diagnostic listings (does NOT
+/// misclassify manual `/usr/local/bin` installs as Homebrew).
+pub(crate) fn classify_binary_path_label(path: &Path) -> &'static str {
+    let p = path.to_string_lossy();
+    if p.contains("/.cargo/bin/") || p.contains("\\.cargo\\bin\\") {
+        "cargo"
+    } else if p.contains("node_modules") {
+        "npm"
+    } else if p.contains("/opt/homebrew/") || p.contains("/homebrew/") || p.contains("/Cellar/") {
+        "brew"
+    } else if p.contains("/.octos/bin/") || p.contains("\\.octos\\bin\\") {
+        "octoscode auto-install"
+    } else if p.contains("/.local/bin/") {
+        "shell installer"
+    } else if p.starts_with("/usr/local/") {
+        "local (/usr/local)"
+    } else if p.starts_with("/usr/bin/") || p.starts_with("/bin/") {
+        "system"
+    } else {
+        "unknown"
+    }
+}
+
 fn brew_prefixes() -> Vec<PathBuf> {
     let mut prefixes = vec![PathBuf::from("/opt/homebrew")];
-    if let Ok(out) = std::process::Command::new("brew").arg("--prefix").output() {
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                prefixes.push(PathBuf::from(p));
-            }
+    if let Some(stdout) = run_command_stdout_with_timeout(
+        std::ffi::OsStr::new("brew"),
+        &["--prefix"],
+        std::time::Duration::from_secs(2),
+    ) {
+        let p = stdout.trim().to_string();
+        if !p.is_empty() {
+            prefixes.push(PathBuf::from(p));
         }
     }
     prefixes
@@ -324,15 +387,14 @@ fn brew_prefixes() -> Vec<PathBuf> {
 /// the only thing that actually owns globally-installed packages.
 fn npm_global_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(out) = std::process::Command::new("npm")
-        .args(["root", "-g"])
-        .output()
-    {
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                roots.push(PathBuf::from(p));
-            }
+    if let Some(stdout) = run_command_stdout_with_timeout(
+        std::ffi::OsStr::new("npm"),
+        &["root", "-g"],
+        std::time::Duration::from_secs(2),
+    ) {
+        let p = stdout.trim().to_string();
+        if !p.is_empty() {
+            roots.push(PathBuf::from(p));
         }
     }
     roots
