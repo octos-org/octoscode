@@ -88,29 +88,59 @@ pub fn clamp_bounded_utf8(buf: &mut String, max_bytes: usize) {
     buf.push_str(&tail);
 }
 
-/// Evict arbitrary oldest-excess entries from a `HashSet` when its length
-/// exceeds `cap`, keeping memory strictly bounded across multi-hour runs.
-pub fn bound_hash_set<T: Eq + Hash + Clone>(set: &mut HashSet<T>, cap: usize) {
+/// Evict excess entries from a `HashSet` when its length exceeds `cap`,
+/// skipping any element where `preserve(item)` is true (e.g. active turns).
+pub fn bound_hash_set_preserving<T: Eq + Hash + Clone>(
+    set: &mut HashSet<T>,
+    cap: usize,
+    preserve: impl Fn(&T) -> bool,
+) {
     if set.len() <= cap {
         return;
     }
     let excess = set.len().saturating_sub(cap);
-    let victims: Vec<T> = set.iter().take(excess).cloned().collect();
+    let victims: Vec<T> = set
+        .iter()
+        .filter(|item| !preserve(item))
+        .take(excess)
+        .cloned()
+        .collect();
     for victim in victims {
         set.remove(&victim);
     }
 }
 
-/// Evict excess entries from a `HashMap` when its length exceeds `cap`.
-pub fn bound_hash_map<K: Eq + Hash + Clone, V>(map: &mut HashMap<K, V>, cap: usize) {
+/// Evict excess entries from a `HashSet` when its length exceeds `cap`.
+pub fn bound_hash_set<T: Eq + Hash + Clone>(set: &mut HashSet<T>, cap: usize) {
+    bound_hash_set_preserving(set, cap, |_| false);
+}
+
+/// Evict excess entries from a `HashMap` when its length exceeds `cap`,
+/// skipping any entry where `preserve(k, v)` is true (e.g. active streaming
+/// turn aliases that must never be invalidated mid-turn).
+pub fn bound_hash_map_preserving<K: Eq + Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    cap: usize,
+    preserve: impl Fn(&K, &V) -> bool,
+) {
     if map.len() <= cap {
         return;
     }
     let excess = map.len().saturating_sub(cap);
-    let victims: Vec<K> = map.keys().take(excess).cloned().collect();
+    let victims: Vec<K> = map
+        .iter()
+        .filter(|(k, v)| !preserve(k, v))
+        .take(excess)
+        .map(|(k, _)| k.clone())
+        .collect();
     for victim in victims {
         map.remove(&victim);
     }
+}
+
+/// Evict excess entries from a `HashMap` when its length exceeds `cap`.
+pub fn bound_hash_map<K: Eq + Hash + Clone, V>(map: &mut HashMap<K, V>, cap: usize) {
+    bound_hash_map_preserving(map, cap, |_, _| false);
 }
 
 /// FIFO-bounded set with O(1) lookup and O(1) amortized eviction.

@@ -482,6 +482,11 @@ pub struct ProtocolAppUiBackend {
     /// The current stdio child has written at least one frame, i.e. its
     /// bootstrap is over and the steady-state barrier deadlines apply.
     stdio_child_served_frame: bool,
+    /// True while an asynchronous WebSocket discovery/handshake is still in
+    /// flight on the background task. Barrier deadlines (`session/open`, etc.)
+    /// do not start ticking until `TransportEvent::Connected` arrives so a
+    /// healthy 60s shared-server startup never trips the 10s open timeout.
+    ws_connect_in_flight: bool,
     queue: VecDeque<ClientEvent>,
     protocol: ProtocolExchange,
 }
@@ -716,6 +721,7 @@ enum TransportFrame {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TransportEvent {
+    Connected,
     Frame(TransportFrame),
     Disconnected(String),
     Error {
@@ -1056,6 +1062,9 @@ impl WebSocketTransportDriver {
                 }
             };
 
+            if event_tx.send(TransportEvent::Connected).await.is_err() {
+                return;
+            }
             let (mut sink, mut stream) = stream.split();
             for text in buffered_frames {
                 if event_tx
@@ -2031,6 +2040,7 @@ impl ProtocolAppUiBackend {
             backend_relaunch_reconcile_pending: false,
             client_hello_barrier: None,
             stdio_child_served_frame: false,
+            ws_connect_in_flight: false,
             refresh_capabilities_on_reconnect: false,
             queue: VecDeque::new(),
             protocol: ProtocolExchange::default(),
@@ -2142,7 +2152,10 @@ impl ProtocolAppUiBackend {
         let reconnected_stdio_child = driver.is_stdio_child();
         // A new child (or socket) has not served anything yet.
         self.stdio_child_served_frame = false;
-        self.reconnect.record_success(now);
+        self.ws_connect_in_flight = !reconnected_stdio_child;
+        if reconnected_stdio_child {
+            self.reconnect.record_success(now);
+        }
         let endpoint = driver.label().to_string();
         self.mark_connected(&endpoint);
         if reconnected_stdio_child {
@@ -2312,6 +2325,7 @@ impl ProtocolAppUiBackend {
         let should_report = self.connection_state != ProtocolConnectionState::Disconnected
             || !self.disconnected_status_reported;
         self.connection_state = ProtocolConnectionState::Disconnected;
+        self.ws_connect_in_flight = false;
 
         if should_report {
             // Suppress the raw stderr-tail status for the fatal-conflict case:
@@ -2797,6 +2811,9 @@ impl ProtocolAppUiBackend {
     }
 
     fn check_protocol_barrier_timeouts(&mut self) {
+        if self.ws_connect_in_flight {
+            return;
+        }
         let now = Instant::now();
         let startup_pending = self.stdio_child_startup_pending();
         let hello_deadline = if startup_pending {
@@ -2950,6 +2967,18 @@ impl ProtocolAppUiBackend {
 
     fn handle_transport_event(&mut self, event: TransportEvent) -> Result<Option<ClientEvent>> {
         match event {
+            TransportEvent::Connected => {
+                self.ws_connect_in_flight = false;
+                let now = Instant::now();
+                self.reconnect.record_success(now);
+                if let Some(barrier) = &mut self.client_hello_barrier {
+                    barrier.started_at = now;
+                }
+                if let Some(barrier) = &mut self.reconnect_open_barrier {
+                    barrier.request.started_at = now;
+                }
+                Ok(None)
+            }
             TransportEvent::Frame(frame) => self.handle_transport_frame(frame),
             TransportEvent::Disconnected(message) => {
                 self.mark_disconnected(message);

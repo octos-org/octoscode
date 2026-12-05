@@ -8426,16 +8426,50 @@ impl AppState {
     }
 
     /// Enforce strict memory bounds on long-lived turn/envelope tracking caches
-    /// across multi-hour runs.
+    /// across multi-hour runs while ALWAYS preserving aliases and metadata for
+    /// active/live turns (preventing mid-stream TurnId aliasing splits).
     pub fn prune_bounded_turn_caches(&mut self) {
         let cap = octos_client_protocol::MAX_TRACKED_TURNS;
-        octos_client_protocol::bound_hash_map(&mut self.v2_turn_ids, cap);
+        let mut active_turns: std::collections::HashSet<(SessionKey, TurnId)> =
+            std::collections::HashSet::new();
+        for session in &self.sessions {
+            if let Some(live) = &session.live_reply {
+                active_turns.insert((session.id.clone(), live.turn_id.clone()));
+            }
+        }
+        for (sid, tid) in &self.last_started_turn {
+            active_turns.insert((sid.clone(), tid.clone()));
+        }
+        for (sid, tid) in self.v2_live_assistant_segments.keys() {
+            active_turns.insert((sid.clone(), tid.clone()));
+        }
+        octos_client_protocol::bound_hash_map_preserving(
+            &mut self.v2_turn_ids,
+            cap,
+            |(sid, _), tid| active_turns.contains(&(sid.clone(), tid.clone())),
+        );
         octos_client_protocol::bound_hash_set(&mut self.applied_hydrate_tool_envelopes, cap);
         octos_client_protocol::bound_hash_map(&mut self.loop_fire_counts, cap);
-        octos_client_protocol::bound_hash_set(&mut self.loop_attributed_turns, cap);
-        octos_client_protocol::bound_hash_map(&mut self.turn_started_at, cap);
-        octos_client_protocol::bound_hash_set(&mut self.interrupt_dropped_output, cap);
-        octos_client_protocol::bound_hash_set(&mut self.stale_hydrate_refreshes, cap);
+        octos_client_protocol::bound_hash_set_preserving(
+            &mut self.loop_attributed_turns,
+            cap,
+            |key| active_turns.contains(key),
+        );
+        octos_client_protocol::bound_hash_map_preserving(
+            &mut self.turn_started_at,
+            cap,
+            |key, _| active_turns.contains(key),
+        );
+        octos_client_protocol::bound_hash_set_preserving(
+            &mut self.interrupt_dropped_output,
+            cap,
+            |key| active_turns.contains(key),
+        );
+        octos_client_protocol::bound_hash_set_preserving(
+            &mut self.stale_hydrate_refreshes,
+            cap,
+            |(sid, tid, _)| active_turns.contains(&(sid.clone(), tid.clone())),
+        );
     }
 
     /// The topmost peer with a stashed approval that is ACTUALLY VISIBLE in the

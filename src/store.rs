@@ -1617,7 +1617,9 @@ impl Store {
                 .state
                 .sessions
                 .iter()
-                .position(|session| !self.state.is_peer_session(&session.id))
+                .position(|session| {
+                    session.id != peer_key && !self.state.is_peer_session(&session.id)
+                })
                 .unwrap_or(0);
             self.state.switch_selected_session(master);
         }
@@ -15906,9 +15908,26 @@ impl Store {
         self.state.phantom_probe_sent.clear();
         self.state.unhealthy_cursors.clear();
         self.state.live_compaction.clear();
-        self.state.v2_live_assistant_segments.clear();
-        self.state.live_reply_segment_boundaries.clear();
-        self.state.live_reasoning.clear();
+        // Preserve segment/reasoning metadata for turns already latched under
+        // the CURRENT connection epoch (replacement child resumed a turn before
+        // `BackendRelaunched` landed), and drop only dead-epoch entries after
+        // dead-turn failure handlers below consume what they need.
+        let current_epoch_live_turns: std::collections::HashSet<(SessionKey, TurnId)> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|session| {
+                !self
+                    .state
+                    .live_reply_latched_under_dead_connection(&session.id)
+            })
+            .filter_map(|session| {
+                session
+                    .live_reply
+                    .as_ref()
+                    .map(|live| (session.id.clone(), live.turn_id.clone()))
+            })
+            .collect();
         self.state.bump_messages_revision();
         // Model catalogs describe the dead process's startup-pinned profile.
         // Drop them now; the reopened session/status establishes the effective
@@ -16004,6 +16023,15 @@ impl Store {
         {
             self.state.set_run_state_idle();
         }
+        self.state
+            .v2_live_assistant_segments
+            .retain(|key, _| current_epoch_live_turns.contains(key));
+        self.state
+            .live_reply_segment_boundaries
+            .retain(|key, _| current_epoch_live_turns.contains(key));
+        self.state
+            .live_reasoning
+            .retain(|key, _| current_epoch_live_turns.contains(key));
         follow_up.or_else(|| self.submit_next_pending_if_idle())
     }
 
@@ -17476,4 +17504,8 @@ fn is_low_value_progress_name(value: &str) -> bool {
 
 #[cfg(test)]
 #[path = "store/tests.rs"]
-mod store_tests;
+mod tests;
+
+#[cfg(test)]
+#[path = "store/activity_tests.rs"]
+mod activity_line_width_tests;

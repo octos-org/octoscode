@@ -3977,6 +3977,7 @@ fn drive_stdio_until_disconnect(
             "timed out waiting for stdio disconnect; frames={frames:?} errors={errors:?}"
         );
         match driver.poll_event().expect("poll stdio driver") {
+            Some(TransportEvent::Connected) => {}
             Some(TransportEvent::Frame(TransportFrame::Text(text))) => frames.push(text),
             Some(TransportEvent::Frame(_)) => {}
             Some(TransportEvent::Error {
@@ -8694,4 +8695,33 @@ fn websocket_connect_background_is_non_blocking_on_ui_thread() {
     assert!(driver.is_connected());
     driver.disconnect();
     assert!(!driver.is_connected());
+}
+
+#[test]
+fn ws_connect_in_flight_pauses_session_open_barrier_until_connected() {
+    let mut backend = ProtocolAppUiBackend::new(AppUiLaunch::default());
+    backend.ws_connect_in_flight = true;
+    backend.reconnect_open_barrier = Some(SessionOpenBarrier {
+        request: RequestBarrier {
+            request_id: "tui-1".into(),
+            started_at: Instant::now() - Duration::from_secs(30),
+        },
+        session_id: SessionKey("local:slow-shared".into()),
+    });
+
+    backend.check_protocol_barrier_timeouts();
+    assert!(
+        backend.reconnect_open_barrier.is_some(),
+        "session/open barrier must wait for TransportEvent::Connected"
+    );
+
+    backend
+        .handle_transport_event(TransportEvent::Connected)
+        .expect("connected ok");
+    assert!(!backend.ws_connect_in_flight);
+    backend.check_protocol_barrier_timeouts();
+    assert!(
+        backend.reconnect_open_barrier.is_some(),
+        "freshly restarted barrier clock must not immediately expire"
+    );
 }

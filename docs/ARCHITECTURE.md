@@ -516,7 +516,8 @@ added without a row here.
 | `src/event_loop.rs` | 7047 | Terminal raw mode, alternate screen, draw loop, keyboard dispatch, backend polling, send-error handling. |
 | `src/model.rs` | 11612 | `AppState`, the TUI view models, `AppUiCommand`, and the mapping from AppUI snapshots/tasks/messages into renderable state. |
 | `src/store.rs` | 37021 | The AppUI reducer: snapshots, RPC results, notifications, local commands, approvals, diffs, task output and queued prompts folded into `AppState`. |
-| `src/store/tests.rs` | ~33500 | Store reducer unit test suites extracted from `src/store.rs`. |
+| `src/store/tests.rs` | ~33000 | Store reducer unit test suites (`store::tests::*`). |
+| `src/store/activity_tests.rs` | ~800 | Store activity-line, replay, and M2 regression tests (`store::activity_line_width_tests::*`). |
 
 ### Transport and backend
 
