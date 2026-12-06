@@ -429,7 +429,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 profile_id: cli.profile_id.clone(),
                 workspace_id: None,
                 cursor: None,
-                limit: Some(25),
+                limit: None,
                 work_mode: None,
             },
         ));

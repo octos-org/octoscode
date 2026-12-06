@@ -666,7 +666,7 @@ pub fn run_with_backend_options<W: Write>(
             profile_id: opts.profile_id.map(str::to_owned),
             workspace_id: None,
             cursor: None,
-            limit: Some(25),
+            limit: None,
             work_mode: None,
         }))?;
         HeadlessPhase::WaitSessionList
@@ -994,7 +994,13 @@ mod tests {
         fn send(&mut self, command: AppUiCommand) -> Result<()> {
             self.sent_methods.push(command.method());
             match command {
-                AppUiCommand::ListSessions(_) => {
+                AppUiCommand::ListSessions(params) => {
+                    assert!(
+                        params.limit.is_none()
+                            && params.cursor.is_none()
+                            && params.workspace_id.is_none(),
+                        "session/list must not send limit/cursor/workspace_id without negotiating workspace.session_refs.v1"
+                    );
                     self.queue
                         .push_back(ClientEvent::SessionList(SessionListResult {
                             profile_id: None,
