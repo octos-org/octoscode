@@ -10,7 +10,7 @@ mod olp_env;
 
 use chrono::Utc;
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{HydratedMessage, SessionHydrateResult, TurnId, UiCursor};
+use octos_ui_protocol::ui_protocol::{HydratedMessage, SessionHydrateResult, TurnId, UiCursor};
 use octoscode::client_event::ClientEvent;
 use octoscode::menu::CapabilitySet;
 use octoscode::model::{
@@ -94,6 +94,8 @@ fn session_hydrate_result_replaces_durable_messages() {
             source: Some("assistant".into()),
             media: Vec::new(),
             reasoning_content: None,
+            is_error: None,
+            peer_message: None,
         }]),
         threads: None,
         turns: None,
@@ -101,6 +103,8 @@ fn session_hydrate_result_replaces_durable_messages() {
         pending_questions: None,
         replayed_envelopes: None,
         file_mutations: None,
+        message_chunk: None,
+        work_mode: None,
     };
 
     store.apply_client_event(ClientEvent::SessionHydrate(result));

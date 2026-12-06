@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use octos_core::ui_protocol::methods;
+use octos_ui_protocol::ui_protocol::methods;
 
 use crate::menu::availability::{
     AvailabilityContext, AvailabilityStatus, CommandAvailability, SessionRequirement,
@@ -13,6 +13,8 @@ use crate::menu::types::{
 };
 
 pub const MENU_HELP: &str = "help";
+/// Fuzzy command palette (`Ctrl+P` / `Ctrl+X p`) listing quick actions and slash commands.
+pub const MENU_COMMAND_PALETTE: &str = "command-palette";
 pub const MENU_ONBOARD: &str = "onboard";
 pub const MENU_ONBOARD_LANGUAGE: &str = "onboard-language";
 pub const MENU_ONBOARD_FAMILY: &str = "onboard-family";
@@ -230,7 +232,7 @@ pub const APPUI_BTW_METHODS_ALL: &[&str] = &[methods::SESSION_BTW];
 /// `/rewind` is gated on the server advertising `session/rollback`; without it
 /// there is no way to drop the later turns, so the command hides.
 pub const APPUI_REWIND_MENU_METHODS_ANY: &[&str] =
-    &[octos_core::ui_protocol::methods::SESSION_ROLLBACK];
+    &[octos_ui_protocol::ui_protocol::methods::SESSION_ROLLBACK];
 
 /// M15-E (UPCR-2026-021) required capability feature for the
 /// combined `/agents` `/goal` `/loop` surface. Clients MUST gate
@@ -721,6 +723,150 @@ pub fn core_command_specs() -> Vec<CommandSpec> {
             inline_args: InlineArgMode::None,
             entry: CommandEntry::LocalAction(LocalAction::Custom("undo")),
         },
+        CommandSpec {
+            name: "redo",
+            aliases: &[],
+            description: "command.redo.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::app_ui_mutating(&[])
+                .with_session(SessionRequirement::Any)
+                .with_required_methods_when_capabilities(&[
+                    crate::model::APPUI_METHOD_SNAPSHOT_RESTORE,
+                ]),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("redo")),
+        },
+        CommandSpec {
+            name: "fork",
+            aliases: &["branch"],
+            description: "command.fork.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::app_ui_mutating(&[])
+                .with_session(SessionRequirement::Any)
+                .with_required_methods_when_capabilities(&[
+                    octos_ui_protocol::ui_protocol::methods::SESSION_FORK,
+                ]),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("fork")),
+        },
+        CommandSpec {
+            name: "mode",
+            aliases: &["workmode"],
+            description: "command.mode.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("mode")),
+        },
+        CommandSpec {
+            name: "diagnostics",
+            aliases: &["diag", "lsp"],
+            description: "command.diagnostics.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("diagnostics")),
+        },
+        CommandSpec {
+            name: "init",
+            aliases: &[],
+            description: "command.init.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("init")),
+        },
+        CommandSpec {
+            name: "local",
+            aliases: &["endpoints"],
+            description: "command.local.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("local")),
+        },
+        CommandSpec {
+            name: "rules",
+            aliases: &[],
+            description: "command.rules.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("rules")),
+        },
+        CommandSpec {
+            name: "hooks",
+            aliases: &[],
+            description: "command.hooks.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("hooks")),
+        },
+        CommandSpec {
+            name: "plugins",
+            aliases: &[],
+            description: "command.plugins.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("plugins")),
+        },
+        CommandSpec {
+            name: "swarm",
+            aliases: &["teamwork"],
+            description: "command.swarm.desc",
+            category: CommandCategory::Runtime,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("swarm")),
+        },
+        CommandSpec {
+            name: "artifact",
+            aliases: &["artifacts"],
+            description: "command.artifact.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::None,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("artifact")),
+        },
+        CommandSpec {
+            name: "plan",
+            aliases: &[],
+            description: "command.plan.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("plan")),
+        },
+        CommandSpec {
+            name: "grill-me",
+            aliases: &["grill"],
+            description: "command.grill_me.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("grill-me")),
+        },
+        CommandSpec {
+            name: "boost",
+            aliases: &[],
+            description: "command.boost.desc",
+            category: CommandCategory::Session,
+            availability: CommandAvailability::always(),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("boost")),
+        },
+        CommandSpec {
+            name: "schedule",
+            aliases: &["cron", "watch"],
+            description: "command.schedule.desc",
+            category: CommandCategory::Runtime,
+            availability: CommandAvailability::app_ui_read(&[])
+                .with_session(SessionRequirement::Open),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("schedule")),
+        },
         // `/peer` (#395, octos#1800 peer agents v1) — spin off a peer agent
         // session seeded with a durable brief. Gated on `peer/prepare` (same
         // treatment as `/undo` on `snapshot/list`) so old servers hide it;
@@ -1036,6 +1182,17 @@ pub fn core_command_specs() -> Vec<CommandSpec> {
             entry: CommandEntry::LocalAction(LocalAction::Custom("autonomy")),
         },
         CommandSpec {
+            name: "diff",
+            aliases: &["changes"],
+            description: "command.diff.desc",
+            category: CommandCategory::Runtime,
+            availability: CommandAvailability::app_ui_read(&[])
+                .with_session(SessionRequirement::Any)
+                .with_required_methods_any(&["diff/preview/get", "diff/workspace/get"]),
+            inline_args: InlineArgMode::Optional,
+            entry: CommandEntry::LocalAction(LocalAction::Custom("diff")),
+        },
+        CommandSpec {
             name: "review",
             aliases: &["code-review"],
             description: "command.review.desc",
@@ -1090,7 +1247,7 @@ pub fn core_command_specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
-    use octos_core::ui_protocol::methods;
+    use octos_ui_protocol::ui_protocol::methods;
 
     use super::*;
     use crate::menu::availability::{

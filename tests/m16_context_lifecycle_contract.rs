@@ -226,8 +226,8 @@ fn cache_diagnostics_are_optional_and_do_not_leak_into_lifecycle_summary() {
     // render path: apply a diagnostics-bearing lifecycle event through the
     // store and check the rendered transcript against the `/context` ledger.
     use octos_core::Message;
-    use octos_core::app_ui::AppUiEvent;
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::app_ui::AppUiEvent;
+    use octos_ui_protocol::ui_protocol::{
         ContextNormalizationReportedEvent, UiContextNormalizationReport, UiContextState,
         UiNotification,
     };

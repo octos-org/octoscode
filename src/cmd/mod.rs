@@ -1,38 +1,33 @@
-//! `octoscode` subcommands: `update` and `doctor` (design doc).
+//! `octoscode` subcommands: `update`, `doctor`, `config`, and thin passthrough
+//! to sibling `octoloop` (`crates/octos-olp`) for `olp` / `olp-mcp-serve` /
+//! `olp-runtime-watch` / `outer-duty`.
 //!
 //! The TUI's CLI is a hand-rolled `Cli::parse()` with no clap subcommands, and
-//! the default no-subcommand invocation launches the TUI. To add `update` and
-//! `doctor` without disturbing that, [`dispatch`] inspects `argv` for a leading
-//! `update`/`doctor` positional *before* the normal launch path. When it
-//! matches, it parses that subcommand's flags with a dedicated clap parser and
-//! runs it, returning the desired process exit code; otherwise it returns
-//! `None` and the caller proceeds to the normal TUI launch.
+//! the default no-subcommand invocation launches the TUI. [`dispatch`] inspects
+//! `argv` for a leading subcommand positional *before* the normal launch path.
 
+pub mod acp;
 pub mod config;
 pub mod doctor;
 pub mod github;
+pub mod headless;
 pub mod install_method;
-pub mod olp;
-pub mod olp_mcp;
-// File identity uses dev/ino (`std::os::unix`); the OctoLoop runtime guard is
-// Unix-only, so the module is not built elsewhere.
-pub mod olp_runtime_watch;
-#[cfg(unix)]
-pub mod olp_runtime_watch_ledger;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod outer_duty;
 pub mod update;
+
+use std::path::PathBuf;
+use std::process::Command;
 
 use clap::Parser;
 use eyre::Result;
 
+use acp::AcpCli;
 use config::{ConfigArgs, ConfigCli};
 use doctor::DoctorArgs;
-use olp_runtime_watch::{OlpRuntimeWatchArgs, OlpRuntimeWatchCli};
 use update::UpdateArgs;
 
 /// Recognized subcommand names. Kept tiny so we never shadow a flag.
 const SUBCOMMANDS: &[&str] = &[
+    "acp",
     "update",
     "doctor",
     "config",
@@ -43,12 +38,8 @@ const SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Inspect `argv` (excluding the program name) for a leading subcommand. If the
-/// first non-flag positional is `update`/`doctor`, run it and return its exit
+/// first non-flag positional is a known subcommand, run it and return its exit
 /// code; otherwise return `None` so the caller launches the TUI as before.
-///
-/// Only a *leading* positional is treated as a subcommand: `octoscode --lang zh`
-/// still launches the TUI, and a config value that happens to be "doctor" is
-/// never misread as a subcommand because we only look at the first bare token.
 pub fn dispatch<I, S>(args: I) -> Result<Option<i32>>
 where
     I: IntoIterator<Item = S>,
@@ -56,114 +47,117 @@ where
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
     match route(&argv) {
+        Some(Route::Acp(args)) => Ok(Some(acp::run(args)?)),
         Some(Route::Update(args)) => Ok(Some(update::run(args)?.exit_code())),
         Some(Route::Doctor(args)) => Ok(Some(doctor::run(args)?)),
         Some(Route::Config(args)) => Ok(Some(config::run(args)?)),
-        Some(Route::Olp(rest)) => Ok(Some(olp::run(&rest))),
-        Some(Route::OlpMcpServe) => Ok(Some(olp_mcp::run())),
-        Some(Route::OlpRuntimeWatch(args)) => Ok(Some(olp_runtime_watch::run(args)?)),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some(Route::OuterDuty(args)) => Ok(Some(outer_duty::run(args))),
-        Some(Route::UsageError) => Ok(Some(2)),
+        Some(Route::OctoloopPassthrough(passthrough_args)) => {
+            Ok(Some(exec_octoloop(&passthrough_args)))
+        }
         None => Ok(None),
     }
 }
 
-/// A routed (parsed) subcommand, ready to run. Splitting routing from
-/// execution lets the routing/arg-parsing be unit-tested without performing the
-/// network I/O the command bodies do.
+/// A routed (parsed) subcommand, ready to run.
 #[derive(Debug)]
 enum Route {
+    Acp(AcpCli),
     Update(UpdateArgs),
     Doctor(DoctorArgs),
-    /// `octoscode olp …` — the one entry point for the OctoLoop tools
-    /// (docs/OLP_CLI.md); everything after `olp`.
-    Olp(Vec<String>),
-    /// `octoscode olp-mcp-serve` — OUTER_LOOP_REVIEW #31: the Rust OLP-MCP
-    /// outer-loop server (newline-delimited JSON-RPC over stdio).
-    OlpMcpServe,
-    /// `octoscode olp-runtime-watch` — runtime/process/ledger observer;
-    /// observation only: never accepts tasks, never writes boards.
-    OlpRuntimeWatch(OlpRuntimeWatchArgs),
-    /// `octoscode outer-duty` — OUTER_LOOP_REVIEW #38: the per-project
-    /// session-lifetime OS-exclusive duty lock (hold/check). Linux
-    /// (PDEATHSIG) and macOS (guardian process); see OUTER_LOOP_PROTOCOL R7.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    OuterDuty(OuterDutyArgs),
-    /// Argument parse failure already reported; exit 2 without running.
-    UsageError,
     Config(ConfigArgs),
+    /// Thin exec passthrough to the extracted `octoloop` binary (`crates/octos-olp`)
+    /// for `olp`, `olp-mcp-serve`, `olp-runtime-watch`, and `outer-duty`.
+    OctoloopPassthrough(Vec<String>),
 }
 
-/// Parse `argv` into a [`Route`] if it leads with a known subcommand; otherwise
-/// `None` (the caller launches the TUI). The synthetic program name keeps
-/// clap's usage strings accurate (e.g. `octoscode doctor`); the subcommand
-/// token is dropped (`skip(2)`) so clap does not see it as a stray positional.
-/// `octoscode outer-duty` args (manual parse; `--` splits the child command).
-/// Strict: unknown flags / missing values / unknown actions are rejected
-/// with exit 2 (route negative golden).
-#[derive(Debug)]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub struct OuterDutyArgs {
-    pub action: String, // "hold" | "check" | "lease"
-    pub project: String,
-    pub signature: String,
-    pub duties: String,
-    pub command: Vec<String>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn parse_outer_duty_args(rest: &[String]) -> Result<OuterDutyArgs, String> {
-    let mut action = String::new();
-    let mut project = String::new();
-    let mut signature = String::new();
-    let mut duties = String::new();
-    let mut command = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        let token = rest[i].as_str();
-        match token {
-            "hold" | "check" | "lease" if action.is_empty() => action = token.to_string(),
-            "--" => {
-                command = rest[i + 1..].to_vec();
-                break;
-            }
-            _ if token.starts_with("--") => {
-                let value = rest
-                    .get(i + 1)
-                    .ok_or_else(|| format!("outer-duty: {token} requires a value"))?;
-                match token {
-                    "--project" if project.is_empty() => project = value.clone(),
-                    "--signature" if signature.is_empty() => signature = value.clone(),
-                    "--duties" if duties.is_empty() => duties = value.clone(),
-                    other => return Err(format!("outer-duty: unknown flag {other}")),
-                }
-                i += 1;
-            }
-            other => {
-                return Err(format!(
-                    "outer-duty: unexpected argument {other:?} (expected hold|check|lease)"
-                ));
+/// Resolve the sibling `octoloop` binary next to the current `octoscode`
+/// executable, or an executable `octoloop` on `$PATH`. Returns `None` when no
+/// external `octoloop` binary is installed so single-binary installs can use
+/// the in-process `octos-olp` fallback cleanly.
+fn find_octoloop_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "octoloop.exe"
+    } else {
+        "octoloop"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
-        i += 1;
     }
-    if action.is_empty() {
-        return Err("outer-duty: action required (hold|check|lease)".into());
+    None
+}
+
+fn run_octoloop_fallback(args: &[String]) -> i32 {
+    #[cfg(feature = "olp-fallback")]
+    {
+        let argv: Vec<String> = std::iter::once("octoscode".to_string())
+            .chain(args.iter().cloned())
+            .collect();
+        match octos_olp::cmd::dispatch(argv) {
+            Ok(Some(code)) => code,
+            Ok(None) => 2,
+            Err(err) => {
+                eprintln!("octoscode: {err}");
+                1
+            }
+        }
     }
-    if project.is_empty() {
-        return Err("outer-duty: --project is required".into());
+    #[cfg(not(feature = "olp-fallback"))]
+    {
+        let _ = args;
+        eprintln!(
+            "octoscode: `octoloop` binary not found on PATH or alongside octoscode (install crate `octos-olp` or build with `--features olp-fallback`)"
+        );
+        127
     }
-    if action == "hold" && command.is_empty() {
-        return Err("outer-duty hold: a child command after `--` is required".into());
+}
+
+fn exec_octoloop(args: &[String]) -> i32 {
+    let Some(bin) = find_octoloop_binary() else {
+        return run_octoloop_fallback(args);
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.args(args);
+    if std::env::var_os("OCTOSCODE_BIN").is_none()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        cmd.env("OCTOSCODE_BIN", exe);
     }
-    Ok(OuterDutyArgs {
-        action,
-        project,
-        signature,
-        duties,
-        command,
-    })
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        eprintln!(
+            "octoscode: failed to exec `{}` (from crate `octos-olp`): {err}",
+            bin.display()
+        );
+        127
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(err) => {
+                eprintln!(
+                    "octoscode: failed to launch `{}` (from crate `octos-olp`): {err}",
+                    bin.display()
+                );
+                127
+            }
+        }
+    }
 }
 
 fn route(argv: &[String]) -> Option<Route> {
@@ -176,34 +170,13 @@ fn route(argv: &[String]) -> Option<Route> {
         .chain(argv.iter().skip(2).cloned())
         .collect();
     match first.as_str() {
+        "acp" => Some(Route::Acp(AcpCli::parse_from(&sub_argv))),
         "update" => Some(Route::Update(UpdateCli::parse_from(&sub_argv).into_args())),
         "doctor" => Some(Route::Doctor(DoctorCli::parse_from(&sub_argv).into_args())),
         "config" => Some(Route::Config(ConfigCli::parse_from(&sub_argv).into_args())),
-        "olp" => Some(Route::Olp(argv.iter().skip(2).cloned().collect())),
-        "olp-mcp-serve" => Some(Route::OlpMcpServe),
-        "olp-runtime-watch" => match OlpRuntimeWatchCli::parse_from(&sub_argv).into_args() {
-            Ok(args) => Some(Route::OlpRuntimeWatch(args)),
-            Err(report) => {
-                eprintln!("{report}");
-                Some(Route::UsageError)
-            }
-        },
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        "outer-duty" => match parse_outer_duty_args(&sub_argv[1..]) {
-            Ok(args) => Some(Route::OuterDuty(args)),
-            Err(message) => {
-                eprintln!("{message}");
-                Some(Route::UsageError)
-            }
-        },
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        "outer-duty" => {
-            eprintln!(
-                "outer-duty: unsupported on this platform (Linux and macOS only; see OUTER_LOOP_PROTOCOL R7)"
-            );
-            Some(Route::UsageError)
+        "olp" | "olp-mcp-serve" | "olp-runtime-watch" | "outer-duty" => {
+            Some(Route::OctoloopPassthrough(argv[1..].to_vec()))
         }
-
         _ => unreachable!("guarded by SUBCOMMANDS"),
     }
 }
@@ -221,10 +194,10 @@ struct UpdateCli {
     /// Update to a specific version (e.g. 0.1.2).
     #[arg(long, value_name = "X.Y.Z", conflicts_with = "tag")]
     version: Option<String>,
-    /// Update to a specific release tag (e.g. v0.1.2).
+    /// Update to a specific GitHub release tag (e.g. v0.1.2).
     #[arg(long, value_name = "TAG", conflicts_with = "version")]
     tag: Option<String>,
-    /// Allow prerelease targets.
+    /// Allow updating to a prerelease (alpha/beta/rc).
     #[arg(long)]
     prerelease: bool,
     /// Re-install even if already current.
@@ -256,7 +229,7 @@ impl UpdateCli {
 #[derive(Debug, Parser)]
 #[command(
     name = "octoscode doctor",
-    about = "Diagnose octoscode's environment, install, and protocol compatibility"
+    about = "Diagnose octoscode, its octos backend, terminal, and config"
 )]
 struct DoctorCli {
     /// Emit machine-readable JSON (support bundle).
@@ -304,97 +277,27 @@ mod tests {
         parts.iter().map(|s| s.to_string()).collect()
     }
 
-    /// #38-r1 E: outer-duty route golden — recognized, args parsed, unknown
-    /// action rejected, `--` splitting, exit codes.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn route_outer_duty_golden() {
-        let argv = |a: &[&str]| -> Vec<String> {
-            std::iter::once("octoscode".to_string())
-                .chain(a.iter().map(|s| s.to_string()))
-                .collect()
-        };
-        let args = parse_outer_duty_args(&["check".into(), "--project".into(), "/tmp".into()][..])
-            .expect("valid check parses");
-        assert_eq!(args.action, "check");
-        assert_eq!(args.project, "/tmp");
-        assert!(args.command.is_empty());
-        let args = parse_outer_duty_args(
-            &[
-                "hold".into(),
-                "--project".into(),
-                "/tmp".into(),
-                "--signature".into(),
-                "s".into(),
-                "--duties".into(),
-                "d".into(),
-                "--".into(),
-                "agent".into(),
-                "--flag".into(),
-            ][..],
-        )
-        .expect("valid hold parses");
-        assert_eq!(args.action, "hold");
-        assert_eq!(args.signature, "s");
-        assert_eq!(args.duties, "d");
-        assert_eq!(args.command, vec!["agent", "--flag"]);
-
-        // Negative golden (#38-r2 B4): unknown flag / unknown action /
-        // missing --project / hold without a child → parse error (exit 2).
-        assert!(
-            parse_outer_duty_args(
-                &[
-                    "check".into(),
-                    "--project".into(),
-                    "/tmp".into(),
-                    "--wat".into(),
-                    "x".into()
-                ][..]
-            )
-            .is_err()
-        );
-        assert!(
-            parse_outer_duty_args(&["fly".into(), "--project".into(), "/tmp".into()][..]).is_err()
-        );
-        assert!(parse_outer_duty_args(&["check".into()][..]).is_err());
-        assert!(
-            parse_outer_duty_args(&["hold".into(), "--project".into(), "/tmp".into()][..]).is_err()
-        );
-        // A flag missing its value is an error too.
-        assert!(parse_outer_duty_args(&["check".into(), "--project".into()][..]).is_err());
-
-        // Routing: recognized as a subcommand.
-        assert!(matches!(
-            route(&argv(&["outer-duty", "check", "--project", "/tmp"])),
-            Some(Route::OuterDuty(_))
-        ));
-        // Unknown flag routes to UsageError (exit 2 path).
-        assert!(matches!(
-            route(&argv(&[
-                "outer-duty",
-                "check",
-                "--project",
-                "/tmp",
-                "--wat",
-                "x"
-            ])),
-            Some(Route::UsageError)
-        ));
-    }
-
     #[test]
     fn route_returns_none_for_no_subcommand() {
-        // Plain launch — no subcommand → TUI path.
         assert!(route(&argv(&["octoscode"])).is_none());
-        // A flag-only invocation is not a subcommand.
         assert!(route(&argv(&["octoscode", "--lang", "zh"])).is_none());
-        // A non-subcommand positional also falls through.
         assert!(route(&argv(&["octoscode", "chat"])).is_none());
     }
 
     #[test]
+    fn route_passthroughs_octoloop_subcommands() {
+        for sub in ["olp", "olp-mcp-serve", "olp-runtime-watch", "outer-duty"] {
+            match route(&argv(&["octoscode", sub, "--help"])) {
+                Some(Route::OctoloopPassthrough(args)) => {
+                    assert_eq!(args, vec![sub.to_string(), "--help".to_string()]);
+                }
+                other => panic!("expected OctoloopPassthrough for {sub}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn route_recognizes_update_with_flags() {
-        // Routing + arg-parsing happens here; no network is performed.
         let routed = route(&argv(&["octoscode", "update", "--check", "--json"]));
         match routed {
             Some(Route::Update(args)) => {
@@ -419,8 +322,6 @@ mod tests {
 
     #[test]
     fn doctor_data_dir_and_stdio_flags_parse() {
-        // The dedicated parser receives flags *without* the subcommand token
-        // (dispatch strips it). Exercises a couple of flags route() doesn't.
         let args = DoctorCli::parse_from([
             "octoscode doctor",
             "--stdio-command",
@@ -438,14 +339,12 @@ mod tests {
 
     #[test]
     fn route_recognizes_config_and_defaults_to_show() {
-        // Bare `config` → show action (the interactive wizard was removed).
         match route(&argv(&["octoscode", "config"])) {
             Some(Route::Config(args)) => {
                 assert!(matches!(args.action, config::ConfigAction::Show));
             }
             other => panic!("expected Route::Config, got {other:?}"),
         }
-        // Explicit actions parse.
         match route(&argv(&["octoscode", "config", "path"])) {
             Some(Route::Config(args)) => assert!(matches!(args.action, config::ConfigAction::Path)),
             other => panic!("expected Route::Config(Path), got {other:?}"),
@@ -470,7 +369,6 @@ mod tests {
 
     #[test]
     fn update_version_and_tag_conflict() {
-        // Note: no subcommand token — dispatch strips it before this parser.
         let err = UpdateCli::try_parse_from([
             "octoscode update",
             "--version",

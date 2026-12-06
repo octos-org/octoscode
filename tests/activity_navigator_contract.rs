@@ -5,8 +5,8 @@
 mod olp_env;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use octos_core::ui_protocol::TaskRuntimeState;
 use octos_core::{Message, SessionKey, TaskId};
+use octos_ui_protocol::ui_protocol::TaskRuntimeState;
 use octoscode::app::{self, ActivityNavigatorStatus};
 use octoscode::cli::ThemeName;
 use octoscode::event_loop::handle_terminal_event;

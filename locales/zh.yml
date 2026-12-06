@@ -174,13 +174,11 @@ app:
       operation: "操作"
       preview: "预览"
   diff:
+    workspace: "工作区未提交改动"
+    turn: "会话改动预览"
     title: "差异预览"
     inline_patch: "内联补丁"
     loading: "正在加载差异预览……"
-    select_stage_hint: "Alt+H/Ctrl+N 下一个代码块 | Alt+C/Ctrl+X 暂存所选差异上下文"
-    toggle_side_by_side_hint: "Alt+V/Ctrl+V 并排视图"
-    toggle_unified_hint: "Alt+V/Ctrl+V 统一视图"
-    side_by_side_too_narrow: "并排视图需要至少 %{min} 列"
     more_files_hidden: "还有 %{count} 个文件已隐藏"
     line_unavailable: "此更改无可用的行级差异"
     more_lines_hidden: "还有 %{count} 行差异已隐藏（Ctrl+O 展开）"
@@ -298,7 +296,8 @@ app:
     ctrl_o_expand: "Ctrl+O 展开"
     task_output_modal: "o 查看更多 | PgUp/PgDn | Esc 关闭"
     scroll_modal: "PgUp/PgDn | Esc 关闭"
-    diff_preview_modal: "j/k 滚动 | PgUp/PgDn | [/] 代码块 | v 视图 | c 暂存 | Esc 收起"
+    diff_files: "↑↓ 选择 · Enter 打开 · Tab 切换范围 · r 刷新 · Esc 关闭"
+    diff_preview_modal: "↑↓ 滚动 · c 引用到提问 · Tab 切换范围 · Esc 返回"
   plan:
     live: "实时"
   workspace:
@@ -609,6 +608,36 @@ command:
     desc: 在打开的会话间切换（Ctrl+S/Alt+S）—— 实时回合与未读标记。
   undo:
     desc: 将工作区文件回滚到修改前的快照（#1768）。
+  redo:
+    desc: 重做已撤销的工作区快照。
+  fork:
+    desc: 将当前会话分叉为新分支。
+  mode:
+    desc: 切换编码模式（build / plan / review）。
+  diagnostics:
+    desc: 扫描工作区编译器与代码检查诊断。
+  init:
+    desc: 为当前仓库生成初始 AGENTS.md 指南。
+  local:
+    desc: 探测本机 LLM / OASP 回环端口并检测 API Key 环境变量。
+  rules:
+    desc: 查看已配置的项目与用户规则。
+  hooks:
+    desc: 查看已配置的项目与用户钩子。
+  plugins:
+    desc: 查看已配置的项目与用户插件。
+  swarm:
+    desc: 打开统一蜂群控制台（并行 Worker、团队消息板、Worktree 合并）。
+  artifact:
+    desc: 打开交互式产物预览器（支持 GFM/Mermaid 渲染与 $EDITOR 编辑）。
+  plan:
+    desc: 切换至只读 Plan 规划模式、提交规划任务，或切换 `/plan hud` 进度条。
+  grill_me:
+    desc: 发起交互式需求与架构访谈，理清设计决策后再动手。
+  boost:
+    desc: 启动深度多视角分析、架构规划与严格验证流程。
+  schedule:
+    desc: 管理 5 段式 Cron 定时任务与零 Token 进程/文件监听器。
   peer:
     desc: "派生一个带持久任务简报的同伴智能体会话：/peer [--go] [--worktree] [--cwd <path>] [--n <2-8>] <brief>。"
   gather:
@@ -627,6 +656,8 @@ command:
     desc: 配置档案专属的 LLM 供应商和路由
   ps:
     desc: 显示后台任务和进程状态
+  diff:
+    desc: "浏览改动文件（/diff [turn|workspace]）"
   review:
     desc: 启动后端代码审查工作流
   skills:
@@ -686,6 +717,13 @@ menu:
       fire-now: "⚡ fire-now — 立即触发一轮"
       pause: "⏸ pause — 暂停调度,直到恢复"
       resume: "▶ resume — 恢复调度"
+  loop_delete:
+    no_target: 当前没有待删除的循环。
+    title: "删除循环 %{id}？"
+    subtitle: 此操作将永久删除该循环且不可恢复。
+    yes: 是，删除循环
+    yes_desc: 立即永久删除当前选中的循环。
+    no: 否，保留循环
   loops:
     row_hint: "回车查看操作 · → 暂停/恢复"
     subtitle: "%{count} 个循环 · %{active} 活跃 · %{paused} 暂停"
@@ -1774,6 +1812,7 @@ status:
   task_control_unavailable: "此服务器不支持任务控制；取消已禁用"
   requested_cancel: "已请求取消：%{title}"
   no_session_for_diff: "没有用于差异预览的活动会话"
+  workspace_diff_unavailable: "此服务器不支持工作区改动，请更新 Octos。"
   no_diff_preview_id: "所选任务没有可用的差异预览 id"
   requested_diff_preview: "已请求差异预览"
   approval_pane_hidden: "审批面板已隐藏；在再次显示审批前禁用自动打开"
@@ -1792,7 +1831,6 @@ status:
   diff_view_too_narrow: "终端宽度不足，无法并排显示差异（需要至少 %{min} 列）"
   diff_overlay_expanded: "差异预览已全屏展开（Esc 收起）"
   diff_overlay_collapsed: "差异预览已收起为内联显示"
-  staged_diff_context: "已为下一回合暂存所选差异代码块上下文：%{path}"
   added_diff_context: "已将所选差异代码块上下文添加到输入框：%{path}"
   accepted: "已接受"
   rejected: "已拒绝"

@@ -347,11 +347,9 @@ mod tests {
             }
         }
     }
-    use octos_core::{
-        Message, SessionKey,
-        ui_protocol::{
-            ApprovalId, PreviewId, QuestionId, TaskRuntimeState, TurnId, UiProtocolCapabilities,
-        },
+    use octos_core::{Message, SessionKey};
+    use octos_ui_protocol::ui_protocol::{
+        ApprovalId, PreviewId, QuestionId, TaskRuntimeState, TurnId, UiProtocolCapabilities,
     };
     use ratatui::{
         Terminal,
@@ -3145,8 +3143,8 @@ mod tests {
             "surplus removed line keeps a blank right column: {left_only:?}"
         );
         assert!(
-            rows.iter().any(|row| row.contains("Alt+V/Ctrl+V unified")),
-            "footer hint advertises the toggle back to unified"
+            !rows.iter().any(|row| row.contains("Alt+V/Ctrl+V unified")),
+            "inline preview has no persistent shortcut toolbar"
         );
     }
 
@@ -3168,10 +3166,10 @@ mod tests {
             "narrow render must fall back to unified rows: {removed_row:?}"
         );
         assert!(
-            narrow_rows
+            !narrow_rows
                 .iter()
                 .any(|row| row.contains("needs 100+ cols")),
-            "narrow render explains why side-by-side is unavailable"
+            "narrow fallback is silent"
         );
 
         // Terminal width 102 -> wrap width 100: exactly at the threshold, the
@@ -3189,7 +3187,7 @@ mod tests {
     }
 
     #[test]
-    fn render_unified_diff_advertises_side_by_side_toggle_when_wide() {
+    fn render_unified_diff_has_no_persistent_shortcut_toolbar() {
         let app = app_with_diff(mixed_hunk_diff_result());
 
         let buffer = rendered_buffer_with_size(&app, Palette::for_theme(ThemeName::Codex), 150, 42);
@@ -3204,9 +3202,10 @@ mod tests {
             "default mode stays unified: {removed_row:?}"
         );
         assert!(
-            rows.iter()
+            !rows
+                .iter()
                 .any(|row| row.contains("Alt+V/Ctrl+V side-by-side")),
-            "footer hint advertises the side-by-side toggle and its portable Ctrl twin"
+            "inline preview has no persistent shortcut toolbar"
         );
     }
 
@@ -3408,7 +3407,9 @@ mod tests {
         assert!(!text.contains("more plan item(s) | Ctrl+O expand"));
     }
 
-    fn app_with_user_question(questions: Vec<octos_core::ui_protocol::UserQuestion>) -> AppState {
+    fn app_with_user_question(
+        questions: Vec<octos_ui_protocol::ui_protocol::UserQuestion>,
+    ) -> AppState {
         let mut app = AppState::new(
             vec![SessionView {
                 id: SessionKey("local:test".into()),
@@ -3423,9 +3424,9 @@ mod tests {
             None,
             false,
         );
-        let event = octos_core::ui_protocol::UserQuestionRequestedEvent::new(
+        let event = octos_ui_protocol::ui_protocol::UserQuestionRequestedEvent::new(
             SessionKey("local:test".into()),
-            octos_core::ui_protocol::QuestionId::new(),
+            octos_ui_protocol::ui_protocol::QuestionId::new(),
             TurnId::new(),
             "Pick a framework",
             "The agent needs your input.",
@@ -3440,13 +3441,13 @@ mod tests {
         question: &str,
         labels: &[&str],
         multi_select: bool,
-    ) -> octos_core::ui_protocol::UserQuestion {
-        octos_core::ui_protocol::UserQuestion {
+    ) -> octos_ui_protocol::ui_protocol::UserQuestion {
+        octos_ui_protocol::ui_protocol::UserQuestion {
             header: header.into(),
             question: question.into(),
             options: labels
                 .iter()
-                .map(|label| octos_core::ui_protocol::UserQuestionOption {
+                .map(|label| octos_ui_protocol::ui_protocol::UserQuestionOption {
                     label: (*label).into(),
                     description: String::new(),
                 })
@@ -3508,7 +3509,7 @@ mod tests {
         let entry = crate::model::UserQuestionEntry {
             header: String::new(),
             question: "Which of these very long strategies should we adopt for the multi-region rollout considering budget, latency, and team capacity?".into(),
-            options: vec![octos_core::ui_protocol::UserQuestionOption {
+            options: vec![octos_ui_protocol::ui_protocol::UserQuestionOption {
                 label: "Adopt the fully incremental region-by-region strategy".into(),
                 description: "slower but derisks the migration and keeps rollback trivial at every stage of the multi-quarter plan".into(),
             }],
@@ -5014,7 +5015,7 @@ mod tests {
     /// harness row, directly above the composer.
     #[test]
     fn harness_gauge_label_inherits_surface_background() {
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let mut app = autonomy_app_state();
         let session_id = SessionKey("local:test".into());
         app.orchestration.insert(
@@ -5926,7 +5927,7 @@ mod tests {
     /// discoverable.
     #[test]
     fn status_bar_shows_loop_chip_when_session_has_loops() {
-        fn loop_record(status: &str) -> octos_core::ui_protocol::UiLoopRecord {
+        fn loop_record(status: &str) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
             serde_json::from_value(serde_json::json!({
                 "loop_id": "loop-1",
                 "session_id": "local:loops",
@@ -5987,7 +5988,7 @@ mod tests {
     /// still renders chips — the `#1576` delete-can't-clear-it symptom.
     #[test]
     fn deleted_loops_do_not_surface_as_zombie_chips() {
-        fn loop_record(status: &str) -> octos_core::ui_protocol::UiLoopRecord {
+        fn loop_record(status: &str) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
             serde_json::from_value(serde_json::json!({
                 "loop_id": "loop-1",
                 "session_id": "local:loops",
@@ -6534,7 +6535,7 @@ mod tests {
         // must STILL read "Agent task completed" — only the active turn's group
         // may flip to "Re-entering". (RED on f588b6f: the pending count was fed
         // to every group, retitling the archived completed turn.)
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let archived_turn = TurnId::new();
         let active_turn = TurnId::new();
@@ -6596,7 +6597,7 @@ mod tests {
         // session — pending must NOT override `failed > 0` for a non-active
         // group. (RED on f588b6f: pending won over failed, losing the failed
         // title on archived groups.)
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let archived_turn = TurnId::new();
         let active_turn = TurnId::new();
@@ -6654,7 +6655,7 @@ mod tests {
         // group (the live `live_reply` turn, archived to its log) DOES read
         // "Re-entering (continuing)…" when a continuation is pending. The active
         // group is identified by `log.turn_id == active_turn().turn_id`.
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let active_turn = TurnId::new();
         let mut app = AppState::new(
@@ -7377,8 +7378,14 @@ mod tests {
         assert!(text.contains("└─"));
         assert!(!text.contains("end code"));
         assert!(text.contains("let value ="));
-        assert!(text.contains(" ..."));
-        assert!(!text.contains("TAIL_UNIQUE_SHOULD_NOT_RENDER"));
+        assert!(
+            text.contains("TAIL_UNIQUE_SHOULD_NOT_RENDER"),
+            "long code lines must soft-wrap instead of silently truncating at 120 cols"
+        );
+        assert!(
+            lines.len() >= 4,
+            "long code line should soft-wrap across multiple rows"
+        );
     }
 
     #[test]
@@ -7617,8 +7624,8 @@ mod tests {
 
     #[test]
     fn compaction_completed_event_renders_prominent_notice_end_to_end() {
-        use octos_core::app_ui::AppUiEvent;
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::app_ui::AppUiEvent;
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, UiContextCompactionRecord, UiContextState,
             UiNotification,
         };
@@ -8263,9 +8270,9 @@ mod tests {
         loop_id: &str,
         next_in_secs: i64,
         expires_in_secs: i64,
-    ) -> octos_core::ui_protocol::UiLoopRecord {
+    ) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
         let now = chrono::Utc::now().timestamp_millis();
-        octos_core::ui_protocol::UiLoopRecord {
+        octos_ui_protocol::ui_protocol::UiLoopRecord {
             loop_id: loop_id.into(),
             session_id: SessionKey("local:test".into()),
             profile_id: Some("kimi".into()),
@@ -8825,7 +8832,7 @@ mod tests {
         // the hint line that immediately follows it) so the word "ready" in the
         // unrelated bottom status bar can't mask a regression.
         let title = text.find("Roman numeral patch").expect("title in header");
-        let hint = text.find("next hunk").expect("hint after header");
+        let hint = text.find("modified").expect("file row after header");
         let header_region = &text[title..hint];
         assert!(
             !header_region.contains("ready"),
@@ -9281,7 +9288,7 @@ mod tests {
         let mut app = autonomy_app_state();
         app.set_session_goal(
             &SessionKey("local:test".into()),
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: objective.into(),
@@ -9305,7 +9312,7 @@ mod tests {
         let mut app = autonomy_app_with_goal("read2 README.md");
         app.set_session_goal(
             &SessionKey("local:test".into()),
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "read2 README.md".into(),
@@ -9330,8 +9337,8 @@ mod tests {
         );
     }
 
-    fn sample_agent(id: &str, status: &str) -> octos_core::ui_protocol::UiAgentRecord {
-        octos_core::ui_protocol::UiAgentRecord {
+    fn sample_agent(id: &str, status: &str) -> octos_ui_protocol::ui_protocol::UiAgentRecord {
+        octos_ui_protocol::ui_protocol::UiAgentRecord {
             agent_id: id.into(),
             parent_agent_id: None,
             session_id: SessionKey("local:test".into()),
@@ -9452,7 +9459,7 @@ mod tests {
         let mut app = autonomy_app_state();
         let sid = SessionKey("local:test".into());
         let mut agent = sample_agent("security-review", "completed");
-        agent.artifacts = vec![octos_core::ui_protocol::UiAgentArtifact {
+        agent.artifacts = vec![octos_ui_protocol::ui_protocol::UiAgentArtifact {
             id: "art-1".into(),
             title: "analysis-octos-security.md".into(),
             kind: "file".into(),
@@ -9573,7 +9580,7 @@ mod tests {
             &sid,
             "researcher",
             "Investigating the corpus\nFound 12 candidate sources".into(),
-            octos_core::ui_protocol::OutputCursor { offset: 0 },
+            octos_ui_protocol::ui_protocol::OutputCursor { offset: 0 },
         );
 
         // Main view: the inline chat is shown, NOT the agent's output.
@@ -9656,14 +9663,14 @@ mod tests {
         app.append_agent_output(
             &sid,
             "worker",
-            octos_core::ui_protocol::OutputCursor { offset: 10 },
+            octos_ui_protocol::ui_protocol::OutputCursor { offset: 10 },
             "partial streamed output\n",
         );
         app.set_agent_output(
             &sid,
             "worker",
             "full snapshot up to here\n".into(),
-            octos_core::ui_protocol::OutputCursor { offset: 24 },
+            octos_ui_protocol::ui_protocol::OutputCursor { offset: 24 },
         );
         assert_eq!(
             app.active_agent_output("worker"),
@@ -9675,7 +9682,7 @@ mod tests {
         app.append_agent_output(
             &sid,
             "worker",
-            octos_core::ui_protocol::OutputCursor { offset: 33 },
+            octos_ui_protocol::ui_protocol::OutputCursor { offset: 33 },
             "next chunk\n",
         );
         assert_eq!(
@@ -9688,7 +9695,7 @@ mod tests {
             &sid,
             "idle",
             "final output of a completed agent".into(),
-            octos_core::ui_protocol::OutputCursor { offset: 5 },
+            octos_ui_protocol::ui_protocol::OutputCursor { offset: 5 },
         );
         assert_eq!(
             app.active_agent_output("idle"),
@@ -9846,7 +9853,7 @@ mod tests {
         app.append_agent_output(
             &sid,
             "worker",
-            octos_core::ui_protocol::OutputCursor { offset: 5 },
+            octos_ui_protocol::ui_protocol::OutputCursor { offset: 5 },
             "live delta wins\n",
         );
         assert_eq!(
@@ -10202,8 +10209,8 @@ mod tests {
         prompt: &str,
         mode: &str,
         secs: Option<u64>,
-    ) -> octos_core::ui_protocol::UiLoopRecord {
-        octos_core::ui_protocol::UiLoopRecord {
+    ) -> octos_ui_protocol::ui_protocol::UiLoopRecord {
+        octos_ui_protocol::ui_protocol::UiLoopRecord {
             loop_id: loop_id.into(),
             session_id: SessionKey("local:test".into()),
             profile_id: None,
@@ -10242,7 +10249,7 @@ mod tests {
 
     #[test]
     fn plan_indicator_renders_checklist_tree_with_glyphs() {
-        use octos_core::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
+        use octos_ui_protocol::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
         let mut app = autonomy_app_state();
         let session_id = SessionKey("local:test".into());
         app.set_session_plan(
@@ -10294,7 +10301,7 @@ mod tests {
 
     #[test]
     fn plan_cleared_only_when_its_authoring_turn_completes() {
-        use octos_core::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
+        use octos_ui_protocol::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
         let mut app = autonomy_app_state();
         let session_id = SessionKey("local:test".into());
         let turn = TurnId::new();
@@ -10323,7 +10330,7 @@ mod tests {
 
     #[test]
     fn plan_indicator_truncates_long_checklist() {
-        use octos_core::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
+        use octos_ui_protocol::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
         let mut app = autonomy_app_state();
         let items: Vec<_> = (0..12)
             .map(|i| UiPlanItem {
@@ -10375,8 +10382,8 @@ mod tests {
 
     #[test]
     fn compaction_notice_scales_a_multi_million_token_context() {
-        use octos_core::app_ui::AppUiEvent;
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::app_ui::AppUiEvent;
+        use octos_ui_protocol::ui_protocol::{
             ContextCompactionCompletedEvent, UiContextCompactionRecord, UiContextState,
             UiNotification,
         };
@@ -10620,7 +10627,7 @@ mod tests {
         let session_id = SessionKey("local:test".into());
         app.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "finish the OAuth refactor".into(),
@@ -10669,7 +10676,7 @@ mod tests {
             .to_string();
         app.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: long_objective.clone(),
@@ -10877,7 +10884,7 @@ mod tests {
         let session_id = SessionKey("local:test".into());
         app.set_session_goal(
             &session_id,
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "finish OAuth refactor".into(),
@@ -11076,14 +11083,14 @@ mod tests {
         use unicode_width::UnicodeWidthStr;
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
-        let turn_id = octos_core::ui_protocol::TurnId::new();
+        let turn_id = octos_ui_protocol::ui_protocol::TurnId::new();
         app.sessions[0].live_reply = Some(crate::model::LiveReply {
             turn_id: turn_id.clone(),
             text: String::new(),
         });
         app.orchestration.insert(
             session_id.clone(),
-            octos_core::ui_protocol::SessionOrchestrationEvent {
+            octos_ui_protocol::ui_protocol::SessionOrchestrationEvent {
                 session_id: session_id.clone(),
                 active: true,
                 running_agents: 0,
@@ -11268,10 +11275,10 @@ mod tests {
 
     #[test]
     fn harness_status_word_decrypts_on_entrance_then_settles() {
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
-        let turn_id = octos_core::ui_protocol::TurnId::new();
+        let turn_id = octos_ui_protocol::ui_protocol::TurnId::new();
         app.sessions[0].live_reply = Some(crate::model::LiveReply {
             turn_id: turn_id.clone(),
             text: String::new(),
@@ -11356,11 +11363,11 @@ mod tests {
 
     #[test]
     fn harness_line_shows_the_persona_word_over_the_working_phase() {
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
         // Active turn (word keys to it) with a plain working phase.
-        let turn_id = octos_core::ui_protocol::TurnId::new();
+        let turn_id = octos_ui_protocol::ui_protocol::TurnId::new();
         app.sessions[0].live_reply = Some(crate::model::LiveReply {
             turn_id: turn_id.clone(),
             text: String::new(),
@@ -11429,7 +11436,7 @@ mod tests {
 
     #[test]
     fn harness_status_row_surfaces_orchestration_usage_and_context() {
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
 
@@ -11526,7 +11533,7 @@ mod tests {
         // per-model window on the wire), so the label must read as an ESTIMATE
         // (`ctx ~N%`) rather than an exact figure that would mislead when the
         // real model window differs.
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
         app.orchestration.insert(
@@ -11565,7 +11572,7 @@ mod tests {
 
     #[test]
     fn harness_status_row_shows_used_over_max_against_real_window() {
-        use octos_core::ui_protocol::SessionOrchestrationEvent;
+        use octos_ui_protocol::ui_protocol::SessionOrchestrationEvent;
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
         app.orchestration.insert(
@@ -11616,7 +11623,7 @@ mod tests {
 
     #[test]
     fn harness_status_row_surfaces_retry_state() {
-        use octos_core::ui_protocol::{SessionOrchestrationEvent, UiRetryBackoff};
+        use octos_ui_protocol::ui_protocol::{SessionOrchestrationEvent, UiRetryBackoff};
         let session_id = SessionKey("local:test".into());
         let mut app = autonomy_app_state();
         app.orchestration.insert(
@@ -11668,7 +11675,7 @@ mod tests {
 
     #[test]
     fn autonomy_loop_label_truncates_long_prompt_with_ellipsis() {
-        let long = octos_core::ui_protocol::UiLoopRecord {
+        let long = octos_ui_protocol::ui_protocol::UiLoopRecord {
             loop_id: "l1".into(),
             session_id: SessionKey("local:test".into()),
             profile_id: None,
@@ -12362,10 +12369,10 @@ mod tests {
         app.pending_session_approvals.insert(
             peer.clone(),
             crate::model::ApprovalModalState::from_event(
-                octos_core::ui_protocol::ApprovalRequestedEvent::generic(
+                octos_ui_protocol::ui_protocol::ApprovalRequestedEvent::generic(
                     peer.clone(),
-                    octos_core::ui_protocol::ApprovalId::new(),
-                    octos_core::ui_protocol::TurnId::new(),
+                    octos_ui_protocol::ui_protocol::ApprovalId::new(),
+                    octos_ui_protocol::ui_protocol::TurnId::new(),
                     "shell",
                     "Run shell command?",
                     "run: rm -rf target",
@@ -12499,10 +12506,10 @@ mod tests {
         app.pending_session_approvals.insert(
             blocked.clone(),
             crate::model::ApprovalModalState::from_event(
-                octos_core::ui_protocol::ApprovalRequestedEvent::generic(
+                octos_ui_protocol::ui_protocol::ApprovalRequestedEvent::generic(
                     blocked,
-                    octos_core::ui_protocol::ApprovalId::new(),
-                    octos_core::ui_protocol::TurnId::new(),
+                    octos_ui_protocol::ui_protocol::ApprovalId::new(),
+                    octos_ui_protocol::ui_protocol::TurnId::new(),
                     "shell",
                     "Run shell command?",
                     "run: cargo test",
@@ -12620,7 +12627,7 @@ mod tests {
         let mut app = autonomy_app_with_goal("review the dashboard");
         app.set_session_goal(
             &SessionKey("local:test".into()),
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "review the dashboard".into(),
@@ -12658,7 +12665,7 @@ mod tests {
         let mut app = autonomy_app_with_goal("review the dashboard");
         app.set_session_goal(
             &SessionKey("local:test".into()),
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: "review the dashboard".into(),
@@ -12694,7 +12701,7 @@ mod tests {
         let mut app = autonomy_app_with_goal(objective);
         app.set_session_goal(
             &SessionKey("local:test".into()),
-            Some(octos_core::ui_protocol::UiGoalRecord {
+            Some(octos_ui_protocol::ui_protocol::UiGoalRecord {
                 profile_id: Some("coding".into()),
                 goal_id: "goal_01".into(),
                 objective: objective.into(),
@@ -13086,7 +13093,7 @@ mod tests {
         // canonical takeover will ever arrive, so the completed v1 segment
         // must keep flushing progressively. (While capabilities are still
         // UNKNOWN, v1 bytes are held instead — see P2-17.)
-        app.set_capabilities(octos_core::ui_protocol::UiProtocolCapabilities::new(
+        app.set_capabilities(octos_ui_protocol::ui_protocol::UiProtocolCapabilities::new(
             &[],
             &[],
         ));
@@ -15274,8 +15281,8 @@ mod running_row_regression {
     use super::*;
     use crate::model::*;
     use crate::store::Store;
-    use octos_core::app_ui::AppUiEvent;
-    use octos_core::ui_protocol::*;
+    use octos_ui_protocol::app_ui::AppUiEvent;
+    use octos_ui_protocol::ui_protocol::*;
 
     #[test]
     fn running_bash_tool_started_renders_cc_card_not_legacy_verb_row() {
@@ -15428,4 +15435,95 @@ fn goal_objective_rows_never_split_a_grapheme() {
         chunks.iter().any(|c| c.contains("👩‍👩‍👧‍👦")),
         "the family emoji must stay within a single row, got: {chunks:?}"
     );
+}
+
+#[test]
+fn composer_input_view_keeps_lines_below_cursor_visible_when_moving_up() {
+    let draft = "line0\nline1\nline2";
+    let view = composer_input_view(draft, 5, None, 80, 6);
+    assert_eq!(view.lines, vec!["line0", "line1", "line2"]);
+    assert_eq!(view.hidden_lines, 0);
+    assert_eq!(view.cursor_row, 0);
+    assert_eq!(view.cursor_width, 5);
+
+    let long_draft = (0..10)
+        .map(|i| format!("row{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let top_view = composer_input_view(&long_draft, 2, None, 80, 4);
+    assert_eq!(top_view.lines, vec!["row0", "row1", "row2", "row3"]);
+    assert_eq!(top_view.cursor_row, 0);
+    assert_eq!(top_view.hidden_lines, 6);
+}
+
+#[test]
+fn composer_input_view_masks_api_key_and_tracks_cursor_width() {
+    let draft = "/onboard key sk-live-secret";
+    let view = composer_input_view(draft, draft.len(), None, 80, 4);
+    assert_eq!(view.lines.len(), 1);
+    assert!(view.lines[0].starts_with("/onboard key "));
+    assert!(!view.lines[0].contains("sk-live-secret"));
+    assert!(view.lines[0].contains("••••••••••••••"));
+    assert_eq!(view.cursor_width, draft.chars().count());
+}
+
+#[test]
+fn render_composer_masks_secret_prefix_with_collapsed_paste_chip_without_panicking() {
+    let mut app = AppState::new(
+        vec![SessionView {
+            id: SessionKey("local:secret-paste".into()),
+            title: "secret-paste".into(),
+            profile_id: Some("coding".into()),
+            messages: vec![],
+            tasks: vec![],
+            live_reply: None,
+        }],
+        0,
+        "ready".into(),
+        None,
+        false,
+    );
+    let palette = Palette::for_theme(crate::cli::ThemeName::default());
+    let area = Rect::new(0, 0, 80, 8);
+
+    // Case 1: exact Codex repro — `/onboard key prefix` + 400-char bracket paste.
+    app.composer = "/onboard key prefix".into();
+    app.composer_cursor = Some(app.composer.len());
+    app.insert_pasted_text(&"k".repeat(400));
+    let ComposerPresentation::Collapsed(collapse1) = app.composer_presentation() else {
+        panic!("expected Collapsed presentation for 400-char paste");
+    };
+    let rendered1 = render::render_composer(&app, palette, area);
+    let text1 = format!("{rendered1:?}");
+    assert!(
+        !text1.contains("prefix"),
+        "prefix secret text must be masked"
+    );
+    let chip1 = &collapse1.display[collapse1.chip.clone()];
+    assert!(text1.contains(chip1), "chip `{chip1}` must stay intact");
+
+    // Case 2: huge paste + typed suffix after the chip (masks both prefix and suffix).
+    app.composer = "/onboard key prefix".into();
+    app.composer_cursor = Some(app.composer.len());
+    app.composer_pasted = false;
+    app.composer_paste_span = None;
+    app.insert_pasted_text(&"k".repeat(4000));
+    for ch in "suffix".chars() {
+        app.insert_composer_char(ch);
+    }
+    let ComposerPresentation::Collapsed(collapse2) = app.composer_presentation() else {
+        panic!("expected Collapsed presentation for 4000-char paste + suffix");
+    };
+    let rendered2 = render::render_composer(&app, palette, area);
+    let text2 = format!("{rendered2:?}");
+    assert!(
+        !text2.contains("prefix"),
+        "prefix secret text must be masked"
+    );
+    assert!(
+        !text2.contains("suffix"),
+        "suffix secret text must be masked"
+    );
+    let chip2 = &collapse2.display[collapse2.chip.clone()];
+    assert!(text2.contains(chip2), "chip `{chip2}` must stay intact");
 }

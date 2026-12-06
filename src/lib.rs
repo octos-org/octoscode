@@ -7,32 +7,42 @@ extern crate rust_i18n;
 rust_i18n::i18n!("locales", fallback = "en");
 
 pub mod app;
+pub mod artifacts_view;
 pub mod autonomy;
 pub mod backend_ensure;
 pub mod cli;
 pub mod client_event;
 pub mod clipboard;
 pub mod cmd;
+pub mod composer;
+pub mod custom_commands;
+pub mod diff_view;
 pub mod event_loop;
 pub mod file_picker;
+pub mod fuzzy;
 pub mod highlight;
 pub mod history;
 pub mod insert_history;
-pub mod keymap;
+pub mod keymap_config;
+pub mod local_probe;
+pub mod lsp_diag;
+pub mod markdown;
 pub mod menu;
 pub mod model;
-pub mod olp_mcp;
-pub mod outer_duty;
+pub mod oasp_telemetry;
 pub mod profiles;
 pub mod sanitize;
 mod shared_instance;
 pub mod splash;
 pub mod store;
+pub mod swarm_cockpit;
 pub mod terminal_probe;
+pub mod terminal_proto;
 pub mod theme;
 pub mod transport;
 pub mod tui_terminal;
 pub mod viewport;
+pub mod workflows;
 pub mod workspace_team;
 
 #[cfg(test)]
@@ -511,11 +521,13 @@ mod i18n_tests {
     /// #362: the side-by-side diff view toggle strings (footer hints + status
     /// feedback) resolve in BOTH locales.
     #[test]
-    fn diff_view_toggle_keys_resolve_in_en_and_zh() {
+    fn changes_browser_keys_resolve_in_en_and_zh() {
         let keys = [
-            "app.diff.toggle_side_by_side_hint",
-            "app.diff.toggle_unified_hint",
-            "app.diff.side_by_side_too_narrow",
+            "app.hint.diff_files",
+            "app.diff.workspace",
+            "app.diff.turn",
+            "command.diff.desc",
+            "status.workspace_diff_unavailable",
             "status.diff_view_side_by_side",
             "status.diff_view_unified",
             "status.diff_view_too_narrow",

@@ -162,6 +162,22 @@ pub struct Cli {
     /// Startup prompt text (`--prompt`): auto-submitted as ONE turn/start
     /// once the session bootstrap + hydrate completes. See CliArgs::prompt.
     pub prompt: Option<String>,
+    /// Non-interactive headless prompt (`-p` / `--print`): run one turn and exit.
+    pub print_prompt: Option<String>,
+    /// Headless mode enabled explicitly via `-p` / `--print`.
+    pub headless: bool,
+    /// Output format for headless mode (`text`, `json`, `ndjson`).
+    pub output_format: crate::cmd::headless::OutputFormat,
+    /// Optional model override (`--model`).
+    pub model: Option<String>,
+    /// Optional provider override (`--provider`).
+    pub provider: Option<String>,
+    /// Continue the most recent session (`-c` / `--continue`).
+    pub continue_last: bool,
+    /// Resume a specific session id (`--resume <ID>`).
+    pub resume_session: Option<String>,
+    /// Fork the resumed/continued session (`--fork`).
+    pub fork_session: bool,
 }
 
 /// Version string like `0.2.2-rc.7 (94e43fd 2026-07-17)` — the Cargo version
@@ -196,6 +212,7 @@ fn version_string() -> &'static str {
     // so they don't appear as clap subcommands above. (Profiles are created in
     // the TUI — first-launch onboarding, or `/profiles` → "Create a new profile".)
     after_help = "Subcommands:\n  \
+        acp      Run Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server for editors\n  \
         doctor   Diagnose octoscode's environment, install, and connectivity\n  \
         update   Update octoscode in place (or print the upgrade command)\n  \
         config   Show or locate the TUI config file\n  \
@@ -214,6 +231,7 @@ struct CliArgs {
     #[arg(
         long = "endpoint",
         alias = "protocol-endpoint",
+        alias = "url",
         value_name = "WS_URL",
         value_parser = parse_websocket_url,
         conflicts_with = "stdio_command",
@@ -291,9 +309,41 @@ struct CliArgs {
     #[arg(long = "steer-mid-turn")]
     pub steer_mid_turn: bool,
 
-    /// Skip the startup logo animation.
+    /// Play the startup logo animation (opt-in for fast default cold start).
+    #[arg(long = "splash")]
+    pub splash: bool,
+
+    /// Skip the startup logo animation (now the default; kept for compatibility).
     #[arg(long = "no-splash")]
     pub no_splash: bool,
+
+    /// Run in non-interactive headless print mode (execute one turn and exit).
+    #[arg(short = 'p', long = "print", value_name = "PROMPT", num_args = 0..=1, default_missing_value = "")]
+    pub print_prompt: Option<String>,
+
+    /// Output format for `-p` / `--print` headless mode (`text`, `json`, `ndjson`).
+    #[arg(long = "output-format", value_enum, default_value = "text")]
+    pub output_format: crate::cmd::headless::OutputFormat,
+
+    /// Model override for the launched session or headless turn.
+    #[arg(long = "model", value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Provider override for the launched session or headless turn.
+    #[arg(long = "provider", value_name = "PROVIDER")]
+    pub provider: Option<String>,
+
+    /// Continue the most recent session for this workspace.
+    #[arg(short = 'c', long = "continue")]
+    pub continue_last: bool,
+
+    /// Resume a specific session id.
+    #[arg(long = "resume", value_name = "SESSION_ID")]
+    pub resume_session: Option<String>,
+
+    /// Fork the target session before starting new turns.
+    #[arg(long = "fork")]
+    pub fork_session: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -344,7 +394,6 @@ impl Cli {
         Self::from_args(args, true)
     }
 
-    #[cfg(test)]
     pub fn try_parse_from<I, T>(itr: I) -> Result<Self>
     where
         I: IntoIterator<Item = T>,
@@ -405,6 +454,27 @@ impl Cli {
                  remove --prompt or pass --no-readonly"
             ));
         }
+        if (args.print_prompt.is_some() || args.fork_session) && readonly {
+            return Err(eyre::eyre!(
+                "--print and --fork cannot be combined with read-only mode (readonly=true in config); \
+                 remove the mutating flag or pass --no-readonly"
+            ));
+        }
+        if args.provider.is_some() && args.model.is_none() {
+            return Err(eyre::eyre!(
+                "--provider requires --model so the backend can select a concrete model route"
+            ));
+        }
+        if args.resume_session.is_some() && args.session.is_some() {
+            return Err(eyre::eyre!(
+                "--resume and --session cannot both be set; pass only one session id"
+            ));
+        }
+        if args.continue_last && (args.resume_session.is_some() || args.session.is_some()) {
+            return Err(eyre::eyre!(
+                "--continue cannot be combined with --resume or --session"
+            ));
+        }
 
         // Mode resolution: an explicit mode (CLI flag, then config) always
         // wins. With NO explicit mode, default to the real backend
@@ -432,12 +502,23 @@ impl Cli {
             base_url,
             stdio_command,
             implicit_local_transport,
-            session: args.session.or(file_config.session),
+            session: args
+                .session
+                .or_else(|| args.resume_session.clone())
+                .or(file_config.session),
             profile_id: args.profile_id.or(file_config.profile_id),
             cwd: args.cwd.or(file_config.cwd),
             auth_token: args.auth_token.or(file_config.auth_token),
             readonly,
             prompt: args.prompt,
+            headless: args.print_prompt.is_some(),
+            print_prompt: args.print_prompt.filter(|s| !s.trim().is_empty()),
+            output_format: args.output_format,
+            model: args.model,
+            provider: args.provider,
+            continue_last: args.continue_last,
+            resume_session: args.resume_session,
+            fork_session: args.fork_session,
             theme: args.theme.or(file_config.theme).unwrap_or(ThemeName::Codex),
             lang: args
                 .lang
@@ -464,7 +545,7 @@ impl Cli {
             steer_mid_turn: args.steer_mid_turn || file_config.steer_mid_turn.unwrap_or(true),
             // Flag + OCTOSCODE_NO_SPLASH env only — no config-file key
             // (CliFileConfig is deny_unknown_fields; spec gates via these two).
-            no_splash: args.no_splash,
+            no_splash: !args.splash || args.no_splash,
         })
     }
 }
@@ -998,13 +1079,17 @@ mod tests {
         assert!(err.to_string().contains("cannot be used with"));
     }
 
-    /// specs/task-startup-splash.spec: --no-splash disables the startup animation.
+    /// specs/task-startup-splash.spec: splash is opt-in (`--splash`), and
+    /// `--no-splash` continues to suppress it for backwards compatibility.
     #[test]
     fn cli_parses_no_splash_flag() {
-        let cli = Cli::try_parse_from(["octoscode", "--no-splash"]).expect("cli parses");
-        assert!(cli.no_splash);
         let cli = Cli::try_parse_from(["octoscode"]).expect("cli parses");
-        assert!(!cli.no_splash);
+        assert!(cli.no_splash, "default cold start skips splash");
+        let cli = Cli::try_parse_from(["octoscode", "--splash"]).expect("cli parses");
+        assert!(!cli.no_splash, "--splash opts into the startup animation");
+        let cli =
+            Cli::try_parse_from(["octoscode", "--splash", "--no-splash"]).expect("cli parses");
+        assert!(cli.no_splash, "--no-splash overrides --splash");
     }
 
     #[test]
@@ -1213,5 +1298,39 @@ mod startup_prompt_tests {
         .expect("--no-readonly clears the config readonly");
         assert_eq!(cli.prompt.as_deref(), Some("go"));
         assert!(!cli.readonly);
+    }
+    #[test]
+    fn m4_cli_flags_validate_resume_provider_continue_and_readonly_conflicts() {
+        let resumed = Cli::try_parse_from(["octoscode", "--resume", "local:demo#chat"]).unwrap();
+        assert_eq!(resumed.session.as_deref(), Some("local:demo#chat"));
+        assert_eq!(resumed.resume_session.as_deref(), Some("local:demo#chat"));
+
+        let err = Cli::try_parse_from(["octoscode", "--provider", "deepseek"])
+            .expect_err("--provider without --model must fail");
+        assert!(err.to_string().contains("--model"));
+
+        let ok = Cli::try_parse_from([
+            "octoscode",
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-chat",
+        ])
+        .unwrap();
+        assert_eq!(ok.provider.as_deref(), Some("deepseek"));
+        assert_eq!(ok.model.as_deref(), Some("deepseek-chat"));
+
+        assert!(
+            Cli::try_parse_from(["octoscode", "--continue", "--resume", "local:a"]).is_err(),
+            "--continue + --resume must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["octoscode", "--readonly", "-p", "hi"]).is_err(),
+            "--readonly + -p must fail"
+        );
+        assert!(
+            Cli::try_parse_from(["octoscode", "--readonly", "--fork"]).is_err(),
+            "--readonly + --fork must fail"
+        );
     }
 }

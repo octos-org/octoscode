@@ -50,11 +50,15 @@ pub fn live_ui_height_with_finalization(
         + super::render::status_bar_height(app, width);
 
     let tail_height = live_tail_height_with_finalization(app, width, height, live_finalization);
+    // Reserve sufficient live-tail rows when an inline search overlay
+    // (`Ctrl+R` reverse history or `Ctrl+X f` transcript find) is active so
+    // an idle session never collapses the overlay below its 3-row minimum.
+    let search_min_rows = super::render::inline_search_min_rows(app);
     // The live-tail pane is laid out with `Constraint::Min(1)`, so it always
     // occupies at least one row even when there is no in-flight content. Reserve
     // that floor here too, otherwise an empty tail under-reserves by a row and
     // the layout steals it from the composer (clipping the last input line).
-    let total = chrome.saturating_add(tail_height.max(1));
+    let total = chrome.saturating_add(tail_height.max(search_min_rows.max(1)));
 
     // Never let the live UI eat the whole screen: leave at least a few rows of
     // scrollback visible above it (so the user always sees prior output and can
@@ -633,7 +637,7 @@ pub(super) fn push_live_reply_delta_seeded(
     lines: &mut Vec<Line<'static>>,
     app: &AppState,
     session_id: &SessionKey,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
     palette: Palette,
     wrap_width: usize,
     seam: FinalizationSeam<'_>,
@@ -707,7 +711,7 @@ pub(super) fn push_live_reply_delta_seeded(
 pub(super) fn live_reply_segment_boundaries_in_delta(
     app: &AppState,
     session_id: &SessionKey,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
     previous_len: usize,
     next_len: usize,
     flushed_text: &str,
@@ -2109,7 +2113,7 @@ pub(super) fn push_formatted_body_marked_seeded(
         }
 
         if let Some((_, body)) = in_code.as_mut() {
-            body.push(truncate_terminal_line(line, CODE_BLOCK_LINE_LIMIT));
+            body.push(line.to_string());
             last_blank = false;
             continue;
         }
@@ -2981,7 +2985,7 @@ pub(super) fn push_activity_section_with_finalization(
     // The header counts tally the FULL per-turn set (from `flow_activity`), not
     // the display-capped `group` — so a chip header agrees with the sibling
     // "... +N older action(s)" footer below.
-    let full_group = |turn: Option<&octos_core::ui_protocol::TurnId>| -> Vec<&ActivityItem> {
+    let full_group = |turn: Option<&octos_ui_protocol::ui_protocol::TurnId>| -> Vec<&ActivityItem> {
         flow_activity
             .iter()
             .copied()
@@ -2989,7 +2993,7 @@ pub(super) fn push_activity_section_with_finalization(
             .collect()
     };
     let mut group: Vec<&ActivityItem> = Vec::new();
-    let mut last_turn: Option<&octos_core::ui_protocol::TurnId> = None;
+    let mut last_turn: Option<&octos_ui_protocol::ui_protocol::TurnId> = None;
     for item in recent.iter().copied() {
         let turn_id = item.turn_id.as_ref();
         if last_turn != turn_id {
@@ -3207,7 +3211,7 @@ pub(super) fn push_turn_summary_line(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
     app: &AppState,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
 ) {
     let Some(summary) = app.turn_summary_for(turn_id) else {
         return;
@@ -3225,7 +3229,7 @@ pub(super) fn push_finalized_activity_items_section(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
     app: &AppState,
-    turn_id: Option<&octos_core::ui_protocol::TurnId>,
+    turn_id: Option<&octos_ui_protocol::ui_protocol::TurnId>,
     items: &[&ActivityItem],
     // Append child rows under an already-flushed group header for the same
     // turn instead of opening a fresh block (see the capsule continuation in
@@ -3289,7 +3293,7 @@ pub(super) fn push_finalized_activity_items_section(
 pub(super) fn push_agent_task_group(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
-    turn_id: Option<&octos_core::ui_protocol::TurnId>,
+    turn_id: Option<&octos_ui_protocol::ui_protocol::TurnId>,
     full_items: &[&ActivityItem],
     items: &[&ActivityItem],
     subagent_titles: &[String],
@@ -3422,7 +3426,7 @@ pub(super) fn push_agent_task_group(
 /// the turn alone is exact (spec task-loop-liveness-indicator).
 fn loop_attributed_turn_in_any_session(
     app: &AppState,
-    turn_id: &octos_core::ui_protocol::TurnId,
+    turn_id: &octos_ui_protocol::ui_protocol::TurnId,
 ) -> bool {
     app.loop_attributed_turns
         .iter()
@@ -3807,40 +3811,6 @@ pub(super) fn push_inline_diff_preview(
         }
 
         if !preview.files.is_empty() {
-            // Footer hint: hunk navigation/staging, plus the view-mode toggle
-            // — or, when the transcript is too narrow to split, why the toggle
-            // is disabled.
-            //
-            // The hint advertises the Alt binds, NOT the plain `[`/`]`/`c`/`v`
-            // keys. The plain keys are gated on `focus != Composer` (#485,
-            // because a bare letter cannot be both text and a command), and
-            // the composer is the usual focus while a preview is open — so a
-            // hint naming them would be wrong exactly when it is read. The Alt
-            // family works from any focus. This function has no access to
-            // focus, so a focus-aware hint would mean plumbing it through both
-            // call sites for a string; advertising the universally-correct
-            // binds is the simpler honest answer.
-            let mut hint = t!("app.diff.select_stage_hint").into_owned();
-            hint.push_str(" | ");
-            if side_by_side_available {
-                hint.push_str(&if diff.side_by_side {
-                    t!("app.diff.toggle_unified_hint")
-                } else {
-                    t!("app.diff.toggle_side_by_side_hint")
-                });
-            } else {
-                hint.push_str(&t!(
-                    "app.diff.side_by_side_too_narrow",
-                    min = crate::model::DIFF_SIDE_BY_SIDE_MIN_WIDTH
-                ));
-            }
-            lines.push(Line::from(vec![
-                Span::styled("    ", palette.muted()),
-                Span::styled(hint, palette.selected()),
-            ]));
-        }
-
-        if !preview.files.is_empty() {
             let file_idx = diff
                 .selected_file
                 .min(preview.files.len().saturating_sub(1));
@@ -3907,9 +3877,35 @@ pub(super) const DIFF_UNIFIED_GUTTER_COLS: usize = 4 + 2 + 10;
 /// (`diff_preview_overlay_max_scroll`) is exact only because one diff line is
 /// always one row.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DiffRowFit {
+pub(crate) enum DiffRowFit {
     Wrap,
     Clip,
+}
+
+fn push_diff_content_line_with_spans(
+    lines: &mut Vec<Line<'static>>,
+    palette: Palette,
+    line: &crate::model::DiffPreviewLine,
+    content_spans: Vec<Span<'static>>,
+) {
+    let sign = diff_line_sign(&line.kind);
+    let old_line = line
+        .old_line
+        .map(|line| line.to_string())
+        .unwrap_or_else(|| "-".into());
+    let new_line = line
+        .new_line
+        .map(|line| line.to_string())
+        .unwrap_or_else(|| "-".into());
+    let marker_style = diff_line_marker_style(&line.kind, palette);
+    let gutter_style = diff_line_gutter_style(&line.kind, palette);
+    let mut spans = vec![
+        Span::styled("    ", gutter_style),
+        Span::styled(format!("{sign} "), marker_style),
+        Span::styled(format!("{old_line:>4} {new_line:>4} "), gutter_style),
+    ];
+    spans.extend(content_spans);
+    lines.push(Line::from(spans));
 }
 
 pub(super) fn push_diff_content_line(
@@ -3988,7 +3984,8 @@ pub(super) fn diff_content_rows(
 /// Render one half of a side-by-side row: line number, sign, and the content
 /// cell, styled by the line's kind — or a blank filler half when this side has
 /// no line.
-pub(super) fn push_diff_half_spans(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_diff_half_spans_scrolled(
     spans: &mut Vec<Span<'static>>,
     palette: Palette,
     line: Option<&crate::model::DiffPreviewLine>,
@@ -3996,6 +3993,7 @@ pub(super) fn push_diff_half_spans(
     gutter_width: usize,
     cell: usize,
     leading_indent: bool,
+    scroll_x: usize,
 ) {
     match line {
         Some(line) => {
@@ -4012,7 +4010,7 @@ pub(super) fn push_diff_half_spans(
                 diff_line_marker_style(&line.kind, palette),
             ));
             spans.push(Span::styled(
-                fit_diff_cell(&line.content, cell),
+                fit_diff_cell_scrolled(&line.content, scroll_x, cell),
                 diff_line_style(&line.kind, palette),
             ));
         }
@@ -4026,19 +4024,21 @@ pub(super) fn push_diff_half_spans(
     }
 }
 
-/// One aligned old|new row: `NNNN - old-cell │ NNNN + new-cell`. Long content
-/// truncates with `…` inside its cell — v1 has no horizontal scroll.
-pub(super) fn push_diff_side_by_side_row(
+/// One aligned old|new row: `NNNN - old-cell │ NNNN + new-cell`. Horizontal
+/// panning (`scroll_x`) slices each side's raw content BEFORE cell fitting so
+/// wide side-by-side lines reveal hidden tails cleanly.
+pub(super) fn push_diff_side_by_side_row_scrolled(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
     row: SideBySideRow<'_>,
     gutter_width: usize,
     wrap_width: usize,
+    scroll_x: usize,
 ) {
     let (left, right) = row;
     let cell = (wrap_width.saturating_sub(side_by_side_chrome_cols(gutter_width)) / 2).max(8);
     let mut spans = Vec::with_capacity(9);
-    push_diff_half_spans(
+    push_diff_half_spans_scrolled(
         &mut spans,
         palette,
         left,
@@ -4046,9 +4046,10 @@ pub(super) fn push_diff_side_by_side_row(
         gutter_width,
         cell,
         true,
+        scroll_x,
     );
     spans.push(Span::styled(" │ ", palette.muted()));
-    push_diff_half_spans(
+    push_diff_half_spans_scrolled(
         &mut spans,
         palette,
         right,
@@ -4056,16 +4057,11 @@ pub(super) fn push_diff_side_by_side_row(
         gutter_width,
         cell,
         false,
+        scroll_x,
     );
     lines.push(Line::from(spans));
 }
 
-/// Render one hunk's body. Unified: one row per `DiffPreviewLine`, unless
-/// `fit` is `Wrap` and the content is wider than the pane (then it hangs onto
-/// continuation rows). Side-by-side: lines are paired into aligned old/new
-/// rows first (`side_by_side_rows`) and always truncate inside their cells.
-/// `max_rows` caps the output (the collapsed inline view) and counts DIFF
-/// LINES, not wrapped rows; returns how many the cap hid.
 pub(super) fn push_diff_hunk_body(
     lines: &mut Vec<Line<'static>>,
     palette: Palette,
@@ -4075,18 +4071,108 @@ pub(super) fn push_diff_hunk_body(
     max_rows: Option<usize>,
     fit: DiffRowFit,
 ) -> usize {
+    push_diff_hunk_body_scrolled(
+        lines,
+        palette,
+        hunk_lines,
+        side_by_side,
+        wrap_width,
+        max_rows,
+        fit,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_diff_hunk_body_scrolled(
+    lines: &mut Vec<Line<'static>>,
+    palette: Palette,
+    hunk_lines: &[crate::model::DiffPreviewLine],
+    side_by_side: bool,
+    wrap_width: usize,
+    max_rows: Option<usize>,
+    fit: DiffRowFit,
+    scroll_x: usize,
+) -> usize {
     if side_by_side {
         let rows = side_by_side_rows(hunk_lines);
         let gutter_width = side_by_side_gutter_width(hunk_lines);
         let shown = max_rows.unwrap_or(rows.len()).min(rows.len());
         for row in rows.iter().take(shown) {
-            push_diff_side_by_side_row(lines, palette, *row, gutter_width, wrap_width);
+            push_diff_side_by_side_row_scrolled(
+                lines,
+                palette,
+                *row,
+                gutter_width,
+                wrap_width,
+                scroll_x,
+            );
         }
         rows.len() - shown
     } else {
         let shown = max_rows.unwrap_or(hunk_lines.len()).min(hunk_lines.len());
-        for line in hunk_lines.iter().take(shown) {
-            push_diff_content_line(lines, palette, line, wrap_width, fit);
+        let slice = &hunk_lines[..shown];
+        if matches!(fit, DiffRowFit::Clip) {
+            // Pair contiguous `-` and `+` runs for intra-line word-level emphasis
+            // while keeping an exact 1:1 row mapping for modal scroll geometry.
+            let mut idx = 0;
+            while idx < slice.len() {
+                if diff_line_sign(&slice[idx].kind) == "-" {
+                    let del_start = idx;
+                    while idx < slice.len() && diff_line_sign(&slice[idx].kind) == "-" {
+                        idx += 1;
+                    }
+                    let del_end = idx;
+                    let add_start = idx;
+                    while idx < slice.len() && diff_line_sign(&slice[idx].kind) == "+" {
+                        idx += 1;
+                    }
+                    let add_end = idx;
+                    let pair_count = (del_end - del_start).min(add_end - add_start);
+                    let mut paired_old: Vec<Vec<Span<'static>>> = Vec::with_capacity(pair_count);
+                    let mut paired_new: Vec<Vec<Span<'static>>> = Vec::with_capacity(pair_count);
+                    for p in 0..pair_count {
+                        let (o, n) = crate::diff_view::highlight_word_diff_pair(
+                            &slice[del_start + p].content,
+                            &slice[add_start + p].content,
+                            palette,
+                        );
+                        paired_old.push(o);
+                        paired_new.push(n);
+                    }
+                    for (offset, line) in slice[del_start..del_end].iter().enumerate() {
+                        if let Some(word_spans) = paired_old.get(offset) {
+                            push_diff_content_line_with_spans(
+                                lines,
+                                palette,
+                                line,
+                                word_spans.clone(),
+                            );
+                        } else {
+                            push_diff_content_line(lines, palette, line, wrap_width, fit);
+                        }
+                    }
+                    for (offset, line) in slice[add_start..add_end].iter().enumerate() {
+                        if let Some(word_spans) = paired_new.get(offset) {
+                            push_diff_content_line_with_spans(
+                                lines,
+                                palette,
+                                line,
+                                word_spans.clone(),
+                            );
+                        } else {
+                            push_diff_content_line(lines, palette, line, wrap_width, fit);
+                        }
+                    }
+                } else {
+                    push_diff_content_line(lines, palette, &slice[idx], wrap_width, fit);
+                    idx += 1;
+                }
+            }
+        } else {
+            for line in slice {
+                push_diff_content_line(lines, palette, line, wrap_width, fit);
+            }
         }
         hunk_lines.len() - shown
     }

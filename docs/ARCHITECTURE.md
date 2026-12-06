@@ -123,6 +123,9 @@ it by hand.
 | `ProfileLlmSelect` | `profile/llm/select` |
 | `ProfileLlmTest` | `profile/llm/test` |
 | `ProfileLlmUpsert` | `profile/llm/upsert` |
+| `ProfileList` | `profile/list` — list server-owned profiles and active default profile over OUP. |
+| `ProfileSetDefault` | `profile/set_default` — set the default profile over OUP. |
+| `ProfileDelete` | `profile/delete` — delete an inactive profile over OUP. |
 | `ProfileLocalCreate` | `profile/local/create` |
 | `ProfileSkillsInstall` | `profile/skills/install` |
 | `ProfileSkillsList` | `profile/skills/list` |
@@ -242,7 +245,10 @@ it by hand.
 | AppUI command | Wire method |
 |---|---|
 | `SnapshotList` | `snapshot/list` |
-| `SnapshotRestore` | `snapshot/restore` |
+| `SnapshotRestore`, `SessionFork` | `snapshot/restore`, `session/fork` |
+| `GoalOperatorTransition` | `session/goal/operator_transition` |
+| `CronList`, `CronCreate`, `CronToggle`, `CronDelete`, `CronRunNow` | `cron/list`, `cron/create`, `cron/toggle`, `cron/delete`, `cron/run_now` |
+| `MonitorList`, `MonitorCreate`, `MonitorPause`, `MonitorResume`, `MonitorDelete` | `monitor/list`, `monitor/create`, `monitor/pause`, `monitor/resume`, `monitor/delete` |
 
 ### `peer/`
 
@@ -263,6 +269,7 @@ it by hand.
 | AppUI command | Wire method |
 |---|---|
 | `GetDiffPreview` | `diff/preview/get` |
+| `GetWorkspaceDiff` | `diff/workspace/get` (read-only, server-bound workspace; request identity is local) |
 
 ### `launch/`
 
@@ -430,6 +437,8 @@ This list is kept complete by `tests/docs_drift.rs`.
 |---|---|
 | `Envelope` | `projection/envelope` |
 | `EnvelopeV2` | `projection/envelope` |
+| `PeerUpdated` | Passive server-autonomous peer lifecycle update (staged/started/completed/failed/closed). |
+| `PeerTeamMessageReceived` | Workspace peer team message delivered to a session and recorded on the board. |
 | `PeerClosed` | `peer/closed` |
 | `SkillActionJobUpdated` | `skill/action_job_updated` |
 
@@ -499,11 +508,6 @@ added without a row here.
 | `src/cmd/install_method.rs` | 746 | Install-method detection for `octoscode update`/`doctor` (design §A.3). |
 | `src/cmd/mod.rs` | 273 | `octoscode` subcommands: `update` and `doctor` (design doc). |
 | `src/cmd/update.rs` | 606 | `octoscode update` — install-method-aware updater (design §A). |
-| `src/cmd/olp.rs` | 681 | `octoscode olp <组> <动作>` — the one entry point for the OctoLoop tools (docs/OLP_CLI.md); phase one runs the scripts bundled into the binary from a per-version directory. |
-| `src/cmd/olp_mcp.rs` | 20 | `octoscode olp-mcp-serve` entry — OUTER_LOOP_REVIEW #31 OLP-MCP server subcommand. |
-| `src/cmd/outer_duty.rs` | 98 | `octoscode outer-duty` entry — OUTER_LOOP_REVIEW #38 per-project duty lock (hold/check). |
-| `src/cmd/olp_runtime_watch.rs` | 1008 | `octoscode olp-runtime-watch` — observation-only runtime guard: bounded process probes, the target turn's ledger alerts, and a no-progress stall advisory, as NDJSON; never accepts a task. |
-| `src/cmd/olp_runtime_watch_ledger.rs` | 945 | Runtime-guard ledger reader — incremental, session/turn-scoped JSONL polling into whitelisted alerts (read-only; Unix-only); consumed by `olp_runtime_watch.rs`. |
 | `src/lib.rs` | 317 | Crate root — module declarations and the shared public surface. |
 | `src/main.rs` | 53 | Binary entry point: subcommand dispatch, then `event_loop::run`. |
 
@@ -514,9 +518,9 @@ added without a row here.
 | `src/client_event.rs` | 377 | Decoded RPC results and autonomy results, in the shape the store reduces. |
 | `src/event_loop.rs` | 7047 | Terminal raw mode, alternate screen, draw loop, keyboard dispatch, backend polling, send-error handling. |
 | `src/model.rs` | 11612 | `AppState`, the TUI view models, `AppUiCommand`, and the mapping from AppUI snapshots/tasks/messages into renderable state. |
-| `src/outer_duty.rs` | 358 | Outer-duty kernel lock: fs2 try_lock_exclusive, VACANT/HELD/ERROR, atomic 0600 metadata sidecar (#38); death coupling via PDEATHSIG on Linux and a guardian process on macOS. |
-| `src/olp_mcp.rs` | 397 | OLP-MCP outer-loop server: newline JSON-RPC stdio, mailbox quota/timeout, board audit (#31). |
 | `src/store.rs` | 37021 | The AppUI reducer: snapshots, RPC results, notifications, local commands, approvals, diffs, task output and queued prompts folded into `AppState`. |
+| `src/store/tests.rs` | ~33000 | Store reducer unit test suites (`store::tests::*`). |
+| `src/store/activity_tests.rs` | ~800 | Store activity-line, replay, and M2 regression tests (`store::activity_line_width_tests::*`). |
 
 ### Transport and backend
 
@@ -527,6 +531,8 @@ added without a row here.
 | `src/backend_ensure.rs` | 1140 | Auto-provision the `octos` server backend so a fresh octoscode install |
 | `src/profiles.rs` | 544 | Phase 3 startup profile discovery. |
 | `src/transport.rs` | 10721 | `AppUiBackend`, the mock and protocol backends, WebSocket/stdio framing, auth, reconnect status and in-memory cursors. |
+| `src/transport/mock.rs` | ~1400 | Feature-gated (`mock-backend` / `cfg(test)`) `--mode mock` fixture backend. |
+| `src/transport/tests.rs` | ~8500 | Transport protocol, reconnect, and codec unit test suites. |
 
 ### Rendering
 
@@ -556,7 +562,14 @@ added without a row here.
 | `src/menu/mod.rs` | 21 | Menu framework model and generic render surfaces. |
 | `src/menu/multi_select_view.rs` | 501 | Multi-select menu surface. |
 | `src/menu/preview_layout.rs` | 133 | Preview-pane scroll window, row truncation and the range indicator, shared by both menu surfaces. |
-| `src/menu/providers.rs` | 11969 | Local and capability-backed menu providers for the M9.34 framework. |
+| `src/menu/providers/mod.rs` | ~270 | `core_menu_registry()` wiring all interactive slash-command menu providers. |
+| `src/menu/providers/settings.rs` | ~1600 | Settings/help/lang/thinking/theme/status/cost/context/keymap menu providers. |
+| `src/menu/providers/autonomy.rs` | ~400 | `/agents`, `/loops`, loop actions & delete confirmation menu providers. |
+| `src/menu/providers/session.rs` | ~260 | `/resume`, `/rewind`, and `@` file-picker menu providers. |
+| `src/menu/providers/onboarding.rs` | ~2900 | Onboarding wizard, `/profiles`, launch prompt, provider & model config menus. |
+| `src/menu/providers/model.rs` | ~860 | `/models`, `/research` sub-providers, and `/login` auth menu providers. |
+| `src/menu/providers/extensibility.rs` | ~1560 | `/mcp`, `/tools`, `/skills`, and `/permissions` menu providers. |
+| `src/menu/providers/tests.rs` | ~4500 | Unit tests for menu providers. |
 | `src/menu/registry.rs` | 1583 | The canonical slash-command registry: names, aliases and capability gating. |
 | `src/menu/render.rs` | 441 | Generic menu renderer shared by every provider. |
 | `src/menu/selection_view.rs` | 843 | Single-select menu surface. |
@@ -569,9 +582,23 @@ added without a row here.
 |---|---:|---|
 | `src/autonomy.rs` | 1097 | M15-E autonomy command parsing for `/agents`, `/goal`, and `/loop`. |
 | `src/clipboard.rs` | 378 | Clipboard copy support for the TUI. |
+| `src/terminal_proto.rs` | ~170 | Sanitized OSC 8 hyperlinks, OSC 0 window titles, OSC 9/777 unfocused desktop notifications, DECSCUSR cursor shapes, and Kitty CSI-u wrappers. |
+| `src/cmd/acp.rs` | Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server (`octoscode acp`). |
+| `src/cmd/headless.rs` | Non-interactive `-p`/`--print` headless CLI runner (`text`/`json`/`ndjson`) + piped stdin. |
+| `src/custom_commands.rs` | Dynamic `.octos/commands/*.md` & `~/.octos/commands/*.md` slash commands with `$ARGUMENTS` expansion. |
+| `src/local_probe.rs` | Loopback local LLM/OASP endpoint prober, presence-only `*_API_KEY` env discovery, neutral sort, and `MenuFormState`. |
+| `src/lsp_diag.rs` | Background workspace toolchain diagnostics (`cargo check`/`tsc`/`ruff`) and `/init` `AGENTS.md` scaffolder. |
+| `src/oasp_telemetry.rs` | First-class OASP local-cluster & KV-cache observability (hit rate %, cache write, 1M context window, `ctx_id` continuations, L1 residency, `-32010` eviction alerts). |
+| `src/swarm_cockpit.rs` | Unified tabbed Swarm Cockpit overlay (workers + budget bars, team message board, macOS-safe inline approvals/steering, safe git worktree landing). |
+| `src/artifacts_view.rs` | Interactive `/artifact` picker overlay with GFM + Unicode ASCII Mermaid preview, `$EDITOR` handoff, and collapsible live `plan/updated` checklist HUD. |
+| `src/workflows.rs` | Antigravity-grade workflow templates (`/plan`, `/grill-me`, `/boost`), `/goal operator`, and `/schedule` parser for 5-field `cron/*` & zero-token `monitor/*` watchers. |
+| `src/markdown.rs` | ~340 | `pulldown-cmark` CommonMark + GFM table/tasklist renderer and fenced code-block extractor. |
+| `src/keymap_config.rs` | ~220 | Declarative `~/.config/octoscode/keymap.toml` bindings and `Ctrl+X` leader-key chord resolver. |
+| `src/fuzzy.rs` | ~120 | Subsequence fuzzy scorer with boundary/basename bonuses for `@` file picker, `Ctrl+P` palette, and `Ctrl+R` history. |
+| `src/diff_view.rs` | ~140 | Intra-line word-level diff highlighter (`similar`), language inference, and Unicode-width horizontal span slicing. |
+| `src/composer.rs` | ~230 | Grapheme-safe cursor movement, sticky column, undo/redo stack, kill ring, and `$EDITOR` handoff (`Ctrl+X E`). |
 | `src/file_picker.rs` | 254 | `@` composer file picker (#363, v1: path insert only). |
 | `src/history.rs` | 743 | Composer command-history navigation (codex / claude-code style). |
-| `src/keymap.rs` | 1 | The status-bar key-hint string. |
 
 ## Menu Framework
 

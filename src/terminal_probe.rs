@@ -101,9 +101,10 @@ fn parse_osc_color_response(buf: &[u8]) -> Option<DefaultColors> {
     let mut fg = None;
     let mut bg = None;
 
-    // Look for OSC 10 (fg) and OSC 11 (bg) responses.
-    for part in text.split("\x1B\\") {
-        let part = part.trim_start_matches('\x1B');
+    // Look for OSC 10 (fg) and OSC 11 (bg) responses terminated by either
+    // ST (`ESC \`) or BEL (`\x07`, e.g. Terminal.app / older xterm).
+    for chunk in text.split(['\x1B', '\x07']) {
+        let part = chunk.trim_start_matches('\\');
         if let Some(rest) = part.strip_prefix("]10;") {
             fg = parse_rgb_triplet(rest);
         } else if let Some(rest) = part.strip_prefix("]11;") {
@@ -157,10 +158,13 @@ impl TerminalInfo {
 /// (`/dev/tty` may not exist or may block a CI runner).
 #[cfg(unix)]
 fn probe_default_colors() -> Option<DefaultColors> {
-    if cfg!(test) || !probe_tty_is_interactive() {
+    if cfg!(test) || std::env::var("TERM").is_ok_and(|t| t == "dumb") || !probe_tty_is_interactive()
+    {
         return None;
     }
-    query_default_colors(std::time::Duration::from_millis(100))
+    // 40ms is plenty for local/SSH terminals answering OSC 10/11 while cutting
+    // cold-start penalty in tmux/non-OSC terminals by >2x.
+    query_default_colors(std::time::Duration::from_millis(40))
 }
 
 #[cfg(not(unix))]
@@ -239,5 +243,15 @@ mod tests {
         assert_eq!(colors.fg, (255, 255, 255));
         assert_eq!(colors.bg, (0, 0, 0));
         assert!(!is_light(colors.bg));
+    }
+
+    #[test]
+    fn parse_osc_bg_response_bel_terminated() {
+        // Terminal.app / older xterm terminate OSC 10/11 replies with BEL (\x07).
+        let reply = b"\x1B]10;rgb:0000/0000/0000\x07\x1B]11;rgb:ffff/ffff/ffff\x07";
+        let colors = parse_osc_color_response(reply).expect("BEL-terminated fg+bg parse");
+        assert_eq!(colors.fg, (0, 0, 0));
+        assert_eq!(colors.bg, (255, 255, 255));
+        assert!(is_light(colors.bg));
     }
 }

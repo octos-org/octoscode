@@ -1,9 +1,11 @@
-use octos_core::{
-    SessionKey,
+use octos_core::SessionKey;
+use octos_ui_protocol::{
     app_ui::AppUiEvent,
     ui_protocol::{
-        PermissionProfileSelection, SessionHydrateResult, SessionListResult, SessionRollbackResult,
-        TaskArtifactReadResult, ThreadGraphGetResult, TurnStateGetResult,
+        CronListResult, PermissionProfileSelection, ProfileDeleteResult, ProfileListResult,
+        ProfileSetDefaultResult, SessionForkResult, SessionHydrateResult, SessionListResult,
+        SessionRollbackResult, TaskArtifactReadResult, ThreadGraphGetResult, TurnStateGetResult,
+        UiMonitorRecord,
     },
 };
 
@@ -34,6 +36,10 @@ pub enum ClientEvent {
     ContextLifecycle(ContextLifecycleClientEvent),
     Capabilities(CapabilitiesClientEvent),
     DiffPreview(DiffPreviewGetResult),
+    WorkspaceDiff {
+        request_id: String,
+        result: DiffPreviewGetResult,
+    },
     ModelList(ModelListClientEvent),
     ModelSelect(ModelSelectClientEvent),
     McpStatus(McpStatusClientEvent),
@@ -49,6 +55,18 @@ pub enum ClientEvent {
     /// Result of a `session/list` request, used to populate the `/resume`
     /// session picker.
     SessionList(SessionListResult),
+    SessionFork(SessionForkResult),
+    GoalOperatorTransition(serde_json::Value),
+    CronList(CronListResult),
+    CronMutation {
+        method: String,
+        summary: String,
+    },
+    MonitorList(Vec<UiMonitorRecord>),
+    MonitorMutation {
+        method: String,
+        monitor: Option<UiMonitorRecord>,
+    },
     /// Result of a `launch/resolve` request: the per-project launch decision
     /// that drives whether the client resumes the folder's brain, prompts to
     /// activate the space, offers a cross-profile switch, or opens onboarding
@@ -75,6 +93,13 @@ pub enum ClientEvent {
     AuthMe(AuthMeClientEvent),
     AuthLogout(AuthLogoutClientEvent),
     ProfileLocalCreate(ProfileLocalCreateClientEvent),
+    ProfileList(ProfileListResult),
+    ProfileSetDefault(ProfileSetDefaultResult),
+    ProfileDelete(ProfileDeleteResult),
+    /// Typed RPC error attributed by the transport directly from its tracked
+    /// `PendingRequest` (method, request id, and optional session id), avoiding
+    /// fragile substring parsing in the store reducer.
+    RpcError(RpcErrorClientEvent),
     ProfileLlmCatalog(ProfileLlmCatalogClientEvent),
     ProfileLlmList(ProfileLlmListClientEvent),
     ProfileLlmMutation(ProfileLlmMutationClientEvent),
@@ -181,6 +206,15 @@ impl From<AppUiEvent> for ClientEvent {
 /// See [`ClientEvent::HydrateError`]. The `session_id` is resolved locally by
 /// the transport; `code`/`message` keep the wire error's original shape so
 /// the store can re-emit the identical user-facing `AppUiEvent::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcErrorClientEvent {
+    pub code: String,
+    pub message: String,
+    pub method: String,
+    pub request_id: Option<String>,
+    pub session_id: Option<SessionKey>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HydrateErrorClientEvent {
     pub session_id: SessionKey,
@@ -365,7 +399,7 @@ pub struct SessionStatusClientEvent {
 /// question asked while the session's turn keeps running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionBtwClientEvent {
-    pub result: octos_core::ui_protocol::SessionBtwResult,
+    pub result: octos_ui_protocol::ui_protocol::SessionBtwResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

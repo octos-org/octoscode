@@ -20,6 +20,10 @@ fn main() -> Result<()> {
     // No-op for WebSocket/mock launches, a user-managed octos path/command, or
     // when a compatible backend is already present.
     backend_ensure::ensure_octos_backend(&mut cli)?;
+    if cli.headless {
+        let code = cmd::headless::run(cli)?;
+        std::process::exit(code);
+    }
     // Startup splash: ttfx-rendered logo on the main screen, before the event
     // loop claims the terminal. Gated (non-TTY/CI/--no-splash) and best-effort;
     // see specs/task-startup-splash.spec.
@@ -48,6 +52,7 @@ fn install_terminal_restoring_panic_hook() {
 
         let mut stdout = std::io::stdout();
         let _ = execute!(stdout, DisableMouseCapture);
+        event_loop::release_keyboard_enhancement(&mut stdout);
         let _ = execute!(stdout, LeaveAlternateScreen);
         let _ = disable_raw_mode();
         let _ = execute!(stdout, DisableBracketedPaste, DisableFocusChange, Show);

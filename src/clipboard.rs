@@ -166,13 +166,69 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Return the latest fenced code block from the active session's most recent
+/// assistant reply (or live reply) for one-key copy (`Ctrl+X Y`).
+pub fn copyable_last_code_block(app: &AppState) -> Option<String> {
+    let text = copyable_assistant_text(app)?;
+    let blocks = crate::markdown::extract_code_blocks(&text);
+    blocks
+        .into_iter()
+        .rev()
+        .map(|b| b.code)
+        .find(|code| !code.trim().is_empty())
+}
+
+/// Best-effort native OS clipboard write for local (non-SSH) sessions, as a
+/// complement to OSC 52 so terminals that disable OSC 52 still populate the
+/// system clipboard. Never spawns commands over SSH sessions (`SSH_CONNECTION`
+/// / `SSH_TTY` set) because the local clipboard lives on the remote client.
+pub fn try_write_native_clipboard(text: &str) -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return false;
+    }
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(target_os = "windows") {
+        &[("clip", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+    for (bin, args) in candidates {
+        let Ok(mut child) = std::process::Command::new(bin)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use octos_core::Message;
     use octos_core::SessionKey;
-    use octos_core::app_ui::{AppUiLiveReply, AppUiSession};
-    use octos_core::ui_protocol::TurnId;
+    use octos_ui_protocol::app_ui::{AppUiLiveReply, AppUiSession};
+    use octos_ui_protocol::ui_protocol::TurnId;
 
     fn base_session() -> AppUiSession {
         AppUiSession {

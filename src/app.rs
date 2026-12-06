@@ -10,9 +10,9 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use octos_core::{
-    Message, SessionKey, TaskId, ui_protocol::TaskRuntimeState, ui_protocol::TurnId,
-    ui_protocol::UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, ui_protocol::approval_kinds,
+use octos_core::{Message, SessionKey, TaskId};
+use octos_ui_protocol::ui_protocol::{
+    TaskRuntimeState, TurnId, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, approval_kinds,
 };
 
 use crate::{
@@ -112,6 +112,8 @@ pub fn wants_fullscreen_overlay(app: &AppState) -> bool {
         // scroll surface of its own — the overlay is what makes "see every
         // change" actually reachable.
         || app.diff_preview.overlay_active()
+        || app.swarm_cockpit.active
+        || app.artifact_picker.active
 }
 
 /// The detail overlays that render full-screen (alt-screen, no native scrollback
@@ -158,7 +160,7 @@ pub struct LiveTurnFinalization {
 }
 
 impl LiveTurnFinalization {
-    fn new(session_id: &SessionKey, turn_id: &octos_core::ui_protocol::TurnId) -> Self {
+    fn new(session_id: &SessionKey, turn_id: &octos_ui_protocol::ui_protocol::TurnId) -> Self {
         Self {
             session_id: session_id.0.clone(),
             turn_id: turn_id.0.to_string(),
@@ -172,7 +174,7 @@ impl LiveTurnFinalization {
     pub(crate) fn matches_turn(
         &self,
         session_id: &SessionKey,
-        turn_id: &octos_core::ui_protocol::TurnId,
+        turn_id: &octos_ui_protocol::ui_protocol::TurnId,
     ) -> bool {
         self.session_id == session_id.0 && self.turn_id == turn_id.0.to_string()
     }
@@ -1115,7 +1117,6 @@ fn wrap_composer_line(text: &str, width: usize) -> Vec<String> {
     chunks
 }
 
-const CODE_BLOCK_LINE_LIMIT: usize = 120;
 const COLLAPSED_TOOL_PREVIEW_LINES: usize = 1;
 const EXPANDED_TOOL_PREVIEW_LINES: usize = 24;
 
@@ -2623,7 +2624,10 @@ fn active_session_pending_continuations(app: &AppState) -> u32 {
 /// - it is the turn-less fold (`None`) AND no turn is live but the session is
 ///   orchestrating — the turn-less sub-agent fold of the live orchestration is
 ///   the current group (see `flow_activity_items` / `is_subagent_progress`).
-fn is_active_group(app: &AppState, group_turn: Option<&octos_core::ui_protocol::TurnId>) -> bool {
+fn is_active_group(
+    app: &AppState,
+    group_turn: Option<&octos_ui_protocol::ui_protocol::TurnId>,
+) -> bool {
     match (group_turn, app.active_turn()) {
         (Some(group_turn), Some((_, active_turn))) => group_turn == active_turn,
         (Some(_), None) => false,
@@ -3257,6 +3261,37 @@ fn side_by_side_chrome_cols(gutter: usize) -> usize {
 /// this cell has been padded to exact width, so measuring a raw `\t` would
 /// let the row grow four columns per tab at insert time, hard-wrap in native
 /// scrollback, and permanently misalign the old|new separator.
+fn fit_diff_cell_scrolled(content: &str, scroll_x: usize, cell: usize) -> String {
+    let content: std::borrow::Cow<'_, str> = if content.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(crate::insert_history::sanitize_span_content(content))
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    };
+    let content = content.as_ref();
+    if scroll_x == 0 {
+        return fit_diff_cell(content, cell);
+    }
+    let mut skipped = 0usize;
+    let mut panned = String::new();
+    for ch in content.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if skipped + cw <= scroll_x {
+            skipped += cw;
+            continue;
+        }
+        if skipped < scroll_x {
+            let overflow = (skipped + cw) - scroll_x;
+            for _ in 0..overflow {
+                panned.push(' ');
+            }
+            skipped += cw;
+            continue;
+        }
+        panned.push(ch);
+    }
+    fit_diff_cell(&panned, cell)
+}
+
 fn fit_diff_cell(content: &str, cell: usize) -> String {
     let content: std::borrow::Cow<'_, str> = if content.chars().any(char::is_control) {
         std::borrow::Cow::Owned(crate::insert_history::sanitize_span_content(content))
@@ -3373,7 +3408,7 @@ fn active_background_tasks(app: &AppState) -> usize {
 /// turn — so they still surface without being double-counted across chips.
 fn running_subagent_titles_for_chip(
     app: &AppState,
-    turn_id: Option<&octos_core::ui_protocol::TurnId>,
+    turn_id: Option<&octos_ui_protocol::ui_protocol::TurnId>,
 ) -> Vec<String> {
     let Some(chip_turn) = turn_id else {
         return Vec::new();
@@ -3605,6 +3640,11 @@ struct ComposerInputView {
     /// the renderer replay markdown fence state over the hidden prefix so a
     /// ``` block whose opener scrolled away keeps its interior styling.
     first_line_index: usize,
+    /// Byte offset of `lines[0]` inside the (possibly masked) display string.
+    first_line_byte_offset: usize,
+    /// Remapped chip byte range in the masked display string (if a paste chip
+    /// was supplied).
+    chip: Option<std::ops::Range<usize>>,
 }
 
 /// Max width of a per-loop chip label before truncation. Keeps the
@@ -3633,7 +3673,7 @@ const PLAN_PANEL_MAX_ITEMS: usize = 8;
 
 /// Rows the plan checklist adds to the sticky panel: a header line plus one
 /// row per shown item (capped), plus a `+N more` line when truncated.
-fn plan_panel_rows(plan: &octos_core::ui_protocol::UiPlanRecord) -> u16 {
+fn plan_panel_rows(plan: &octos_ui_protocol::ui_protocol::UiPlanRecord) -> u16 {
     if plan.items.is_empty() {
         return 0;
     }
@@ -3688,7 +3728,10 @@ fn goal_objective_body_width(width: u16) -> usize {
 /// peer-awaiting-input, child-completed) stay schedulable. While the focused
 /// master still has peers in flight, the chip says so instead of reading as a
 /// terminal state.
-fn goal_meta_parenthetical(app: &AppState, goal: &octos_core::ui_protocol::UiGoalRecord) -> String {
+fn goal_meta_parenthetical(
+    app: &AppState,
+    goal: &octos_ui_protocol::ui_protocol::UiGoalRecord,
+) -> String {
     let (_, status_label) = goal_status_display(&goal.status);
     let status_label =
         if goal.status == "budget_limited" && focused_master_fleet_wait(app).is_some() {
@@ -3811,7 +3854,7 @@ fn autonomy_indicator_height(app: &AppState, width: u16) -> u16 {
 /// Trim a loop's prompt down to a chip-sized label. Prefers the first
 /// line for legibility; falls back to a UTF-8 safe char-boundary cut at
 /// [`AUTONOMY_LOOP_LABEL_MAX`].
-fn autonomy_loop_label(record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+fn autonomy_loop_label(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> String {
     let prompt = record.prompt.trim();
     if prompt.is_empty() {
         return record
@@ -3835,7 +3878,7 @@ fn autonomy_loop_label(record: &octos_core::ui_protocol::UiLoopRecord) -> String
 
 /// Format the cadence prefix for a loop chip (e.g. `5m`, `2h`,
 /// `self-paced`, `maintenance`). Unknown modes pass through verbatim.
-fn autonomy_loop_cadence(record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+fn autonomy_loop_cadence(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> String {
     match record.mode.as_str() {
         "fixed_interval" => match record.interval_seconds {
             Some(secs) if secs >= 3600 && secs % 3600 == 0 => format!("{}h", secs / 3600),
@@ -3871,19 +3914,22 @@ fn millis_until(at_ms: Option<i64>) -> Option<u64> {
 }
 
 /// Seconds until the loop's next run, when it has one scheduled.
-fn loop_next_run_secs(record: &octos_core::ui_protocol::UiLoopRecord) -> Option<u64> {
+fn loop_next_run_secs(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> Option<u64> {
     millis_until(record.next_run_at_ms).map(|ms| ms / 1000)
 }
 
 /// Seconds until the loop expires on its own.
-fn loop_expiry_secs(record: &octos_core::ui_protocol::UiLoopRecord) -> Option<u64> {
+fn loop_expiry_secs(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> Option<u64> {
     millis_until(Some(record.expires_at_ms)).map(|ms| ms / 1000)
 }
 
 /// The live detail suffix for a loop chip (spec task-loop-liveness-indicator):
 /// ` · 第 N 轮 · 下次 2m 14s · 剩 3h 0m`. Every segment is derived from real
 /// record data and omitted when that data is absent — no invented progress.
-fn autonomy_loop_detail(app: &AppState, record: &octos_core::ui_protocol::UiLoopRecord) -> String {
+fn autonomy_loop_detail(
+    app: &AppState,
+    record: &octos_ui_protocol::ui_protocol::UiLoopRecord,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let fires = app
         .loop_fire_counts
@@ -3926,7 +3972,7 @@ fn autonomy_loop_detail(app: &AppState, record: &octos_core::ui_protocol::UiLoop
 /// id-taking verbs (`pause` / `resume` / `delete` / `fire-now`) had no other
 /// source for it, which made them unusable from the UI.
 pub(crate) fn format_loop_list_block(
-    loops: &[octos_core::ui_protocol::UiLoopRecord],
+    loops: &[octos_ui_protocol::ui_protocol::UiLoopRecord],
     // A GLOBAL list spans sessions, so each row names the session it belongs
     // to. A SCOPED list shares one known session — repeating it every row is
     // noise (spec task-loop-list-global-decode).
@@ -3994,7 +4040,7 @@ pub(crate) fn active_loop_countdown(app: &AppState) -> Option<String> {
 
 /// True when a loop is in the runnable `"active"` state. Paused / deleted
 /// loops still appear in the chip row but are dimmed.
-fn autonomy_loop_is_active(record: &octos_core::ui_protocol::UiLoopRecord) -> bool {
+fn autonomy_loop_is_active(record: &octos_ui_protocol::ui_protocol::UiLoopRecord) -> bool {
     record.status == "active"
 }
 
@@ -4251,7 +4297,7 @@ fn autonomy_indicator_lines(app: &AppState, palette: Palette, width: u16) -> Vec
 /// parenthetical and the hint — a long objective is truncated, its status/budget
 /// and the expand hint stay on-screen.
 fn goal_folded_line(
-    goal: &octos_core::ui_protocol::UiGoalRecord,
+    goal: &octos_ui_protocol::ui_protocol::UiGoalRecord,
     glyph: &str,
     parenthetical: &str,
     palette: Palette,
@@ -4316,10 +4362,10 @@ fn goal_folded_line(
 /// (`✶ <activity> (done/total)`) plus a `⎿`-anchored tree of items with a
 /// per-status glyph. Mirrors the sub-agent task-group tree visual.
 fn plan_indicator_lines(
-    plan: &octos_core::ui_protocol::UiPlanRecord,
+    plan: &octos_ui_protocol::ui_protocol::UiPlanRecord,
     palette: Palette,
 ) -> Vec<Line<'static>> {
-    use octos_core::ui_protocol::PlanItemStatus;
+    use octos_ui_protocol::ui_protocol::PlanItemStatus;
     if plan.items.is_empty() {
         return Vec::new();
     }
@@ -4433,7 +4479,7 @@ const AGENT_STRIP_MAX_AGENT_ROWS: u16 = 4;
 /// submit. The ROSTER itself keeps the terminal record (the tick sweep still
 /// ages it out for `/ps`), so the peek, the `/ps` dock, and the scrollback card
 /// continue to show completed agents; only this live selector drops them.
-fn strip_live_agents(app: &AppState) -> Vec<&octos_core::ui_protocol::UiAgentRecord> {
+fn strip_live_agents(app: &AppState) -> Vec<&octos_ui_protocol::ui_protocol::UiAgentRecord> {
     app.active_session_agents()
         .iter()
         .filter(|agent| !crate::model::agent_status_is_terminal(&agent.status))
@@ -4504,7 +4550,7 @@ fn agent_strip_window(app: &AppState, rows: usize) -> (std::ops::Range<usize>, u
 /// One-line task/status detail for an agent row: the last task if the server
 /// reported one, else the summary, else the tail of its streamed output —
 /// flattened to a single line (the row must never wrap).
-fn agent_strip_detail(agent: &octos_core::ui_protocol::UiAgentRecord) -> Option<String> {
+fn agent_strip_detail(agent: &octos_ui_protocol::ui_protocol::UiAgentRecord) -> Option<String> {
     [
         agent.last_task.as_deref(),
         agent.summary.as_deref(),
@@ -4980,7 +5026,7 @@ pub(crate) fn peer_strip_lines(
 /// Spawn depth of `agent` within the visible roster, by walking
 /// `parent_agent_id` links. Bounded so a malformed cycle can't loop; agents
 /// whose parent is not in the roster (or absent) render at depth 0.
-fn agent_depth(agents: &[octos_core::ui_protocol::UiAgentRecord], agent_id: &str) -> usize {
+fn agent_depth(agents: &[octos_ui_protocol::ui_protocol::UiAgentRecord], agent_id: &str) -> usize {
     let mut depth = 0;
     let mut current = agent_id;
     while depth < 4 {
@@ -5016,7 +5062,7 @@ fn format_short_duration(ms: i64) -> String {
 /// (local wall clock vs the server's `created_at_ms` — minor skew is
 /// acceptable for a glanceable label, floored at 0), and the final
 /// `updated - created` span (same clock on both ends) once terminal.
-fn agent_elapsed_label(agent: &octos_core::ui_protocol::UiAgentRecord) -> Option<String> {
+fn agent_elapsed_label(agent: &octos_ui_protocol::ui_protocol::UiAgentRecord) -> Option<String> {
     if agent.created_at_ms <= 0 {
         return None;
     }
@@ -5249,10 +5295,16 @@ fn harness_context_fill(app: &AppState) -> Option<f64> {
     // (`metadata.token_cost.context_window`); fall back to the fixed default
     // only until the first cost update arrives for this session.
     let window = app
-        .session_context_window
+        .oasp_telemetry
         .get(&session.id)
-        .copied()
+        .and_then(|t| t.discovered_context_window)
         .filter(|w| *w > 0)
+        .or_else(|| {
+            app.session_context_window
+                .get(&session.id)
+                .copied()
+                .filter(|w| *w > 0)
+        })
         .unwrap_or_else(|| model_context_window_hint(app, &session.id)) as usize;
     if window == 0 {
         return None;
@@ -5647,6 +5699,7 @@ fn composer_cursor_row_and_width(
             let view = composer_input_view(
                 text,
                 cursor,
+                None,
                 area.width,
                 area.height.saturating_sub(COMPOSER_CHROME_ROWS),
             );
@@ -5656,6 +5709,7 @@ fn composer_cursor_row_and_width(
             let view = composer_input_view(
                 &collapse.display,
                 collapse.cursor,
+                Some(&collapse.chip),
                 area.width,
                 area.height.saturating_sub(COMPOSER_CHROME_ROWS),
             );
@@ -5664,12 +5718,96 @@ fn composer_cursor_row_and_width(
     }
 }
 
+/// Mask secret values in slash commands that accept API keys or OTP codes in the
+/// composer (`/onboard key <secret>`, `/add-model key <secret>`, `/login verify <code>`,
+/// etc.), returning the masked string and adjusted byte cursor offset so visual
+/// display and caret positioning stay in lockstep.
+type MaskedSecretView = (String, usize, Option<std::ops::Range<usize>>);
+
+fn mask_secret_composer_text(
+    text: &str,
+    cursor: usize,
+    preserve_chip: Option<&std::ops::Range<usize>>,
+) -> Option<MaskedSecretView> {
+    const SECRET_PREFIXES: &[&str] = &[
+        "/onboard key ",
+        "/setup key ",
+        "/wizard key ",
+        "/add-model key ",
+        "/add_model key ",
+        "/provider key ",
+        "/providers key ",
+        "/login verify ",
+        "/auth verify ",
+        "/research key ",
+    ];
+    let leading_ws = text.len() - text.trim_start().len();
+    let trimmed = &text[leading_ws..];
+    let lower = trimmed.to_ascii_lowercase();
+    let matched_prefix_len = SECRET_PREFIXES
+        .iter()
+        .find(|prefix| lower.starts_with(**prefix))
+        .map(|prefix| leading_ws + prefix.len())?;
+    let clamped_cursor = cursor.min(text.len());
+    let mut masked = String::with_capacity(text.len());
+    let mut mapped_cursor = 0usize;
+    let mut chip_start = preserve_chip.map(|_| 0usize);
+    let mut chip_end = preserve_chip.map(|_| 0usize);
+
+    for (abs_idx, ch) in text.char_indices() {
+        if clamped_cursor == abs_idx {
+            mapped_cursor = masked.len();
+        }
+        if let Some(chip) = preserve_chip {
+            if chip.start == abs_idx {
+                chip_start = Some(masked.len());
+            }
+            if chip.end == abs_idx {
+                chip_end = Some(masked.len());
+            }
+        }
+        let in_chip = preserve_chip.is_some_and(|chip| abs_idx >= chip.start && abs_idx < chip.end);
+        let replacement =
+            if abs_idx < matched_prefix_len || in_chip || ch == '\n' || ch == ' ' || ch == '\t' {
+                ch
+            } else {
+                '•'
+            };
+        masked.push(replacement);
+        if clamped_cursor > abs_idx {
+            mapped_cursor = masked.len();
+        }
+        if let Some(chip) = preserve_chip {
+            if chip.start > abs_idx {
+                chip_start = Some(masked.len());
+            }
+            if chip.end > abs_idx {
+                chip_end = Some(masked.len());
+            }
+        }
+    }
+    if clamped_cursor >= text.len() {
+        mapped_cursor = masked.len();
+    }
+    let remapped_chip = match (chip_start, chip_end) {
+        (Some(s), Some(e)) => Some(s..e),
+        _ => None,
+    };
+    Some((masked, mapped_cursor, remapped_chip))
+}
+
 fn composer_input_view(
     text: &str,
     cursor: usize,
+    chip: Option<&std::ops::Range<usize>>,
     terminal_width: u16,
     max_rows: u16,
 ) -> ComposerInputView {
+    let masked = mask_secret_composer_text(text, cursor, chip);
+    let (text, cursor, effective_chip) = match masked.as_ref() {
+        Some((m, c, ch)) => (m.as_str(), *c, ch.clone()),
+        None => (text, cursor, chip.cloned()),
+    };
     let width = composer_text_width(terminal_width);
     let max_rows = usize::from(max_rows.max(1));
     let logical_lines = composer_logical_lines(text);
@@ -5678,56 +5816,91 @@ fn composer_input_view(
         .iter()
         .position(|line| cursor <= line.end)
         .unwrap_or_else(|| logical_lines.len().saturating_sub(1));
-    let line_window_end = if cursor == text.len() {
-        logical_lines.len().saturating_sub(1)
+
+    let cursor_line = &logical_lines[cursor_line_index];
+    let cursor_line_rows = visual_rows_for_text(cursor_line.text, width);
+    if cursor_line_rows > max_rows {
+        let line_cursor = cursor
+            .saturating_sub(cursor_line.start)
+            .min(cursor_line.text.len());
+        let visible = tail_around_cursor(cursor_line.text, line_cursor, width, max_rows);
+        let cursor_row = cursor_row_for_text(&visible.before_cursor, width);
+        let cursor_width = cursor_width_for_text(&visible.before_cursor, width);
+        let hidden_lines = logical_lines.len().saturating_sub(1);
+        return ComposerInputView {
+            lines: vec![visible.text],
+            hidden_lines,
+            hidden_prefix: true,
+            cursor_row: cursor_row as u16,
+            cursor_width,
+            first_line_index: cursor_line_index,
+            first_line_byte_offset: cursor_line.start,
+            chip: effective_chip,
+        };
+    }
+
+    // Build a sliding window `[window_start..=window_end]` containing
+    // `cursor_line_index` and filling remaining `max_rows` both above and
+    // below the cursor so moving up in a multiline draft never hides lines
+    // below the cursor.
+    let mut window_start = cursor_line_index;
+    let mut window_end = cursor_line_index;
+    let mut used_rows = cursor_line_rows;
+    let last_line = logical_lines.len().saturating_sub(1);
+
+    if cursor_line_index == last_line {
+        while window_start > 0 {
+            let next_rows = visual_rows_for_text(logical_lines[window_start - 1].text, width);
+            if used_rows + next_rows > max_rows {
+                break;
+            }
+            window_start -= 1;
+            used_rows += next_rows;
+        }
     } else {
-        cursor_line_index
-    };
-    let mut selected = Vec::new();
-    let mut used_rows = 0usize;
-    let mut hidden_prefix = false;
-    let mut selected_cursor_line = 0usize;
-    let mut cursor_width = 0usize;
-    let mut cursor_row = 0usize;
-    let mut first_line_index = 0usize;
-
-    for index in (0..=line_window_end).rev() {
-        let line = &logical_lines[index];
-        let rows = visual_rows_for_text(line.text, width);
-        if used_rows == 0 && rows > max_rows {
-            let line_cursor = cursor.saturating_sub(line.start).min(line.text.len());
-            let visible = tail_around_cursor(line.text, line_cursor, width, max_rows);
-            cursor_row = cursor_row_for_text(&visible.before_cursor, width);
-            cursor_width = cursor_width_for_text(&visible.before_cursor, width);
-            selected_cursor_line = 0;
-            selected.push(visible.text);
-            first_line_index = index;
-            hidden_prefix = true;
-            break;
+        let mut try_above = true;
+        let mut above_blocked = false;
+        let mut below_blocked = false;
+        while !(above_blocked && below_blocked) {
+            if try_above && !above_blocked {
+                if window_start > 0 {
+                    let rows = visual_rows_for_text(logical_lines[window_start - 1].text, width);
+                    if used_rows + rows <= max_rows {
+                        window_start -= 1;
+                        used_rows += rows;
+                    } else {
+                        above_blocked = true;
+                    }
+                } else {
+                    above_blocked = true;
+                }
+            } else if !below_blocked {
+                if window_end < last_line {
+                    let rows = visual_rows_for_text(logical_lines[window_end + 1].text, width);
+                    if used_rows + rows <= max_rows {
+                        window_end += 1;
+                        used_rows += rows;
+                    } else {
+                        below_blocked = true;
+                    }
+                } else {
+                    below_blocked = true;
+                }
+            }
+            try_above = !try_above;
         }
-        if used_rows + rows > max_rows {
-            break;
-        }
-        if index == cursor_line_index {
-            let before_cursor =
-                &line.text[..cursor.saturating_sub(line.start).min(line.text.len())];
-            cursor_row = cursor_row_for_text(before_cursor, width);
-            cursor_width = cursor_width_for_text(before_cursor, width);
-            selected_cursor_line = selected.len();
-        }
-        selected.push(line.text.to_string());
-        first_line_index = index;
-        used_rows += rows;
     }
 
-    selected.reverse();
-    selected_cursor_line = selected
-        .len()
-        .saturating_sub(1)
-        .saturating_sub(selected_cursor_line);
-    if selected.is_empty() {
-        selected.push(String::new());
-    }
+    let selected: Vec<String> = logical_lines[window_start..=window_end]
+        .iter()
+        .map(|line| line.text.to_string())
+        .collect();
+    let selected_cursor_line = cursor_line_index - window_start;
+    let before_cursor = &cursor_line.text[..cursor
+        .saturating_sub(cursor_line.start)
+        .min(cursor_line.text.len())];
+    let cursor_row = cursor_row_for_text(before_cursor, width);
+    let cursor_width = cursor_width_for_text(before_cursor, width);
 
     let hidden_lines = logical_lines.len().saturating_sub(selected.len());
     let rows_before_cursor = selected
@@ -5736,13 +5909,19 @@ fn composer_input_view(
         .map(|line| visual_rows_for_text(line, width))
         .sum::<usize>();
 
+    let first_line_byte_offset = logical_lines
+        .get(window_start)
+        .map(|l| l.start)
+        .unwrap_or(0);
     ComposerInputView {
         lines: selected,
         hidden_lines,
-        hidden_prefix,
+        hidden_prefix: false,
         cursor_row: rows_before_cursor.saturating_add(cursor_row) as u16,
         cursor_width,
-        first_line_index,
+        first_line_index: window_start,
+        first_line_byte_offset,
+        chip: effective_chip,
     }
 }
 

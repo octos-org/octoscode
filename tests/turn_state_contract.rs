@@ -9,7 +9,7 @@
 mod olp_env;
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{TurnId, TurnLifecycleState, TurnStateGetResult};
+use octos_ui_protocol::ui_protocol::{TurnId, TurnLifecycleState, TurnStateGetResult};
 use octoscode::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
 use octoscode::menu::CapabilitySet;
 use octoscode::model::{
@@ -98,6 +98,7 @@ fn turn_state_result_opens_detail_surface() {
             completed_at: None,
             thread_id: Some("thread-1".into()),
             committed_seqs: vec![7, 8],
+            completed_at_durable: None,
         }),
     }));
 

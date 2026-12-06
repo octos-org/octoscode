@@ -1,0 +1,15 @@
+[package]
+name = "octos-client-protocol"
+version = "0.4.0-rc.1"
+edition = "2024"
+rust-version = "1.85.0"
+license = "Apache-2.0"
+repository = "https://github.com/octos-org/octoscode"
+description = "Pure client-side protocol primitives, bounded output/turn caches, and typed RPC error attribution for octoscode"
+
+[dependencies]
+octos-core = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
+serde = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "deny"
