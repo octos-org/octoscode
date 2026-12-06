@@ -21,6 +21,7 @@ estimate: 1d
   怪数可以查到是哪张卡。
 - 一张卡的时间按它的事件切段(秒):
   - `to_claim`:派出 → 单元的 `claimed`;
+  - `to_first_progress`:领取(`claimed`) → 之后第一条非 `claimed` 的 `progress` 事件(从未领取或之后没有进展事件时为空);
   - `work`:领取(从未领取时为派出)与每次打回 → 下一条回执,多轮相加;
   - `outer_wait`:回执 → 外环的采认 / 打回 / 作废,多轮相加;
   - `total`:派出 → 采认,只有采认的卡有。
@@ -96,3 +97,9 @@ Scenario: 时长给中位数与 90 分位
   Given 1 到 10 十个数、一个数、没有数
   When 取分布
   Then 分别是 5 与 9、那个数本身、无数据;时长写成两级单位
+
+Scenario: 领卡到首进展只算领取后的第一条非 claimed 进展
+  Test: to_first_progress_measures_claim_to_first_subsequent_progress
+  Given 四张卡:领取前有 undelivered 且领取后有两条进展的卡、领取后直接回执没有进展的卡、从未领取却有进展的卡、领取并有进展后被作废的卡
+  When 取文本和 --cards --json 指标
+  Then 第一张卡的 to_first_progress 为领取到第一条后续进展的秒数,第二、三张为空;作废卡不进汇总分布;文本输出含"领卡到首进展"与明细列,JSON 含 summary.to_first_progress 与每张卡的 to_first_progress

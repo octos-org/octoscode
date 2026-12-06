@@ -346,6 +346,7 @@ mod tests {
             dispatched: stamp(at.with_timezone(&Utc)),
             outcome: Outcome::Accepted,
             to_claim: Some(10),
+            to_first_progress: None,
             work: Some(100),
             outer_wait: Some(outer_wait),
             total: Some(110 + outer_wait),

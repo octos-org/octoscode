@@ -12,6 +12,7 @@
 //! | span | from | to |
 //! |---|---|---|
 //! | `to_claim` | dispatched | the unit's `claimed` |
+//! | `to_first_progress` | `claimed` | the first subsequent non-`claimed` `progress` event |
 //! | `work` | claimed (or dispatched, when never claimed) and every `returned` | the next receipt |
 //! | `outer_wait` | a receipt | the outer loop's `accepted` / `returned` / `voided` |
 //! | `total` | dispatched | `accepted` |
@@ -67,6 +68,7 @@ pub struct Row {
     pub dispatched: String,
     pub outcome: Outcome,
     pub to_claim: Option<i64>,
+    pub to_first_progress: Option<i64>,
     pub work: Option<i64>,
     pub outer_wait: Option<i64>,
     pub total: Option<i64>,
@@ -207,6 +209,7 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
             dispatched: first.ts.clone(),
             outcome: Outcome::Open,
             to_claim: None,
+            to_first_progress: None,
             work: None,
             outer_wait: None,
             total: None,
@@ -223,6 +226,8 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
         };
         let start = at(first);
         let (mut stage, mut mark, mut accepted) = (Stage::Waiting, start, false);
+        let mut claimed_at: Option<DateTime<Utc>> = None;
+        let mut saw_post_claim_progress = false;
         // Time from `mark` to `now`, added to one of the row's spans.
         let add =
             |span: &mut Option<i64>, mark: Option<DateTime<Utc>>, now: Option<DateTime<Utc>>| {
@@ -233,19 +238,31 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
         for event in &about {
             let now = at(event);
             match event.kind.as_str() {
-                "progress" => match word(event, "node") {
-                    "claimed" if stage == Stage::Waiting => {
-                        add(&mut row.to_claim, mark, now);
-                        stage = Stage::Working;
-                        mark = now.or(mark);
+                "progress" => {
+                    let node = word(event, "node");
+                    if node != "claimed" && !saw_post_claim_progress && claimed_at.is_some() {
+                        saw_post_claim_progress = true;
+                        add(&mut row.to_first_progress, claimed_at, now);
                     }
-                    "review" => {
-                        let round = event.data.get("round").and_then(|v| v.as_u64());
-                        row.review_rounds = row.review_rounds.max(round.unwrap_or(1));
+                    match node {
+                        "claimed" => {
+                            if claimed_at.is_none() {
+                                claimed_at = now;
+                            }
+                            if stage == Stage::Waiting {
+                                add(&mut row.to_claim, mark, now);
+                                stage = Stage::Working;
+                                mark = now.or(mark);
+                            }
+                        }
+                        "review" => {
+                            let round = event.data.get("round").and_then(|v| v.as_u64());
+                            row.review_rounds = row.review_rounds.max(round.unwrap_or(1));
+                        }
+                        "undelivered" => row.undelivered += 1,
+                        _ => {}
                     }
-                    "undelivered" => row.undelivered += 1,
-                    _ => {}
-                },
+                }
                 "ack" => {
                     if word(event, "result") == "blocked" {
                         row.blocked += 1;
@@ -354,6 +371,7 @@ pub struct Summary {
     /// Accepted cards only.
     pub total: Spread,
     pub to_claim: Spread,
+    pub to_first_progress: Spread,
     pub work: Spread,
     pub outer_wait: Spread,
     pub verdicts: Verdicts,
@@ -388,6 +406,7 @@ pub fn summarize(rows: &[&Row]) -> Summary {
         undelivered: sum(|r| r.undelivered),
         total: times(|r| r.total),
         to_claim: times(|r| r.to_claim),
+        to_first_progress: times(|r| r.to_first_progress),
         work: times(|r| r.work),
         outer_wait: times(|r| r.outer_wait),
         verdicts: rows.iter().fold(Verdicts::default(), |mut all, r| {
@@ -560,10 +579,11 @@ fn print_summary(label: &str, s: &Summary) {
             human(i64::try_from(u.seconds).unwrap_or(i64::MAX))
         );
     }
-    println!("  派出→采认   {}", shown(&s.total));
-    println!("  等认领      {}", shown(&s.to_claim));
-    println!("  单元在做    {}", shown(&s.work));
-    println!("  等外环裁决  {}", shown(&s.outer_wait));
+    println!("  派出→采认     {}", shown(&s.total));
+    println!("  等认领        {}", shown(&s.to_claim));
+    println!("  领卡到首进展  {}", shown(&s.to_first_progress));
+    println!("  单元在做      {}", shown(&s.work));
+    println!("  等外环裁决    {}", shown(&s.outer_wait));
 }
 
 /// A bound given as a date or a full time, as a string that compares with
@@ -719,11 +739,11 @@ pub fn run(argv: &[String]) -> i32 {
         }
     }
     if list {
-        println!("卡号  结果      派出→采认  等认领  在做    等裁决  打回  单元  标题");
+        println!("卡号  结果      派出→采认  等认领  首进展  在做    等裁决  打回  单元  标题");
         let cell = |v: Option<i64>| v.map(human).unwrap_or_else(|| "-".to_string());
         for row in &wanted {
             println!(
-                "#{:<4} {:<9} {:<10} {:<7} {:<7} {:<7} {:<5} {}  {}",
+                "#{:<4} {:<9} {:<10} {:<7} {:<7} {:<7} {:<7} {:<5} {}  {}",
                 row.number,
                 match row.outcome {
                     Outcome::Accepted if row.reversed => "accepted*",
@@ -733,6 +753,7 @@ pub fn run(argv: &[String]) -> i32 {
                 },
                 cell(row.total),
                 cell(row.to_claim),
+                cell(row.to_first_progress),
                 cell(row.work),
                 cell(row.outer_wait),
                 row.returns,
@@ -850,6 +871,8 @@ mod tests {
         let row = &rows(&events)[0];
         assert_eq!(row.outcome, Outcome::Accepted);
         assert_eq!(row.to_claim, Some(120));
+        // 2→20 (claimed to first subsequent non-claimed progress).
+        assert_eq!(row.to_first_progress, Some(18 * 60));
         // 2→12 and 15→25.
         assert_eq!(row.work, Some(1200));
         // 12→15 and 25→26.
@@ -894,5 +917,50 @@ mod tests {
         assert_eq!(human(59), "59s");
         assert_eq!(human(3900), "1h05m");
         assert_eq!(human(93_600), "1d02h");
+    }
+
+    #[test]
+    fn to_first_progress_ignores_pre_claim_and_unclaimed_and_counts_only_first() {
+        let events = vec![
+            // Card 1: undelivered before claim (ignored), claimed at 2m,
+            // first post-claim progress at 7m (5m = 300s), second at 15m (ignored).
+            event(1, 0, "dispatched", 1, json!({"title": "有进展"})),
+            event(2, 1, "progress", 1, json!({"node": "undelivered"})),
+            event(3, 2, "progress", 1, json!({"node": "claimed"})),
+            event(4, 7, "progress", 1, json!({"node": "review", "round": 1})),
+            event(5, 15, "progress", 1, json!({"node": "rework", "round": 1})),
+            event(6, 20, "ack", 1, json!({"result": "done"})),
+            event(7, 21, "accepted", 1, json!({})),
+            // Card 2: claimed, no subsequent progress event -> None.
+            event(8, 0, "dispatched", 2, json!({"title": "无进展"})),
+            event(9, 1, "progress", 2, json!({"node": "claimed"})),
+            event(10, 5, "ack", 2, json!({"result": "done"})),
+            event(11, 6, "accepted", 2, json!({})),
+            // Card 3: never claimed, has progress event -> None.
+            event(12, 0, "dispatched", 3, json!({"title": "未领取"})),
+            event(13, 3, "progress", 3, json!({"node": "review", "round": 1})),
+            event(14, 5, "ack", 3, json!({"result": "done"})),
+            event(15, 6, "accepted", 3, json!({})),
+            // Card 4: claimed + progress, then voided -> row records it, summary excludes it.
+            event(16, 0, "dispatched", 4, json!({"title": "作废卡"})),
+            event(17, 1, "progress", 4, json!({"node": "claimed"})),
+            event(18, 31, "progress", 4, json!({"node": "review", "round": 1})),
+            event(19, 32, "voided", 4, json!({})),
+        ];
+        let all = rows(&events);
+        assert_eq!(all[0].to_first_progress, Some(300));
+        assert_eq!(all[1].to_first_progress, None);
+        assert_eq!(all[2].to_first_progress, None);
+        assert_eq!(all[3].to_first_progress, Some(30 * 60));
+
+        let summary = summarize(&all.iter().collect::<Vec<_>>());
+        assert_eq!(
+            summary.to_first_progress,
+            Spread {
+                cards: 1,
+                p50: Some(300),
+                p90: Some(300),
+            }
+        );
     }
 }

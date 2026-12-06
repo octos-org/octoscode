@@ -171,6 +171,9 @@ fn each_card_is_one_row_and_the_summary_comes_from_the_rows() {
     assert_eq!(cards.len(), 4);
     let two = &cards[1];
     assert_eq!(two["to_claim"], 5 * 60);
+    // 5→40 (claimed to first subsequent non-claimed progress).
+    assert_eq!(two["to_first_progress"], 35 * 60);
+    assert_eq!(cards[0]["to_first_progress"], Value::Null);
     // 5→25 and 30→50.
     assert_eq!(two["work"], 40 * 60);
     // 25→30 and 50→60.
@@ -184,6 +187,10 @@ fn each_card_is_one_row_and_the_summary_comes_from_the_rows() {
     assert_eq!(cards[2]["total"], Value::Null);
     // The voided card's time is in no spread.
     assert_eq!(s["to_claim"]["cards"], 2);
+    assert_eq!(
+        s["to_first_progress"],
+        json!({"cards": 1, "p50": 35 * 60, "p90": 35 * 60})
+    );
 }
 
 /// Scenario: 时间窗与分组只改变算哪些卡(critical)
@@ -300,4 +307,98 @@ fn metrics_write_nothing_and_say_how_they_were_misused() {
             .code(),
         Some(4)
     );
+}
+
+/// Scenario: 领卡到首进展只算领取后的第一条非 claimed 进展
+#[test]
+fn to_first_progress_measures_claim_to_first_subsequent_progress() {
+    let mut hub = Hub::new();
+    // #1: undelivered before claim, claimed at 2m, first progress at 6m (4m = 240s),
+    // second progress at 10m (ignored).
+    hub.event(
+        0,
+        "dispatched",
+        Some(1),
+        "m07",
+        json!({"title": "首进展卡"}),
+    );
+    hub.event(
+        1,
+        "progress",
+        Some(1),
+        "m07",
+        json!({"node": "undelivered"}),
+    );
+    hub.event(2, "progress", Some(1), "m07", json!({"node": "claimed"}));
+    hub.event(
+        6,
+        "progress",
+        Some(1),
+        "m07",
+        json!({"node": "review", "round": 1}),
+    );
+    hub.event(
+        10,
+        "progress",
+        Some(1),
+        "m07",
+        json!({"node": "rework", "round": 1}),
+    );
+    hub.event(12, "ack", Some(1), "m07", json!({"result": "done"}));
+    hub.event(13, "accepted", Some(1), "m07", json!({}));
+
+    // #2: claimed, no subsequent progress -> None.
+    hub.delivered(2, "m07", 20, 5);
+
+    // #3: never claimed, has progress -> None.
+    hub.event(30, "dispatched", Some(3), "m08", json!({"title": "未领卡"}));
+    hub.event(
+        33,
+        "progress",
+        Some(3),
+        "m08",
+        json!({"node": "review", "round": 1}),
+    );
+    hub.event(35, "ack", Some(3), "m08", json!({"result": "done"}));
+    hub.event(36, "accepted", Some(3), "m08", json!({}));
+
+    // #4: claimed + progress (10m), then voided -> excluded from summary spread.
+    hub.event(40, "dispatched", Some(4), "m08", json!({"title": "作废卡"}));
+    hub.event(41, "progress", Some(4), "m08", json!({"node": "claimed"}));
+    hub.event(
+        51,
+        "progress",
+        Some(4),
+        "m08",
+        json!({"node": "review", "round": 1}),
+    );
+    hub.event(52, "voided", Some(4), "m08", json!({}));
+
+    // JSON output
+    let report = hub.metrics(&["--cards"]);
+    assert_eq!(
+        report["summary"]["to_first_progress"],
+        json!({"cards": 1, "p50": 240, "p90": 240}),
+        "{report}"
+    );
+    let cards = report["cards"].as_array().unwrap();
+    assert_eq!(cards[0]["to_first_progress"], 240);
+    assert_eq!(cards[1]["to_first_progress"], Value::Null);
+    assert_eq!(cards[2]["to_first_progress"], Value::Null);
+    assert_eq!(cards[3]["to_first_progress"], 600);
+
+    // Text output
+    let log = hub.log();
+    let out = hub.run(&["log", "metrics", log.to_str().unwrap(), "--cards"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("领卡到首进展") && text.contains("中位 4m00s"),
+        "{text}"
+    );
+    assert!(text.contains("首进展") && text.contains("4m00s"), "{text}");
 }
