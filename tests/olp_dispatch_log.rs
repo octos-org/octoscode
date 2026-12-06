@@ -57,8 +57,15 @@ impl Hub {
     }
 
     /// Register a unit and give it a fresh heartbeat with these reviewers
-    /// (kind, installed, logged in) and inner loops.
-    fn unit(&self, unit: &str, checks_ok: bool, reviewers: &[(&str, bool, bool)], agents: &[&str]) {
+    /// (kind, installed, logged in), inner loops, and optional permission.
+    fn unit_with_permission(
+        &self,
+        unit: &str,
+        checks_ok: bool,
+        reviewers: &[(&str, bool, bool)],
+        agents: &[&str],
+        permission: Option<&str>,
+    ) {
         let host = format!("host-{unit}");
         let mac = format!("aa:bb:cc:dd:ee:{:02x}", unit.as_bytes()[unit.len() - 1]);
         let out = self.olp(
@@ -66,7 +73,7 @@ impl Hub {
             "",
         );
         assert!(out.status.success(), "{}", stderr(&out));
-        let beat = serde_json::json!({
+        let mut beat = serde_json::json!({
             "v": 1, "unit": unit, "hostname": host, "macs": [mac],
             "checks": [{"name": "disk", "ok": checks_ok, "detail": "空闲 3%"}],
             "reviewers": reviewers.iter().map(|(kind, installed, logged_in)| {
@@ -76,8 +83,15 @@ impl Hub {
                 serde_json::json!({"kind": kind, "status": "idle", "pane": "w1:p1"})
             }).collect::<Vec<_>>(),
         });
+        if let Some(perm) = permission {
+            beat["permission"] = serde_json::json!(perm);
+        }
         let out = self.olp(&["unit", "receive"], &beat.to_string());
         assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    fn unit(&self, unit: &str, checks_ok: bool, reviewers: &[(&str, bool, bool)], agents: &[&str]) {
+        self.unit_with_permission(unit, checks_ok, reviewers, agents, None);
     }
 
     fn events(&self) -> Vec<serde_json::Value> {
@@ -470,4 +484,255 @@ fn the_summary_reads_the_event_log() {
         "{text}"
     );
     assert!(text.contains("m07 正常"), "{text}");
+}
+
+/// Scenario: auto 自动选最前合格单元并在 Markdown 板上被拒
+#[test]
+fn auto_dispatch_picks_first_eligible_unit_and_rejects_board_mode() {
+    let hub = Hub::new();
+    hub.unit("m07", false, &[("codex", true, true)], &["octoscode"]);
+    hub.unit("m08", true, &[("codex", true, true)], &["octoscode"]);
+    hub.unit("m09", true, &[("codex", true, true)], &["octoscode"]);
+
+    let extra = ["--impl", "octoscode", "--review", "codex", "--json"];
+    let first = hub.dispatch("auto", "第一张自动卡", &extra);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let said: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(said["number"], 1);
+    assert_eq!(said["unit"], "m08");
+    assert_eq!(said["created"], true);
+
+    // m08 is now busy, so the next auto dispatch chooses m09.
+    let second = hub.dispatch("auto", "第二张自动卡", &extra);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let said: serde_json::Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(said["number"], 2);
+    assert_eq!(said["unit"], "m09");
+
+    // No eligible units remain: refused with exit 1 and reasons.
+    let third = hub.dispatch("auto", "第三张自动卡", &extra);
+    assert_eq!(third.status.code(), Some(1), "{}", stdout(&third));
+    let err = stderr(&third);
+    assert!(
+        err.contains("m07") && err.contains("m08") && err.contains("m09"),
+        "{err}"
+    );
+    assert_eq!(hub.events().len(), 2);
+
+    // Markdown board mode rejects `auto` cleanly with exit 2.
+    let board = hub.dir.path().join("board.md");
+    std::fs::write(&board, "# board\n").unwrap();
+    let out = hub.olp(
+        &[
+            "card",
+            "dispatch",
+            "auto",
+            "--board",
+            board.to_str().unwrap(),
+            "--title",
+            "卡",
+        ],
+        "正文\n",
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--log"), "{}", stderr(&out));
+}
+
+/// Scenario: 外部派卡策略覆盖选卡、越界回退、样本记录与离线重放
+#[test]
+fn auto_dispatch_policy_override_fallback_samples_and_replay() {
+    let hub = Hub::new();
+    hub.unit_with_permission(
+        "m07",
+        true,
+        &[("codex", true, true)],
+        &["octoscode"],
+        Some("sandboxed"),
+    );
+    hub.unit_with_permission(
+        "m08",
+        true,
+        &[("codex", true, true)],
+        &["octoscode"],
+        Some("full"),
+    );
+    hub.unit_with_permission(
+        "m09",
+        false,
+        &[("codex", true, true)],
+        &["octoscode"],
+        Some("full"),
+    );
+
+    let prefer_full = hub.dir.path().join("prefer-full.py");
+    std::fs::write(
+        &prefer_full,
+        r#"import json, sys
+facts = json.load(sys.stdin)
+assert facts["title"]
+assert "candidates" in facts and len(facts["candidates"]) == 3
+for c in facts["candidates"]:
+    for k in ("unit", "state", "dispatchable", "kinds", "permission", "reviewers", "open_cards", "missing_reviewers", "eligible"):
+        assert k in c, f"missing {k}"
+pick = next((c["unit"] for c in facts["candidates"] if c["eligible"] and c["permission"] == "full"), None)
+if pick is None:
+    pick = next((c["unit"] for c in facts["candidates"] if c["eligible"]), None)
+print(json.dumps({"unit": pick, "reason": "prefer full permission"}))
+"#,
+    )
+    .unwrap();
+
+    let samples = hub.dir.path().join("dispatch-samples.jsonl");
+    let prefer_cmd = format!("python3 {}", prefer_full.display());
+    let first = hub.dispatch(
+        "auto",
+        "需要 full 权限的卡",
+        &[
+            "--impl",
+            "octoscode",
+            "--review",
+            "codex",
+            "--policy",
+            &prefer_cmd,
+            "--samples",
+            samples.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let said: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(said["unit"], "m08");
+    assert_eq!(said["reason"], "prefer full permission");
+
+    // Ineligible policy choice (`m09` is degraded) falls back to built-in (`m07`).
+    let bad_policy = hub.dir.path().join("bad-policy.sh");
+    std::fs::write(
+        &bad_policy,
+        "#!/bin/sh\ncat >/dev/null\necho '{\"unit\":\"m09\",\"reason\":\"degraded\"}'\n",
+    )
+    .unwrap();
+    let bad_cmd = format!("sh {}", bad_policy.display());
+    let second = hub.dispatch(
+        "auto",
+        "回退到内置规则的卡",
+        &[
+            "--impl",
+            "octoscode",
+            "--review",
+            "codex",
+            "--policy",
+            &bad_cmd,
+            "--samples",
+            samples.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("改用内置规则") && stderr(&second).contains("m09"),
+        "{}",
+        stderr(&second)
+    );
+    let said: serde_json::Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(said["unit"], "m07");
+
+    // Verify 2 samples were recorded with expected fields.
+    let sample_lines: Vec<serde_json::Value> = std::fs::read_to_string(&samples)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(sample_lines.len(), 2);
+    assert_eq!(sample_lines[0]["builtin"]["unit"], "m07");
+    assert_eq!(sample_lines[0]["policy"]["unit"], "m08");
+    assert_eq!(sample_lines[1]["builtin"]["unit"], "m07");
+    assert!(sample_lines[1].get("policy").is_none());
+    assert!(
+        sample_lines[1]["policy_error"]
+            .as_str()
+            .unwrap()
+            .contains("m09")
+    );
+
+    // Offline replay without `--policy`: sample 1 recorded policy m08 != builtin m07 -> exit 1.
+    let replay_recorded = hub.olp(
+        &[
+            "card",
+            "dispatch",
+            "--replay",
+            samples.to_str().unwrap(),
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(
+        replay_recorded.status.code(),
+        Some(1),
+        "{}",
+        stdout(&replay_recorded)
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout(&replay_recorded)).unwrap();
+    assert_eq!(
+        (report["samples"].as_u64(), report["same"].as_u64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(report["differing"][0]["line"], 1);
+
+    // Offline replay with a policy that matches built-in -> exit 0.
+    let match_builtin = hub.dir.path().join("match-builtin.py");
+    std::fs::write(
+        &match_builtin,
+        r#"import json, sys
+facts = json.load(sys.stdin)
+eligible = sorted(c["unit"] for c in facts["candidates"] if c["eligible"])
+print(json.dumps({"unit": eligible[0] if eligible else None}))
+"#,
+    )
+    .unwrap();
+    let match_cmd = format!("python3 {}", match_builtin.display());
+    let replay_ok = hub.olp(
+        &[
+            "card",
+            "dispatch",
+            "--replay",
+            samples.to_str().unwrap(),
+            "--policy",
+            &match_cmd,
+        ],
+        "",
+    );
+    assert_eq!(replay_ok.status.code(), Some(0), "{}", stdout(&replay_ok));
+    assert!(stdout(&replay_ok).contains("2 份一致,0 份不同"));
+
+    // Offline replay with `prefer-full.py` -> differs on sample 1 (m07 vs m08) -> exit 1.
+    let replay_diff = hub.olp(
+        &[
+            "card",
+            "dispatch",
+            "--replay",
+            samples.to_str().unwrap(),
+            "--policy",
+            &prefer_cmd,
+        ],
+        "",
+    );
+    assert_eq!(
+        replay_diff.status.code(),
+        Some(1),
+        "{}",
+        stdout(&replay_diff)
+    );
+    assert!(
+        stdout(&replay_diff).contains("m07") && stdout(&replay_diff).contains("m08"),
+        "{}",
+        stdout(&replay_diff)
+    );
+
+    // Without `--features relax`, `--policy-crate` is refused with exit 2.
+    #[cfg(not(feature = "relax"))]
+    {
+        let out = hub.dispatch("auto", "卡", &["--policy-crate", "/tmp/no-such-crate"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("Relax"), "{}", stderr(&out));
+    }
 }

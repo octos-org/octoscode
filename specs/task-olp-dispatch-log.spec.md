@@ -43,7 +43,17 @@ estimate: 1d
   "去看收件箱",收件箱原先只说"领取、办理、回执",被唤醒的 agent 会把带分工的卡自己做掉。
 - 送达:`--wake <窗格>` 把窗格记进卡里(同 `card open --pane`),卡进单元的收件箱,由单元值守
   唤醒;hub 不往窗格打字。
-- 退出码:0 成功;1 被规则拒绝,未写入;2 用法;4 日志读写失败;6 主审权已失效。
+- 自动选单元与外部策略(`auto`,仅限 `--log` 模式;`--board` 拒绝 `auto`,退出码 2):
+  - 收集所有已登记单元的候选事实(`title`、`impl_by`、`review`、`candidates[]`),其中
+    `eligible = dispatchable && missing_reviewers.is_empty() && open_cards == 0`(加
+    `--allow-busy` 时不限 `open_cards`)。
+  - 内置规则选按单元名排序最前的 `eligible` 单元;无合格单元时以退出码 1 拒绝并说明各单元原因。
+  - `--policy <命令>`(或 `OLP_DISPATCH_POLICY`)/ `--policy-crate <目录>`(需 `--features relax`)
+    把事实 JSON 喂给外部策略,校验返回的 `{"unit": "...", "reason": "..."}` 中 `unit` 必须存在且
+    `eligible == true`(或显式 `null` 表示拒绝),失败/超时/越界时在 stderr 说明并退回内置规则。
+  - `--samples <文件>`(或 `OLP_DISPATCH_SAMPLES`,最多 2000 行)记录每次自动选单元的事实与判定;
+    `--replay <样本文件> [--policy … | --policy-crate …]` 离线重算比对(全同退出码 0,有不同退出码 1)。
+- 退出码:0 成功;1 被规则拒绝(或 `--replay` 有差异),未写入;2 用法;4 日志或样本读写失败;6 主审权已失效。
 
 ## Boundaries
 
@@ -113,3 +123,15 @@ Scenario: 汇总也读事件日志
   Given 一张派出的卡,单元上报了送达失败
   When 对日志目录执行 olp summary(JSON 与文本)
   Then 卡、分工、各区计数、单元状态都在;告警里有这张卡的送达失败;文本里该卡在收件箱
+
+Scenario: auto 自动选最前合格单元并在 Markdown 板上被拒
+  Test: auto_dispatch_picks_first_eligible_unit_and_rejects_board_mode
+  Given 三台登记单元:m07 降级,m08 与 m09 正常且有 codex 复验方
+  When 连续三次用 auto 往事件日志派卡;再用 auto 往 Markdown 板派卡
+  Then 前两次依次派给 m08 与 m09;第三次全部不可派以退出码 1 拒绝并列出原因;Markdown 板以退出码 2 拒绝并提示 --log
+
+Scenario: 外部派卡策略覆盖选卡、越界回退、样本记录与离线重放
+  Test: auto_dispatch_policy_override_fallback_samples_and_replay
+  Given 三台单元:m07 正常(sandboxed)、m08 正常(full)、m09 降级
+  When 带 --policy(偏爱 full 权限)与 --samples 自动派卡;再用返回不合格单元的策略派卡;再对样本执行 --replay(带与不带 --policy);最后在无 relax 构建上试 --policy-crate
+  Then 第一次选中 m08 并记下样本;第二次在 stderr 说明越界并退回内置规则派给 m07;不带策略重放因样本含策略覆盖返回退出码 1,带与内置一致的策略重放返回退出码 0;无 relax 时 --policy-crate 退出码 2

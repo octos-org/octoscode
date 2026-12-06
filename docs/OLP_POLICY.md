@@ -10,13 +10,16 @@ OctoLoop 里有些判定是固定规则,但规则本身会随着使用变:什么
 - 回答必须在约定范围内,越界的整份不用。
 - 策略起不来、失败、超时或回答不合规时,工具改用内置规则,并在 stderr 说明原因。命令照常成功。
 
-目前接入的判定只有一个:`octoscode olp board stall`(集群是否整体静默)。
+目前接入的两个判定:
+
+- `octoscode olp board stall`:集群是否整体静默、每张卡在等谁;
+- `octoscode olp card dispatch auto`:自动派卡时在合格候选单元里挑哪一台。
 
 ## 两种给法
 
 | 给法 | 适用 | 超时 |
 |---|---|---|
-| `--policy <命令>`,或环境变量 `OLP_STALL_POLICY` | 任何可执行程序;命令行按 shell 的规则拆词,但不经过 shell | 20 秒 |
+| `--policy <命令>`,或环境变量 `OLP_STALL_POLICY` / `OLP_DISPATCH_POLICY` | 任何可执行程序;命令行按 shell 的规则拆词,但不经过 shell | 20 秒 |
 | `--policy-crate <目录>` | 策略是一个 Rust 包,由 [Relax](https://github.com/makepad/relax) 从源码直接运行 | 180 秒(首次运行要编译) |
 
 `--policy-crate` 需要带 `relax` feature 的构建:
@@ -52,6 +55,31 @@ stdout:最后一行以 `{` 开头的内容当作回答。
 - `alerts[]`:要报的卡。`number` 必须是 `cards` 里的卡且不重复;`waits_on` 只能是 `unit` 或 `outer`;
   `cause` 是 1 到 200 字的一行。
 - 单元、起始事件与时间由工具填,策略说了不算。"同一段沉默最多报三次"的限制也仍由工具执行。
+
+## `card dispatch auto` 的约定
+
+只有事件日志模式(`--log`)且目标单元写 `auto` 时生效;Markdown 板(`--board`)拒绝 `auto`。
+
+stdin(一份 JSON):
+
+| 字段 | 含义 |
+|---|---|
+| `title` | 卡的标题 |
+| `impl_by` | `--impl` 指定的实现方(未给时省略) |
+| `review` | `--review` 指定的复验方列表 |
+| `candidates[]` | 每个已登记单元按单元名排序:`unit`、`state`(`healthy`/`degraded`/`stale`/`offline`)、`dispatchable`、`kinds`(心跳里在跑的内环种类)、`permission`(心跳上报的权限档位)、`reviewers`(可用的复验 CLI)、`open_cards`(该单元当前未了结的卡数)、`missing_reviewers`(缺哪些复验方)、`eligible`(`dispatchable && missing_reviewers.is_empty() && open_cards == 0`,加 `--allow-busy` 时不限 `open_cards`) |
+
+stdout:最后一行以 `{` 开头的内容当作回答。
+
+```json
+{"unit": "m08", "reason": "优先选 full 权限单元"}
+```
+
+- `unit`:选中的单元名,必须是 `candidates` 里 `eligible == true` 的单元;也可以显式返回 `null` 表示不派(如没有合格单元或全部不满足策略条件)。缺少 `unit` 字段算格式不合规。
+- `reason`:可选,不超过 200 字的单行说明。
+- 内置规则:选按单元名排序最前的 `eligible` 单元;没有时拒绝派卡并列出各单元不可派的原因。
+- 策略失败、超时、回答不合规或选中了不合格/未知单元时,在 stderr 说明原因并退回内置规则。写入前仍在日志锁内复核健康、复验方与占用。
+- 样本与重放同 `board stall`:`--samples <文件>`(或环境变量 `OLP_DISPATCH_SAMPLES`,最多 2000 行)记录 `ts`、`facts`、`builtin`、`policy`、`policy_error`;`octoscode olp card dispatch --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]` 离线重算并比对(全同退出码 0,有不同退出码 1)。
 
 ## 一个策略包
 
@@ -163,11 +191,11 @@ octoscode olp board stall <日志目录> --policy-crate "$PWD"
 
 策略改得快,但改出来的规则最终要回到 octoscode 里随版本发布,否则每台机器各有一套。为此有两个开关:
 
-- `--samples <文件>`(或环境变量 `OLP_STALL_SAMPLES`):每次运行把事实和判定追加到样本文件,
+- `--samples <文件>`(或环境变量 `OLP_STALL_SAMPLES` / `OLP_DISPATCH_SAMPLES`):每次运行把事实和判定追加到样本文件,
   一行一份 JSON:`ts`、`facts`、`builtin`(内置规则的判定)、`policy`(策略的判定,用了策略时)、
-  `policy_error`(策略失败的原因)。没有未了结的卡时不记;与上一份只差秒数的不重复记;文件最多
-  2000 行,满了丢掉较旧的一半。
-- `octoscode olp board stall --replay <样本文件> [--policy 命令 | --policy-crate 目录]`:不读日志,
+  `policy_error`(策略失败的原因)。`board stall` 在没有未了结的卡时不记、与上一份只差秒数的不重复记;
+  文件最多 2000 行,满了丢掉较旧的一半。
+- `octoscode olp board stall --replay <样本文件>` / `octoscode olp card dispatch --replay <样本文件>` `[--policy 命令 | --policy-crate 目录]`:不读日志,
   把样本里的事实逐份重算并比较两个判定。全部一致退出码 0,有不同退出码 1 并逐条列出。
   - 带策略:**内置规则 对 这个策略**。上线一条策略前,先看它在真实样本上改变了什么。
   - 不带策略:**这个版本的内置规则 对 样本里当时的判定**(当时用了策略就是策略的,否则是内置规则的)。

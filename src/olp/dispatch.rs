@@ -12,17 +12,22 @@
 //! rule, nothing written; 2 usage; 4 the log could not be read or written;
 //! 6 the outer-duty lease is no longer valid.
 
+use std::collections::BTreeSet;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::card::is_pane;
 use super::inbox::{Partition, items};
-use super::log::{AppendError, Draft, Log};
+use super::log::{AppendError, Draft, Event, Floor, Log};
+use super::policy;
 use super::unit;
 
-const USAGE: &str = "用法: octoscode olp card dispatch <单元号> --log <日志目录> --title <标题> [选项]  (正文从 stdin)
+const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log <日志目录> --title <标题> [选项]  (正文从 stdin)
+      octoscode olp card dispatch --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]
 
   --impl AGENT        单元里由哪种内环实现
   --review A[,B…]     单元里由哪些内环对抗复验
@@ -37,12 +42,343 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号> --log <日�
   --allow-backlog     等外环裁决的卡已到上限(olp tune 的 review_backlog_max)也派
   --allow-reviewers   复验方不在单元心跳里、或没登录也派(operator 点名时)
   --stale-after 秒    心跳多久算失联,默认 180
+  --policy 命令       auto 选单元时改问外部策略(也可设 OLP_DISPATCH_POLICY);失败时退回内置规则
+  --policy-crate 目录 用 Relax 从源码跑一个 Rust 策略包(需要 --features relax)
+  --samples 文件      auto 选单元时把事实与判定记进样本(最多 2000 行;也可设 OLP_DISPATCH_SAMPLES)
+  --replay 文件       不派卡,用样本里的事实重算并比较判定(全同退出码 0,有不同退出码 1)
   --json              以 JSON 输出结果
 
-Markdown 板:把 --log 换成 --board <板>。卡写进板里,--wake 经 herdr 往窗格发一句话;署名用
+auto:只用于事件日志(--log),按候选单元的健康、复验方与占用自动挑一台(默认取字母序最前的合格单元,
+或交由外部策略挑选并校验)。
+Markdown 板:把 --log 换成 --board <板>(不支持 auto)。卡写进板里,--wake 经 herdr 往窗格发一句话;署名用
 --signature(默认 外环(hub)),--date 指定标题里的日期;不核对复验方。退出码另有 5:已写板但
 唤醒失败,原样重跑即可。
-退出码:0 成功;1 被规则拒绝,未写入;2 用法;4 日志读写失败;6 主审权已失效";
+退出码:0 成功;1 被规则拒绝(或 --replay 有差异),未写入;2 用法;4 日志或样本读写失败;6 主审权已失效";
+
+/// A samples file keeps this many lines; the older half goes when it is full.
+const MAX_SAMPLES: usize = 2000;
+
+/// Facts handed to a dispatch policy when choosing a unit for `auto`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Facts {
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    impl_by: Option<String>,
+    #[serde(default)]
+    review: Vec<String>,
+    candidates: Vec<Candidate>,
+}
+
+/// One registered unit's state at dispatch time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Candidate {
+    unit: String,
+    state: String,
+    dispatchable: bool,
+    #[serde(default)]
+    kinds: Vec<String>,
+    #[serde(default)]
+    permission: String,
+    #[serde(default)]
+    reviewers: Vec<String>,
+    open_cards: usize,
+    #[serde(default)]
+    missing_reviewers: Vec<String>,
+    eligible: bool,
+}
+
+/// What a dispatch rule or policy decides.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Decision {
+    unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// One line of a dispatch samples file: what was known and what was decided.
+#[derive(Serialize, Deserialize)]
+struct Sample {
+    ts: String,
+    facts: Facts,
+    builtin: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_error: Option<String>,
+}
+
+/// Built-in selection rule: pick the first eligible candidate sorted by unit name.
+fn builtin(facts: &Facts) -> Decision {
+    let chosen = facts
+        .candidates
+        .iter()
+        .filter(|c| c.eligible)
+        .map(|c| c.unit.as_str())
+        .min()
+        .map(str::to_string);
+    Decision {
+        unit: chosen,
+        reason: None,
+    }
+}
+
+/// Ask an external policy to choose a unit. It may only pick an eligible
+/// candidate from `facts.candidates` (or explicitly return `{"unit": null}`
+/// with an optional short single-line reason); anything else is refused and
+/// the caller falls back to [`builtin`].
+fn ask_policy(source: &policy::Source, facts: &Facts) -> Result<Decision, String> {
+    let input = serde_json::to_vec(facts).map_err(|e| e.to_string())?;
+    let line = policy::ask(source, input)?;
+    let raw: serde_json::Value =
+        serde_json::from_str(&line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
+    if !raw.as_object().is_some_and(|obj| obj.contains_key("unit")) {
+        return Err("输出缺少 unit 字段".to_string());
+    }
+    let decision: Decision =
+        serde_json::from_value(raw).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
+    if let Some(reason) = &decision.reason {
+        if reason.chars().count() > 200 || reason.contains(['\n', '\r']) {
+            return Err("reason 必须是不超过 200 字的单行".to_string());
+        }
+    }
+    if let Some(unit) = &decision.unit {
+        match facts.candidates.iter().find(|c| &c.unit == unit) {
+            None => return Err(format!("单元 {unit} 不在候选列表里")),
+            Some(c) if !c.eligible => return Err(format!("单元 {unit} 不符合派卡条件")),
+            Some(_) => {}
+        }
+    }
+    Ok(decision)
+}
+
+/// Append one sample to `path`, keeping at most `MAX_SAMPLES` lines.
+fn record_sample(path: &Path, sample: &Sample) -> Result<(), String> {
+    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
+    let line = serde_json::to_string(sample).map_err(|e| e.to_string())?;
+    if lines.len() >= MAX_SAMPLES {
+        lines.drain(..lines.len() - MAX_SAMPLES / 2);
+    }
+    lines.push(&line);
+    let body = lines.join("\n") + "\n";
+    super::proc::write_atomic(path, body.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// How two dispatch decisions on the same facts differ.
+fn differences(ours: &Decision, theirs: &Decision, names: (&str, &str)) -> Vec<String> {
+    if ours.unit == theirs.unit {
+        return Vec::new();
+    }
+    let show = |d: &Decision| match (&d.unit, d.reason.as_deref().filter(|r| !r.is_empty())) {
+        (Some(unit), Some(reason)) => format!("{unit}({reason})"),
+        (Some(unit), None) => unit.clone(),
+        (None, Some(reason)) => format!("不派({reason})"),
+        (None, None) => "不派".to_string(),
+    };
+    vec![format!(
+        "{}选 {},{}选 {}",
+        names.0,
+        show(ours),
+        names.1,
+        show(theirs)
+    )]
+}
+
+/// `--replay`: decide again on recorded dispatch samples and compare.
+fn replay(prog: &str, file: &str, source: Option<&policy::Source>, as_json: bool) -> i32 {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("{prog}: 读不了样本文件 {file}: {e}");
+            return 4;
+        }
+    };
+    let names = match source {
+        Some(_) => ("内置规则", "策略"),
+        None => ("这个版本的内置规则", "当时的判定"),
+    };
+    let (mut total, mut same) = (0usize, 0usize);
+    let mut differing = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let sample: Sample = match serde_json::from_str(line) {
+            Ok(sample) => sample,
+            Err(e) => {
+                eprintln!("{prog}: 样本文件第 {} 行不是样本: {e}", index + 1);
+                return 4;
+            }
+        };
+        total += 1;
+        let ours = builtin(&sample.facts);
+        let found = match source {
+            Some(source) => match ask_policy(source, &sample.facts) {
+                Ok(theirs) => differences(&ours, &theirs, names),
+                Err(why) => vec![format!("策略没有给出可用的判定({why})")],
+            },
+            None => {
+                let then = sample.policy.as_ref().unwrap_or(&sample.builtin);
+                differences(&ours, then, names)
+            }
+        };
+        if found.is_empty() {
+            same += 1;
+        } else {
+            differing.push((index + 1, sample.ts, found));
+        }
+    }
+    if as_json {
+        let list: Vec<_> = differing
+            .iter()
+            .map(|(line, ts, found)| json!({"line": line, "ts": ts, "differences": found}))
+            .collect();
+        println!(
+            "{}",
+            json!({"samples": total, "same": same, "differing": list})
+        );
+    } else {
+        println!(
+            "{total} 份样本:{same} 份一致,{} 份不同({} 对 {})",
+            differing.len(),
+            names.0,
+            names.1
+        );
+        for (line, ts, found) in &differing {
+            for difference in found {
+                println!("  第 {line} 行({ts}):{difference}");
+            }
+        }
+    }
+    if differing.is_empty() { 0 } else { 1 }
+}
+
+/// Build the candidate facts from registered units' health and current open cards.
+fn gather_facts(
+    args: &Args,
+    events: &[Event],
+    floor: &Floor,
+    today: chrono::NaiveDate,
+) -> Result<Facts, String> {
+    let mut scan = super::cards::scan(events);
+    let verify_author: Option<String> = if let Some(original) = args.verify_of {
+        match scan.entries.get(&original) {
+            Some(entry) => entry.unit.clone(),
+            None => match floor.gone.get(&original) {
+                Some(gone) => gone.unit.clone(),
+                None => return Err(format!("没有 #{original},无法派它的回测卡")),
+            },
+        }
+    } else {
+        None
+    };
+    let open_items = items(&mut scan, today, |_| true);
+    let mut candidates = Vec::new();
+    for record in unit::report(args.stale_after) {
+        let Some(name) = record.get("unit").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let state = record
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("stale")
+            .to_string();
+        let is_cluster = record.get("cluster").is_some_and(|c| c.is_object());
+        let cluster_role_conflict =
+            is_cluster && (args.implementer.is_some() || !args.review.is_empty());
+        let same_author = verify_author.as_deref() == Some(name);
+        let dispatchable = (args.skip_health
+            || record
+                .get("dispatchable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false))
+            && !same_author
+            && !cluster_role_conflict;
+        let kinds: Vec<String> = record
+            .get("agents")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|a| a.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let permission = record
+            .get("permission")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let reviewers: Vec<String> = unit::reviewers_of(&record)
+            .into_iter()
+            .filter(|(_, installed, logged_in)| *installed && *logged_in != Some(false))
+            .map(|(kind, _, _)| kind)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let open_cards = open_items
+            .iter()
+            .filter(|i| i.partition != Partition::Settled && i.unit.as_deref() == Some(name))
+            .count();
+        let missing = if args.skip_health || args.allow_reviewers {
+            Vec::new()
+        } else {
+            missing_reviewers(&record, &args.review)
+        };
+        let eligible = dispatchable && missing.is_empty() && (args.allow_busy || open_cards == 0);
+        candidates.push(Candidate {
+            unit: name.to_string(),
+            state,
+            dispatchable,
+            kinds,
+            permission,
+            reviewers,
+            open_cards,
+            missing_reviewers: missing,
+            eligible,
+        });
+    }
+    candidates.sort_by(|a, b| a.unit.cmp(&b.unit));
+    Ok(Facts {
+        title: args.title.clone(),
+        impl_by: args.implementer.clone(),
+        review: args.review.clone(),
+        candidates,
+    })
+}
+
+/// Explain why no unit could be picked automatically.
+fn no_eligible_summary(facts: &Facts, reason: Option<&str>) -> String {
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        return format!("没有可派的单元(策略拒绝:{reason})");
+    }
+    if facts.candidates.is_empty() {
+        return "没有已登记的单元,无法自动派卡".to_string();
+    }
+    let details: Vec<String> = facts
+        .candidates
+        .iter()
+        .map(|c| {
+            let mut why = Vec::new();
+            if !c.dispatchable {
+                why.push(unit::state_zh(&c.state).to_string());
+            }
+            if !c.missing_reviewers.is_empty() {
+                why.push(format!("缺复验方({})", c.missing_reviewers.join("、")));
+            }
+            if c.open_cards > 0 {
+                why.push(format!("正忙({} 张未了结)", c.open_cards));
+            }
+            if why.is_empty() {
+                format!("{}: 不可派", c.unit)
+            } else {
+                format!("{}: {}", c.unit, why.join(","))
+            }
+        })
+        .collect();
+    format!("没有符合条件的单元可派:{}", details.join("; "))
+}
 
 #[derive(Default)]
 struct Args {
@@ -68,11 +404,25 @@ struct Args {
     board: Option<String>,
     /// The date in a Markdown card's heading (default: today).
     date: Option<String>,
+    /// External policy for `auto` unit selection or `--replay`.
+    policy: Option<policy::Source>,
+    /// Path to record dispatch samples for `auto`.
+    samples: Option<PathBuf>,
+    /// Offline replay mode over a recorded samples file.
+    replay: Option<String>,
 }
 
 fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     let mut args = Args {
         stale_after: unit::DEFAULT_STALE,
+        policy: std::env::var("OLP_DISPATCH_POLICY")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(policy::Source::Command),
+        samples: std::env::var("OLP_DISPATCH_SAMPLES")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from),
         ..Args::default()
     };
     let mut rest = Vec::new();
@@ -134,9 +484,29 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
                     .filter(|n| *n > 0)
                     .ok_or("--stale-after 必须是正整数")?;
             }
+            "--policy" => {
+                args.policy = Some(policy::Source::Command(value()?));
+            }
+            "--policy-crate" => {
+                let dir = value()?;
+                args.policy =
+                    Some(policy::package(&dir).map_err(|why| format!("--policy-crate: {why}"))?);
+            }
+            "--samples" => {
+                args.samples = Some(PathBuf::from(value()?));
+            }
+            "--replay" => {
+                args.replay = Some(value()?);
+            }
             other if other.starts_with("--") => return Err(format!("不认识的参数: {other}")),
             other => rest.push(other.to_string()),
         }
+    }
+    if args.replay.is_some() {
+        if !rest.is_empty() || !args.log.is_empty() || args.board.is_some() {
+            return Err("--replay 不读日志也不派卡,不要再给单元号、--log 或 --board".to_string());
+        }
+        return Ok(Some(args));
     }
     match rest.as_slice() {
         [unit] => args.unit = unit.clone(),
@@ -147,6 +517,9 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         (true, None) => return Err("缺少 --log <日志目录> 或 --board <黑板文件>".to_string()),
         (false, Some(_)) => return Err("--log 与 --board 只能给一个".to_string()),
         _ => {}
+    }
+    if args.board.is_some() && args.unit == "auto" {
+        return Err("auto 只用于事件日志(--log),Markdown 板请直接指定单元号".to_string());
     }
     let single = |s: &str| !s.trim().is_empty() && !s.contains(['\n', '\r']);
     if !single(&args.title) {
@@ -457,6 +830,9 @@ pub fn run(argv: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(file) = &args.replay {
+        return replay(prog, file, args.policy.as_ref(), args.json);
+    }
     let mut body = String::new();
     if std::io::stdin().read_to_string(&mut body).is_err() || body.trim().is_empty() {
         eprintln!("{prog}: 正文为空(从 stdin 喂)");
@@ -466,7 +842,94 @@ pub fn run(argv: &[String]) -> i32 {
         return on_board(&args, &body);
     }
     let body = format!("{}\n", body.trim_end_matches(['\n', '\r']));
-    let target = &args.unit;
+    if let Err(code) = super::duty::gate(prog) {
+        return code;
+    }
+    let log = Log::at(&args.log);
+    let today = chrono::Local::now().date_naive();
+    let mut policy_reason: Option<String> = None;
+    let target = if args.unit == "auto" {
+        let events = match log.read() {
+            Ok(events) => events,
+            Err(e) => {
+                eprintln!("{prog}: {e}");
+                return 4;
+            }
+        };
+        let floor = match log.floor() {
+            Ok(floor) => floor,
+            Err(e) => {
+                eprintln!("{prog}: {e}");
+                return 4;
+            }
+        };
+        // If an explicit `--key` already dispatched a card, reuse its unit so
+        // idempotency / voided-card checks run identically without re-selecting.
+        let existing_unit = args.key.as_deref().and_then(|key| {
+            events
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && e.kind == "dispatched")
+                .and_then(|e| e.unit.clone())
+                .or_else(|| {
+                    floor
+                        .card_of_key(key)
+                        .and_then(|n| floor.gone.get(&n))
+                        .and_then(|g| g.unit.clone())
+                })
+        });
+        if let Some(unit) = existing_unit {
+            unit
+        } else {
+            let facts = match gather_facts(&args, &events, &floor, today) {
+                Ok(facts) => facts,
+                Err(why) => {
+                    eprintln!("{prog}: {why},未写入");
+                    return 1;
+                }
+            };
+            let ours = builtin(&facts);
+            let asked = args
+                .policy
+                .as_ref()
+                .map(|source| ask_policy(source, &facts));
+            if let Some(Err(why)) = &asked {
+                eprintln!("{prog}: 策略没有给出可用的判定({why}),改用内置规则");
+            }
+            if let Some(path) = &args.samples {
+                let (theirs, failed) = match &asked {
+                    Some(Ok(decision)) => (Some(decision.clone()), None),
+                    Some(Err(why)) => (None, Some(why.clone())),
+                    None => (None, None),
+                };
+                let sample = Sample {
+                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    facts: facts.clone(),
+                    builtin: ours.clone(),
+                    policy: theirs,
+                    policy_error: failed,
+                };
+                if let Err(e) = record_sample(path, &sample) {
+                    eprintln!("{prog}: 记不下样本 {}: {e}", path.display());
+                }
+            }
+            let decision = match asked {
+                Some(Ok(decision)) => decision,
+                _ => ours,
+            };
+            let Some(chosen) = decision.unit else {
+                eprintln!(
+                    "{prog}: {},未写入",
+                    no_eligible_summary(&facts, decision.reason.as_deref())
+                );
+                return 1;
+            };
+            policy_reason = decision.reason.filter(|r| !r.is_empty());
+            chosen
+        }
+    } else {
+        args.unit.clone()
+    };
+    let target = &target;
     let key = args.key.clone().unwrap_or_else(|| {
         // What is dispatched: the unit, the card, and who does what. The
         // same card with other reviewers is a different dispatch.
@@ -489,10 +952,6 @@ pub fn run(argv: &[String]) -> i32 {
         let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
         format!("dispatch:{target}:{hex}")
     });
-    if let Err(code) = super::duty::gate(prog) {
-        return code;
-    }
-    let log = Log::at(&args.log);
     let mut data = json!({
         "title": args.title,
         "body": body,
@@ -509,7 +968,6 @@ pub fn run(argv: &[String]) -> i32 {
     if let Some(parent) = args.parent {
         data["parent"] = json!({ "card": parent });
     }
-    let today = chrono::Local::now().date_naive();
     let mut reused: Option<u64> = None;
     let result = log.append_with_floor(|events, floor| {
         if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(&key)) {
@@ -651,20 +1109,24 @@ pub fn run(argv: &[String]) -> i32 {
         return 4;
     };
     if args.json {
-        println!(
-            "{}",
-            json!({
-                "number": number,
-                "unit": target,
-                "created": created,
-                "key": key,
-                "pane": args.pane,
-            })
-        );
+        let mut out = json!({
+            "number": number,
+            "unit": target,
+            "created": created,
+            "key": key,
+            "pane": args.pane,
+        });
+        if let Some(reason) = &policy_reason {
+            out["reason"] = json!(reason);
+        }
+        println!("{out}");
         return 0;
     }
     if created {
         println!("已派出 #{number} → {target}");
+        if let Some(reason) = &policy_reason {
+            println!("策略理由:{reason}");
+        }
         if let Some(pane) = &args.pane {
             println!("已进 {target} 的收件箱(窗格 {pane}),由单元值守唤醒");
         }
@@ -679,6 +1141,20 @@ pub fn run(argv: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    fn candidate(unit: &str, eligible: bool) -> Candidate {
+        Candidate {
+            unit: unit.to_string(),
+            state: if eligible { "healthy" } else { "degraded" }.to_string(),
+            dispatchable: eligible,
+            kinds: vec!["octoscode".to_string()],
+            permission: "full".to_string(),
+            reviewers: vec!["codex".to_string()],
+            open_cards: 0,
+            missing_reviewers: Vec::new(),
+            eligible,
+        }
+    }
+
     #[test]
     fn dispatch_rejects_fullwidth_parentheses_in_by() {
         for bad in ["hub（测试）", "a（b", "a）b", "a(b)"] {
@@ -687,5 +1163,153 @@ mod tests {
             let err = parse(&argv).err().expect("should reject parens in --by");
             assert!(err.contains("不含括号"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn auto_is_rejected_for_markdown_board_and_accepted_for_log() {
+        let board_argv = ["auto", "--board", "/tmp/board.md", "--title", "t"].map(str::to_string);
+        let err = parse(&board_argv).err().expect("auto must fail on --board");
+        assert!(err.contains("--log"), "{err}");
+
+        let log_argv = ["auto", "--log", "/tmp/log", "--title", "t"].map(str::to_string);
+        let parsed = parse(&log_argv).unwrap().expect("auto accepted on --log");
+        assert_eq!(parsed.unit, "auto");
+    }
+
+    #[test]
+    fn builtin_picks_first_eligible_candidate_by_unit_name() {
+        let facts = Facts {
+            title: "t".to_string(),
+            impl_by: Some("octoscode".to_string()),
+            review: vec!["codex".to_string()],
+            candidates: vec![
+                candidate("m09", true),
+                candidate("m07", false),
+                candidate("m08", true),
+            ],
+        };
+        assert_eq!(builtin(&facts).unit.as_deref(), Some("m08"));
+
+        let none_facts = Facts {
+            candidates: vec![candidate("m07", false), candidate("m08", false)],
+            ..facts
+        };
+        assert_eq!(builtin(&none_facts).unit, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ask_policy_accepts_eligible_and_rejects_invalid_or_ineligible_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = Facts {
+            title: "t".to_string(),
+            impl_by: None,
+            review: Vec::new(),
+            candidates: vec![
+                candidate("m07", true),
+                candidate("m08", true),
+                candidate("m09", false),
+            ],
+        };
+        let make_policy = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\n{body}\n")).unwrap();
+            policy::Source::Command(format!("sh {}", path.display()))
+        };
+
+        // Valid eligible override with reason.
+        let ok = make_policy("ok.sh", r#"echo '{"unit":"m08","reason":"prefer m08"}'"#);
+        let d = ask_policy(&ok, &facts).unwrap();
+        assert_eq!(d.unit.as_deref(), Some("m08"));
+        assert_eq!(d.reason.as_deref(), Some("prefer m08"));
+
+        // Explicit null decline is accepted.
+        let decline = make_policy("decline.sh", r#"echo '{"unit":null,"reason":"hold"}'"#);
+        let d = ask_policy(&decline, &facts).unwrap();
+        assert_eq!(d.unit, None);
+        assert_eq!(d.reason.as_deref(), Some("hold"));
+
+        // Missing `unit` key, unknown unit, ineligible unit, and bad reason are refused.
+        for (name, out, expected) in [
+            ("missing.sh", r#"echo '{}'"#, "缺少 unit"),
+            ("unknown.sh", r#"echo '{"unit":"m99"}'"#, "不在候选列表"),
+            (
+                "ineligible.sh",
+                r#"echo '{"unit":"m09"}'"#,
+                "不符合派卡条件",
+            ),
+            (
+                "long_reason.sh",
+                &format!(r#"echo '{{"unit":"m08","reason":"{}"}}'"#, "x".repeat(201)),
+                "200 字",
+            ),
+        ] {
+            let src = make_policy(name, out);
+            let err = ask_policy(&src, &facts).unwrap_err();
+            assert!(err.contains(expected), "{name}: {err}");
+        }
+    }
+
+    #[cfg(not(feature = "relax"))]
+    #[test]
+    fn policy_crate_is_refused_without_relax_feature() {
+        let argv = [
+            "auto",
+            "--log",
+            "/tmp/log",
+            "--title",
+            "t",
+            "--policy-crate",
+            "/tmp/pkg",
+        ]
+        .map(str::to_string);
+        let err = parse(&argv).err().expect("should refuse --policy-crate");
+        assert!(err.contains("Relax"), "{err}");
+    }
+
+    #[test]
+    fn record_sample_bounds_file_at_max_samples_and_differences_compares_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("samples.jsonl");
+        let facts = Facts {
+            title: "t".to_string(),
+            impl_by: None,
+            review: Vec::new(),
+            candidates: vec![candidate("m07", true), candidate("m08", true)],
+        };
+        let d1 = Decision {
+            unit: Some("m07".to_string()),
+            reason: None,
+        };
+        let d2 = Decision {
+            unit: Some("m07".to_string()),
+            reason: Some("same unit".to_string()),
+        };
+        let d3 = Decision {
+            unit: Some("m08".to_string()),
+            reason: Some("prefer m08".to_string()),
+        };
+        assert!(differences(&d1, &d2, ("内置规则", "策略")).is_empty());
+        let diff = differences(&d1, &d3, ("内置规则", "策略"));
+        assert_eq!(diff.len(), 1);
+        assert!(
+            diff[0].contains("m07") && diff[0].contains("m08"),
+            "{diff:?}"
+        );
+
+        let sample = Sample {
+            ts: "2026-12-07T00:00:00Z".to_string(),
+            facts,
+            builtin: d1,
+            policy: Some(d3),
+            policy_error: None,
+        };
+        record_sample(&path, &sample).unwrap();
+        let lines: Vec<_> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 1);
     }
 }
