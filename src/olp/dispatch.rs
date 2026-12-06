@@ -511,7 +511,7 @@ pub fn run(argv: &[String]) -> i32 {
     }
     let today = chrono::Local::now().date_naive();
     let mut reused: Option<u64> = None;
-    let result = log.append_with(|events| {
+    let result = log.append_with_floor(|events, floor| {
         if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(&key)) {
             // The same key is the same card, or it is a mistake.
             if first.kind != "dispatched" || first.unit.as_ref() != Some(target) {
@@ -535,7 +535,6 @@ pub fn run(argv: &[String]) -> i32 {
             return Ok(Vec::new());
         }
         // A card that is only in the archive keeps its number and its key.
-        let floor = log.floor().map_err(|e| format!("读不了日志的基线: {e}"))?;
         if let Some(archived) = floor.card_of_key(&key) {
             reused = Some(archived);
             return Ok(Vec::new());

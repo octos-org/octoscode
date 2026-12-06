@@ -159,9 +159,8 @@ fn said_before(events: &[Event], key: &str, kind: &str, card: Option<u64>) -> Re
 /// within one round of the card — after the outer loop returned the card,
 /// the same words are a new answer, not a retry of the old one.
 fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, per_round: bool) -> i32 {
-    let result = log.append_with(|events| {
+    let result = log.append_with_floor(|events, floor| {
         // Nothing more is written about a card that is only in the archive.
-        let floor = log.floor().map_err(|e| e.to_string())?;
         if floor.gone.contains_key(&n) {
             return Err(format!("#{n} 已了结并归档,不再接受写入"));
         }
@@ -379,8 +378,7 @@ pub fn run(argv: &[String]) -> i32 {
             if entries.is_empty() {
                 return refuse("批量用量为空");
             }
-            let result = log.append_with(|events| {
-                let floor = log.floor().map_err(|e| e.to_string())?;
+            let result = log.append_with_floor(|events, floor| {
                 if floor.gone.contains_key(&n) {
                     return Err(format!("#{n} 已了结并归档,不再接受写入"));
                 }

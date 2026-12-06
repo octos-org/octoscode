@@ -154,12 +154,6 @@ fn open_card(events: &[Event], n: u64) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// What compaction left of the log, inside a decision.
-fn floor(log: &Log) -> Result<super::log::Floor, Refusal> {
-    log.floor()
-        .map_err(|e| Refusal::Rule(format!("读不了日志的基线: {e}")))
-}
-
 fn finish(prog: &str, result: Result<Vec<Event>, AppendError<Refusal>>) -> Result<Vec<Event>, i32> {
     result.map_err(|e| match e {
         AppendError::Refused(Refusal::Rule(why)) => {
@@ -264,7 +258,7 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
     };
     let written = finish(
         &prog,
-        log.append_with(|events| {
+        log.append_with_floor(|events, floor| {
             if let Some(key) = &draft.key {
                 if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(key)) {
                     // The same key is the same thing said again, or it is
@@ -280,7 +274,7 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
                     )));
                 }
             }
-            if floor(&log)?.gone.contains_key(&n) {
+            if floor.gone.contains_key(&n) {
                 return Err(Refusal::Rule(format!(
                     "#{n} 已了结并归档,不再接受写入(全过程见 olp log history)"
                 )));
@@ -366,7 +360,7 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
         "pane": args.pane,
     });
     let mut reused: Option<u64> = None;
-    let result = log.append_with(|events| {
+    let result = log.append_with_floor(|events, floor| {
         if let Some(key) = &args.key {
             if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(key)) {
                 // The same key is the same card, or it is a mistake.
@@ -381,7 +375,6 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
             }
         }
         // A card that is only in the archive keeps its number and its key.
-        let floor = floor(log)?;
         if let Some(archived) = args.key.as_deref().and_then(|key| floor.card_of_key(key)) {
             reused = Some(archived);
             return Ok(Vec::new());
