@@ -300,7 +300,18 @@ pub fn instance_data_dir_for_launch(stdio_command: Option<&str>, cwd: &Path) -> 
     }
     match stdio_command.map(data_dir_from_command) {
         Some(DataDirResolution::None) => {
-            Some(default_octos_home()?.join("instances").join(cwd_hash(cwd)))
+            let instances = default_octos_home()?.join("instances");
+            let stable = instances.join(cwd_hash(cwd));
+            if stable.exists() {
+                return Some(stable);
+            }
+            // Seamless migration: if a pre-M0 DefaultHasher instance dir already
+            // exists on disk for this cwd, keep using it so existing sessions survive.
+            let legacy = instances.join(legacy_cwd_hash(cwd));
+            if legacy.exists() {
+                return Some(legacy);
+            }
+            Some(stable)
         }
         // Explicit/unresolvable override, or remote launch (no command): the
         // operator (or the remote server) owns the data layout — do not isolate.
@@ -308,11 +319,22 @@ pub fn instance_data_dir_for_launch(stdio_command: Option<&str>, cwd: &Path) -> 
     }
 }
 
-/// A stable, filesystem-safe short hash of the launch cwd. `DefaultHasher` uses
-/// fixed keys, so it is deterministic across processes and runs — the same
-/// project dir always maps to the same instance dir (session persistence),
-/// while different dirs diverge (concurrent windows).
+/// A stable, cross-toolchain SHA-256 prefix hash (16 lowercase hex chars) of the
+/// canonical launch cwd, replacing `DefaultHasher` which is not guaranteed stable
+/// across Rust standard-library releases.
 fn cwd_hash(cwd: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn legacy_cwd_hash(cwd: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -644,5 +666,26 @@ mod tests {
             solo_data_dir(Some(command)),
             Some(PathBuf::from("/tmp/xyz"))
         );
+    }
+
+    #[test]
+    fn cwd_hash_is_stable_16_hex_sha256_prefix() {
+        let p = Path::new("/tmp/octoscode-stable-cwd-hash-test");
+        let h1 = cwd_hash(p);
+        let h2 = cwd_hash(p);
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 16);
+        assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(h1, cwd_hash(Path::new("/tmp/octoscode-other-cwd")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwd_hash_distinguishes_non_utf8_unix_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let a = Path::new(OsStr::from_bytes(b"/tmp/project-\xff"));
+        let b = Path::new(OsStr::from_bytes(b"/tmp/project-\xfe"));
+        assert_ne!(cwd_hash(a), cwd_hash(b));
     }
 }

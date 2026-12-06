@@ -10,7 +10,7 @@
 mod olp_env;
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::TurnId;
+use octos_ui_protocol::ui_protocol::TurnId;
 use octoscode::client_event::ClientEvent;
 use octoscode::menu::CapabilitySet;
 use octoscode::model::{

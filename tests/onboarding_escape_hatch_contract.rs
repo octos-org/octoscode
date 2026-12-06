@@ -19,7 +19,7 @@
 mod olp_env;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use octos_core::ui_protocol::UiProtocolCapabilities;
+use octos_ui_protocol::ui_protocol::UiProtocolCapabilities;
 use octoscode::client_event::{CapabilitiesClientEvent, ClientEvent};
 use octoscode::event_loop::{KeyAction, handle_terminal_event};
 use octoscode::menu::MenuBuildResult;

@@ -80,14 +80,41 @@ fn validate_record(record: &Instance, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn verify(record: &Instance) -> Result<()> {
+pub(crate) type SharedWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub(crate) struct VerifiedSharedConnection {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) instance: Instance,
+    pub(crate) stream: SharedWsStream,
+    /// Any unexpected text frames delivered before the `server/instance.get`
+    /// probe reply; replayed into the transport receive loop so nothing is lost.
+    pub(crate) buffered_frames: Vec<String>,
+}
+
+async fn verify_and_keep(
+    record: &Instance,
+    profile_id: Option<&str>,
+    ui_features: Option<&str>,
+) -> Result<(SharedWsStream, Vec<String>)> {
     let mut request = record.endpoint.as_str().into_client_request()?;
     request.headers_mut().insert(
-        "authorization",
+        "Authorization",
         format!("Bearer {}", record.auth_token).parse()?,
     );
+    if let Some(profile_id) = profile_id.map(str::trim).filter(|p| !p.is_empty()) {
+        request
+            .headers_mut()
+            .insert("X-Profile-Id", profile_id.parse()?);
+    }
+    if let Some(features) = ui_features.map(str::trim).filter(|f| !f.is_empty()) {
+        request
+            .headers_mut()
+            .insert("X-Octos-Ui-Features", features.parse()?);
+    }
     let (mut ws, _) = connect_async(request).await?;
     ws.send(Message::Text(json!({"jsonrpc":"2.0", "id":"shared-instance-probe", "method":"server/instance.get", "params":{}}).to_string().into())).await?;
+    let mut buffered_frames = Vec::new();
     while let Some(frame) = ws.next().await {
         let frame = frame?;
         if let Message::Ping(data) = frame {
@@ -99,6 +126,7 @@ async fn verify(record: &Instance) -> Result<()> {
         };
         let value: Value = serde_json::from_str(&text)?;
         if value["id"] != "shared-instance-probe" {
+            buffered_frames.push(text.to_string());
             continue;
         }
         let identity = &value["result"];
@@ -107,10 +135,10 @@ async fn verify(record: &Instance) -> Result<()> {
             || identity["data_dir"] != json!(record.data_dir)
             || identity["protocol"] != record.protocol
         {
+            let _ = ws.close(None).await;
             return Err(eyre!("shared server identity verification failed"));
         }
-        let _ = ws.close(None).await;
-        return Ok(());
+        return Ok((ws, buffered_frames));
     }
     Err(eyre!("shared server closed before identity verification"))
 }
@@ -181,7 +209,11 @@ fn spawn(launch: &Launch, dir: &Path) -> Result<std::process::Child> {
     child.spawn().wrap_err("start shared Octos server")
 }
 
-pub(crate) async fn discover(launch: &Launch) -> Result<Instance> {
+pub(crate) async fn discover_and_connect(
+    launch: &Launch,
+    profile_id: Option<&str>,
+    ui_features: Option<&str>,
+) -> Result<VerifiedSharedConnection> {
     let cwd = launch
         .cwd
         .canonicalize()
@@ -207,11 +239,17 @@ pub(crate) async fn discover(launch: &Launch) -> Result<Instance> {
     }
     // Dropping `lock` releases startup ownership on every return path.
     if let Some(record) = read_instance(&dir)? {
-        if tokio::time::timeout(Duration::from_secs(3), verify(&record))
-            .await
-            .is_ok_and(|r| r.is_ok())
+        if let Ok(Ok((stream, buffered_frames))) = tokio::time::timeout(
+            Duration::from_secs(3),
+            verify_and_keep(&record, profile_id, ui_features),
+        )
+        .await
         {
-            return Ok(record);
+            return Ok(VerifiedSharedConnection {
+                instance: record,
+                stream,
+                buffered_frames,
+            });
         }
     }
     let owner = open_lock(&dir.join(".octos-serve.lock"))?;
@@ -239,11 +277,17 @@ pub(crate) async fn discover(launch: &Launch) -> Result<Instance> {
             }
         }
         if let Some(record) = read_instance(&dir)? {
-            if tokio::time::timeout(Duration::from_secs(2), verify(&record))
-                .await
-                .is_ok_and(|r| r.is_ok())
+            if let Ok(Ok((stream, buffered_frames))) = tokio::time::timeout(
+                Duration::from_secs(2),
+                verify_and_keep(&record, profile_id, ui_features),
+            )
+            .await
             {
-                return Ok(record);
+                return Ok(VerifiedSharedConnection {
+                    instance: record,
+                    stream,
+                    buffered_frames,
+                });
             }
         }
         if Instant::now() >= deadline {
@@ -255,6 +299,20 @@ pub(crate) async fn discover(launch: &Launch) -> Result<Instance> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[cfg(test)]
+async fn verify(record: &Instance) -> Result<()> {
+    let (mut ws, _) = verify_and_keep(record, None, None).await?;
+    let _ = ws.close(None).await;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn discover(launch: &Launch) -> Result<Instance> {
+    let mut conn = discover_and_connect(launch, None, None).await?;
+    let _ = conn.stream.close(None).await;
+    Ok(conn.instance)
 }
 
 #[cfg(test)]

@@ -17,8 +17,8 @@
 mod olp_env;
 
 use octos_core::SessionKey;
-use octos_core::app_ui::AppUiEvent;
-use octos_core::ui_protocol::{SessionOpened, UiNotification};
+use octos_ui_protocol::app_ui::AppUiEvent;
+use octos_ui_protocol::ui_protocol::{SessionOpened, UiNotification};
 
 use octoscode::menu::CapabilitySet;
 use octoscode::model::{

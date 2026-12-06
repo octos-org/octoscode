@@ -103,6 +103,43 @@ impl ComposerHistory {
         true
     }
 
+    /// Record a prompt into memory immediately and dispatch the JSONL disk
+    /// append to a dedicated background worker thread so pressing Enter never
+    /// stalls the UI thread on slow/networked filesystems.
+    pub fn record_async(&mut self, prompt: &str) -> bool {
+        self.nav_index = None;
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_ENTRY_BYTES {
+            return false;
+        }
+        if self.entries.last().map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        self.entries.push(trimmed.to_string());
+        if self.entries.len() > MAX_ENTRIES {
+            let excess = self.entries.len() - MAX_ENTRIES;
+            self.entries.drain(0..excess);
+        }
+        if let Some(path) = self.persist_path.clone() {
+            enqueue_background_history_write(path, trimmed.to_string());
+        }
+        true
+    }
+
+    /// Fuzzy-search history entries (newest first) for `Ctrl+R` reverse search.
+    pub fn fuzzy_search(&self, query: &str) -> Vec<(usize, &str, i32)> {
+        let mut matches: Vec<(usize, &str, i32)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                crate::fuzzy::fuzzy_match(query, entry).map(|m| (idx, entry.as_str(), m.score))
+            })
+            .collect();
+        matches.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+        matches
+    }
+
     /// Up: recall an older entry. `current` is the live composer text. Returns
     /// the text to install, or `None` to fall through to the caller's
     /// cursor-move / transcript-scroll behavior.
@@ -351,6 +388,23 @@ fn tighten_permissions(path: &Path) {
     {
         let _ = path;
     }
+}
+
+fn enqueue_background_history_write(path: PathBuf, line: String) {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(PathBuf, String)>> =
+        std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, String)>();
+        let _ = std::thread::Builder::new()
+            .name("octoscode-history-writer".into())
+            .spawn(move || {
+                while let Ok((p, entry)) = rx.recv() {
+                    let _ = append_entry(&p, &entry);
+                }
+            });
+        tx
+    });
+    let _ = tx.send((path, line));
 }
 
 #[cfg(test)]

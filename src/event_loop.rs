@@ -24,7 +24,7 @@ use crossterm::{
     },
 };
 use eyre::Result;
-use octos_core::app_ui::AppUiEvent;
+use octos_ui_protocol::app_ui::AppUiEvent;
 use ratatui::backend::{Backend, CrosstermBackend};
 
 use crate::{
@@ -44,12 +44,18 @@ use crate::{
 /// Poll timeout while idle. Short enough that input stays responsive; we redraw
 /// on change (see `draw_dirty`), not on this tick, so this does not cause the
 /// 40×/sec repaint that wiped selections in the old alt-screen model.
-const UI_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Active streaming / animation poll timeout (~60fps) for butter-smooth TUI motion.
+const ACTIVE_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Idle poll cadence when no turn is active (wakes immediately on keystrokes,
+/// zero redraws while idle).
+const UI_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const INITIAL_CAPABILITIES_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 const INITIAL_CAPABILITIES_HANDSHAKE_POLL: Duration = Duration::from_millis(10);
-/// Redraw cadence while a turn is active, so the spinner/status animates without
-/// a fixed-rate repaint when nothing is happening.
-const ANIMATION_INTERVAL: Duration = Duration::from_millis(120);
+/// Redraw cadence while a turn is active, so the spinner/status animates smoothly
+/// without fixed-rate repaints when idle.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
+/// Leader-key chord timeout (`Ctrl+X` followed by a letter).
+const LEADER_CHORD_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_BACKEND_EVENTS_PER_TICK: usize = 512;
 /// Cap on queued terminal input events handled per frame. High enough that a
 /// momentum-scroll burst coalesces into one repaint, low enough that a
@@ -207,6 +213,12 @@ fn restore_terminal_for_suspend(guard: &mut TerminalGuard) {
         guard.saved_visible_history_extent = None;
         guard.saved_inline_screen_size = None;
     }
+    let _ = std::io::Write::write_all(
+        &mut stdout,
+        crate::terminal_proto::CursorShape::Default
+            .decscusr_sequence()
+            .as_bytes(),
+    );
     let _ = disable_raw_mode();
     let _ = execute!(stdout, DisableBracketedPaste, DisableFocusChange, Show);
     let _ = io::Write::flush(&mut stdout);
@@ -241,6 +253,7 @@ fn self_suspend() -> Result<()> {
 fn resume_after_sigcont<B>(
     guard: &mut TerminalGuard,
     terminal: &mut InlineTerminal<B>,
+    scrollback: &mut ScrollbackTracker,
     store: &Store,
 ) -> Result<()>
 where
@@ -255,8 +268,12 @@ where
         guard.mouse_captured = true;
     }
     // Relayout the viewport against whatever geometry the emulator has NOW —
-    // the user may have resized the window while we were stopped.
+    // the user may have resized the window while we were stopped. Mark the
+    // scrollback watermark stale BEFORE overwriting `last_known_screen_size`,
+    // otherwise the next inline `draw` sees `size == last_known_screen_size`
+    // and never re-flushes the cleared screen.
     let size = terminal.size()?;
+    scrollback.mark_flushed_stale();
     if guard.mode == RenderMode::Inline {
         terminal.last_known_screen_size = size;
         // Force the next `draw` down the full-relayout path.
@@ -317,10 +334,16 @@ pub fn run(cli: Cli) -> Result<()> {
     // the prompt simply fires once the same way (implementation choice —
     // documented in the ACK).
     store.state.startup_prompt_pending = cli.prompt.clone();
+    store.state.launch_cwd = cli.cwd.clone();
+    store.state.startup_model_override =
+        cli.model.clone().map(|model| (model, cli.provider.clone()));
+    store.state.startup_continue_last = cli.continue_last && cli.session.is_none();
+    store.state.startup_fork_session = cli.fork_session;
     // Seed cross-session command history from disk (best-effort) so Up/Down
     // recall works from the first keystroke; preserved across snapshot replays
     // by `Store::apply_event`.
     store.state.composer_history = crate::history::ComposerHistory::load_from_default_path();
+    store.state.keymap = crate::keymap_config::KeymapConfig::load_default();
     // Suspend/resume resilience (OUTER_LOOP_REVIEW #10.1): Ctrl+Z delivers
     // SIGTSTP; the flag handler defers the real work to the main loop, which
     // restores the terminal, re-raises SIGTSTP under the default disposition
@@ -396,7 +419,35 @@ pub fn run(cli: Cli) -> Result<()> {
     if drain_initial_startup_events(backend.as_mut(), &mut store)? {
         dirty = true;
     }
+    if store.state.startup_continue_last {
+        let cwd = store
+            .effective_workspace_root()
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = backend.send(AppUiCommand::ListSessions(
+            octos_ui_protocol::ui_protocol::SessionListParams {
+                cwd,
+                profile_id: cli.profile_id.clone(),
+                workspace_id: None,
+                cursor: None,
+                limit: None,
+                work_mode: None,
+            },
+        ));
+    }
     let mut last_animation = Instant::now();
+    let mut was_turn_active = store.state.run_state.is_active();
+    let mut had_pending_decision = app::active_session_has_pending_decision(&store.state);
+    let mut last_window_title = String::new();
+    let mut last_cursor_shape = crate::terminal_proto::CursorShape::Default;
+    let mut diagnostics_rx: Option<
+        std::sync::mpsc::Receiver<crate::lsp_diag::WorkspaceDiagnostics>,
+    > = None;
+    let project_label = cli
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "workspace".to_string());
 
     loop {
         // SIGTSTP/SIGCONT recovery (OUTER_LOOP_REVIEW #10.1). Order matters:
@@ -406,7 +457,7 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(all(unix, not(test)))]
         if let Some(ref flags) = suspend_flags {
             if flags.take_cont() {
-                resume_after_sigcont(&mut guard, &mut terminal, &store)?;
+                resume_after_sigcont(&mut guard, &mut terminal, &mut scrollback, &store)?;
                 input_state.reset_paste_state();
                 dirty = true;
             }
@@ -417,7 +468,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     // Could not stop (e.g. SIGTSTP blocked): re-enter the TUI
                     // state so we don't sit here with a half-restored tty.
                     store.apply_event(AppUiEvent::error("suspend_failed", format!("{err:#}")));
-                    let _ = resume_after_sigcont(&mut guard, &mut terminal, &store);
+                    let _ =
+                        resume_after_sigcont(&mut guard, &mut terminal, &mut scrollback, &store);
                 }
                 // If the stop succeeded, SIGCONT already ran the flag-handler;
                 // the next loop iteration's `take_cont` drives the repaint.
@@ -464,8 +516,113 @@ pub fn run(cli: Cli) -> Result<()> {
             dirty = false;
         }
 
+        // Sync OSC 0 dynamic window title and DECSCUSR Vim cursor shape only on transitions.
+        {
+            use std::io::Write as _;
+            let mut out = io::stdout();
+            let title_seq = crate::terminal_proto::osc_window_title(&project_label, turn_active);
+            if title_seq != last_window_title {
+                let _ = out.write_all(title_seq.as_bytes());
+                let _ = out.flush();
+                last_window_title = title_seq;
+            }
+            let desired_shape = if store.state.vim_mode {
+                match store.state.composer_mode {
+                    crate::model::ComposerMode::Normal => {
+                        crate::terminal_proto::CursorShape::SteadyBlock
+                    }
+                    crate::model::ComposerMode::Insert => {
+                        crate::terminal_proto::CursorShape::SteadyBar
+                    }
+                }
+            } else {
+                crate::terminal_proto::CursorShape::Default
+            };
+            if desired_shape != last_cursor_shape {
+                let _ = out.write_all(desired_shape.decscusr_sequence().as_bytes());
+                let _ = out.flush();
+                last_cursor_shape = desired_shape;
+            }
+            // Emit OSC 9/777 desktop notification when unfocused and a turn finishes or needs input.
+            let has_pending_decision = app::active_session_has_pending_decision(&store.state);
+            let use_osc9 = std::env::var("TERM_PROGRAM")
+                .map(|v| v.eq_ignore_ascii_case("iTerm.app") || v.eq_ignore_ascii_case("WezTerm"))
+                .unwrap_or(false);
+            if !store.state.terminal_focused {
+                if was_turn_active && !turn_active {
+                    let seq = crate::terminal_proto::osc_desktop_notification(
+                        "octoscode",
+                        "Turn complete",
+                        use_osc9,
+                    );
+                    let _ = out.write_all(seq.as_bytes());
+                    let _ = out.flush();
+                } else if !had_pending_decision && has_pending_decision {
+                    let seq = crate::terminal_proto::osc_desktop_notification(
+                        "octoscode",
+                        "Input required",
+                        use_osc9,
+                    );
+                    let _ = out.write_all(seq.as_bytes());
+                    let _ = out.flush();
+                }
+            }
+            was_turn_active = turn_active;
+            had_pending_decision = has_pending_decision;
+        }
+
+        // Non-blocking background workspace diagnostics scanner (`/diagnostics`).
+        if store.state.pending_diagnostics_scan {
+            store.state.pending_diagnostics_scan = false;
+            if let Some(cwd) = store.effective_workspace_root() {
+                diagnostics_rx = Some(crate::lsp_diag::spawn_diagnostics_scan(cwd));
+            }
+        }
+        if let Some(ref rx) = diagnostics_rx
+            && let Ok(diag) = rx.try_recv()
+        {
+            store.state.status = if let Some(ref err) = diag.scan_error {
+                format!("Diagnostics ({}) failed: {err}", diag.tool)
+            } else {
+                format!(
+                    "Diagnostics ({}): {} errors, {} warnings",
+                    diag.tool, diag.errors, diag.warnings
+                )
+            };
+            store.state.workspace_diagnostics = Some(diag);
+            diagnostics_rx = None;
+            dirty = true;
+        }
+
+        // Clean external `$EDITOR` handoff (`Ctrl+X e` or Command Palette).
+        if store.state.pending_external_editor {
+            store.state.pending_external_editor = false;
+            run_external_editor_with_terminal(
+                &mut terminal,
+                &mut guard,
+                &mut store,
+                &mut scrollback,
+            )?;
+            input_state.reset_paste_state();
+            dirty = true;
+            continue;
+        }
+        // Clean external `$EDITOR` handoff for file-backed artifacts (`/artifact` -> `e`).
+        if let Some(artifact_path) = store.state.artifact_picker.pending_open_in_editor.take() {
+            run_editor_on_path_with_terminal(
+                &mut terminal,
+                &mut guard,
+                &mut store,
+                &mut scrollback,
+                &artifact_path,
+            )?;
+            input_state.reset_paste_state();
+            dirty = true;
+            continue;
+        }
+
         let poll = if turn_active {
-            ANIMATION_INTERVAL.min(UI_EVENT_POLL_INTERVAL)
+            ACTIVE_EVENT_POLL_INTERVAL
         } else {
             UI_EVENT_POLL_INTERVAL
         };
@@ -476,9 +633,35 @@ pub fn run(cli: Cli) -> Result<()> {
             // pager scrolling feel laggy. One frame per batch, with a cap so
             // a pathological event stream can never starve rendering.
             let mut quit = false;
+            let mut any_relevant_event = false;
             for _ in 0..MAX_INPUT_EVENTS_PER_TICK {
                 let raw_event = event::read()?;
                 let next_event_waiting = event::poll(Duration::from_millis(0))?;
+                // Pure no-op mouse motion/release and key-release events do not
+                // mutate state or require a redraw. Focus events DO mutate
+                // paste burst state and MUST still flow into the handler even
+                // though they do not require repainting the screen.
+                if matches!(
+                    &raw_event,
+                    Event::Key(k) if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                ) || matches!(
+                    &raw_event,
+                    Event::Mouse(m)
+                        if !matches!(
+                            m.kind,
+                            MouseEventKind::ScrollUp
+                                | MouseEventKind::ScrollDown
+                                | MouseEventKind::Down(MouseButton::Left)
+                        )
+                ) {
+                    if !next_event_waiting {
+                        break;
+                    }
+                    continue;
+                }
+                if terminal_event_needs_redraw(&raw_event) {
+                    any_relevant_event = true;
+                }
                 let is_resize = matches!(raw_event, Event::Resize(_, _));
                 match handle_terminal_event_with_input_state(
                     &mut store,
@@ -517,7 +700,9 @@ pub fn run(cli: Cli) -> Result<()> {
                     break;
                 }
             }
-            dirty = true;
+            if any_relevant_event {
+                dirty = true;
+            }
             if quit {
                 break;
             }
@@ -594,7 +779,11 @@ fn draw<B>(
 where
     B: Backend + io::Write,
 {
+    #[cfg(test)]
     let palette = Palette::for_theme(store.state.theme);
+    #[cfg(not(test))]
+    let palette =
+        Palette::for_theme(store.state.theme).adapted_for(crate::theme::ColorDepth::detect());
 
     if app::wants_fullscreen_overlay(&store.state)
         || store.state.scroll_mode == crate::cli::ScrollMode::Sticky
@@ -607,17 +796,20 @@ where
         store.state.last_terminal_height = size.height;
         let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         let resized = size != terminal.last_known_screen_size || terminal.viewport_area != area;
-        if resized {
-            terminal.set_viewport_area(area);
-            terminal.clear_visible_screen()?;
-            terminal.invalidate_viewport();
-            terminal.last_known_screen_size = size;
-        }
-        terminal.draw(|frame| {
-            // `render_inline_overlay` is generic over `FrameLike`, so it renders
-            // the legacy full-screen layout straight into the inline `Frame`'s
-            // buffer (no `ratatui::Terminal` needed for the overlay path).
-            app::render_inline_overlay(frame, &store.state, palette);
+        synchronized_terminal_update(terminal, |terminal| {
+            if resized {
+                terminal.set_viewport_area(area);
+                terminal.clear_visible_screen()?;
+                terminal.invalidate_viewport();
+                terminal.last_known_screen_size = size;
+            }
+            terminal.draw(|frame| {
+                // `render_inline_overlay` is generic over `FrameLike`, so it renders
+                // the legacy full-screen layout straight into the inline `Frame`'s
+                // buffer (no `ratatui::Terminal` needed for the overlay path).
+                app::render_inline_overlay(frame, &store.state, palette);
+            })?;
+            Ok(())
         })?;
         return Ok(());
     }
@@ -796,6 +988,10 @@ where
 /// swallowed: the copy is best-effort UX, never load-bearing, and the status
 /// line already reflected the attempt.
 fn flush_pending_clipboard(store: &mut Store) -> bool {
+    #[cfg(not(test))]
+    if let Some(text) = store.state.pending_clipboard.as_deref() {
+        let _ = crate::clipboard::try_write_native_clipboard(text);
+    }
     flush_pending_clipboard_to(store, &mut io::stdout())
 }
 
@@ -948,6 +1144,146 @@ struct LocalShellHandoffOutcome {
 /// restore the inline TUI afterwards. The handoff stays on the normal screen:
 /// child output remains in native scrollback after return instead of flashing
 /// briefly in an alternate screen and disappearing.
+/// Cleanly suspend TUI modes, launch `$VISUAL`/`$EDITOR` on the current
+/// composer draft, and restore raw/paste/focus/Kitty modes afterwards.
+fn run_external_editor_with_terminal<B>(
+    terminal: &mut InlineTerminal<B>,
+    guard: &mut TerminalGuard,
+    store: &mut Store,
+    scrollback: &mut ScrollbackTracker,
+) -> Result<()>
+where
+    B: Backend + io::Write,
+{
+    let prior_mode = guard.mode;
+    let mouse_was_captured = guard.mouse_captured;
+    guard.sync_mouse_capture(terminal, false)?;
+    guard.leave_alt_screen(terminal)?;
+    terminal.clear()?;
+
+    #[cfg(not(test))]
+    {
+        release_keyboard_enhancement(terminal.backend_mut());
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            DisableBracketedPaste,
+            DisableFocusChange,
+            Show
+        );
+    }
+
+    let edit_result = crate::composer::edit_in_external_editor(&store.state.composer);
+
+    #[cfg(not(test))]
+    {
+        let _ = enable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange
+        );
+        let _ = resume_keyboard_enhancement(terminal.backend_mut());
+    }
+
+    if prior_mode == RenderMode::AltScreen {
+        let _ = guard.enter_alt_screen(terminal);
+    }
+    if mouse_was_captured {
+        let _ = guard.sync_mouse_capture(terminal, true);
+    }
+    scrollback.mark_flushed_stale();
+    terminal.invalidate_viewport();
+    let _ = terminal.clear();
+
+    match edit_result {
+        Ok(Some(updated)) => {
+            store.state.replace_composer_from_external_editor(updated);
+            store.state.status = "Updated composer draft from external editor".into();
+        }
+        Ok(None) => {
+            store.state.status = "External editor closed without changes".into();
+        }
+        Err(err) => {
+            store.state.status = format!("External editor failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+fn run_editor_on_path_with_terminal<B>(
+    terminal: &mut InlineTerminal<B>,
+    guard: &mut TerminalGuard,
+    store: &mut Store,
+    scrollback: &mut ScrollbackTracker,
+    path: &std::path::Path,
+) -> Result<()>
+where
+    B: Backend + io::Write,
+{
+    let prior_mode = guard.mode;
+    let mouse_was_captured = guard.mouse_captured;
+    guard.sync_mouse_capture(terminal, false)?;
+    guard.leave_alt_screen(terminal)?;
+    terminal.clear()?;
+
+    #[cfg(not(test))]
+    {
+        release_keyboard_enhancement(terminal.backend_mut());
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            DisableBracketedPaste,
+            DisableFocusChange,
+            Show
+        );
+    }
+
+    let editor = crate::composer::resolve_external_editor();
+    let tokens = crate::profiles::command_tokens(&editor);
+    let open_result = if let Some((program, extra_args)) = tokens.split_first() {
+        std::process::Command::new(program)
+            .args(extra_args)
+            .arg(path)
+            .status()
+            .map_err(|err| format!("failed to launch `{editor}`: {err}"))
+    } else {
+        Err("external editor command is empty".into())
+    };
+
+    #[cfg(not(test))]
+    {
+        let _ = enable_raw_mode();
+        let _ = execute!(
+            terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange
+        );
+        let _ = resume_keyboard_enhancement(terminal.backend_mut());
+    }
+
+    if prior_mode == RenderMode::AltScreen {
+        let _ = guard.enter_alt_screen(terminal);
+    }
+    if mouse_was_captured {
+        let _ = guard.sync_mouse_capture(terminal, true);
+    }
+    scrollback.mark_flushed_stale();
+    terminal.invalidate_viewport();
+    let _ = terminal.clear();
+
+    let reloaded = store.state.artifact_picker.reload_edited_path(path);
+    store.state.status = match open_result {
+        Ok(status) if status.success() && reloaded => {
+            format!("Reloaded edited artifact {}", path.display())
+        }
+        Ok(status) if status.success() => format!("Closed editor for {}", path.display()),
+        Ok(status) => format!("Editor exited with {status} for {}", path.display()),
+        Err(err) => format!("Artifact editor failed: {err}"),
+    };
+    Ok(())
+}
+
 fn run_local_shell_with_terminal<B>(
     terminal: &mut InlineTerminal<B>,
     guard: &mut TerminalGuard,
@@ -1287,7 +1623,15 @@ pub fn handle_terminal_event(store: &mut Store, event: Event) -> KeyAction {
         Event::Key(key) => handle_key(store, key),
         Event::Paste(text) => handle_paste(store, &text),
         Event::Mouse(mouse) => handle_mouse(store, mouse),
-        Event::FocusGained | Event::FocusLost | Event::Resize(_, _) => KeyAction::Continue,
+        Event::FocusGained => {
+            store.state.terminal_focused = true;
+            KeyAction::Continue
+        }
+        Event::FocusLost => {
+            store.state.terminal_focused = false;
+            KeyAction::Continue
+        }
+        Event::Resize(_, _) => KeyAction::Continue,
     }
 }
 
@@ -1383,6 +1727,8 @@ fn modal_owns_keyboard(store: &Store) -> bool {
         || store.state.turn_state_detail.active
         || store.state.diff_preview.overlay_active()
         || store.state.question_detail.active
+        || store.state.swarm_cockpit.active
+        || store.state.artifact_picker.active
 }
 
 fn question_header_available(store: &Store) -> bool {
@@ -1396,8 +1742,22 @@ fn question_header_available(store: &Store) -> bool {
         && !app::agent_view_active(&store.state)
 }
 
+fn terminal_event_needs_redraw(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat),
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::Down(MouseButton::Left)
+        ),
+        Event::Paste(_) | Event::Resize(_, _) => true,
+        Event::FocusGained | Event::FocusLost => false,
+    }
+}
+
 pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
-    if key.kind != KeyEventKind::Press {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return KeyAction::Continue;
     }
 
@@ -1482,6 +1842,70 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         return handle_agent_peek_key(store, key);
     }
 
+    // Active leader-key chord (`Ctrl+X <letter>`): resolve if still within timeout.
+    if let Some(armed_at) = store.state.leader_pending_since.take() {
+        if armed_at.elapsed() <= LEADER_CHORD_TIMEOUT {
+            if key.code == KeyCode::Esc {
+                store.state.status = "Leader chord cancelled".into();
+                return KeyAction::Continue;
+            }
+            if let Some(action) = store.state.keymap.resolve_leader(&key) {
+                return dispatch_bound_action(store, action);
+            }
+            if let KeyCode::Char(ch) = key.code {
+                match ch.to_ascii_lowercase() {
+                    'z' => {
+                        if !store.state.undo_composer() {
+                            store.state.status = "Nothing to undo".into();
+                        }
+                        return KeyAction::Continue;
+                    }
+                    'v' => {
+                        if !store.state.yank_composer_kill_ring() {
+                            store.state.status = "Kill ring is empty".into();
+                        }
+                        return KeyAction::Continue;
+                    }
+                    'd' => {
+                        store.open_artifact_picker();
+                        return KeyAction::Continue;
+                    }
+                    'c' => {
+                        store.state.plan_hud_collapsed = !store.state.plan_hud_collapsed;
+                        store.state.status = if store.state.plan_hud_collapsed {
+                            "Plan checklist HUD collapsed".into()
+                        } else {
+                            "Plan checklist HUD expanded".into()
+                        };
+                        return KeyAction::Continue;
+                    }
+                    _ => {}
+                }
+            }
+            store.state.status = "Unknown leader chord".into();
+            return KeyAction::Continue;
+        }
+    }
+
+    // Inline searches yield immediately whenever a decision/detail modal owns
+    // the keyboard so incoming approvals or AskUserQuestion dialogs always win.
+    if !modal_owns_keyboard(store) {
+        if store.state.history_search.active {
+            return handle_history_search_key(store, key);
+        }
+        if store.state.transcript_search.active {
+            return handle_transcript_search_key(store, key);
+        }
+        // User-customized `[bindings]` overrides from `keymap.toml` take priority
+        // before built-in shortcuts and readline handlers.
+        if !store.state.menu_stack.is_active()
+            && store.state.file_picker.is_none()
+            && let Some(action) = store.state.keymap.resolve_custom_direct(&key)
+        {
+            return dispatch_bound_action(store, action);
+        }
+    }
+
     if is_control_char(&key, 'u') {
         // Swallowed (not cleared) while a modal owns the keyboard: clearing
         // staged messages / the hidden draft under a dialog is invisible data
@@ -1538,9 +1962,17 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
     // (Ctrl+P — Ctrl+G collides with browser bindings, Ctrl+E is the composer's
     // cursor-to-end-of-line, and Alt/Option+E is a dead accent key on macOS
     // unless "Option as Meta" is enabled. Ctrl+P is free and works everywhere.)
-    if is_control_char(&key, 'p') && app::active_session_has_goal(&store.state) {
-        store.state.toggle_goal_objective_fold();
-        return KeyAction::Continue;
+    if is_control_char(&key, 'p') {
+        if app::active_session_has_goal(&store.state) {
+            store.state.toggle_goal_objective_fold();
+            return KeyAction::Continue;
+        }
+        if !modal_owns_keyboard(store) && store.state.file_picker.is_none() {
+            store.open_menu(crate::menu::MenuId::from(
+                crate::menu::registry::MENU_COMMAND_PALETTE,
+            ));
+            return KeyAction::Continue;
+        }
     }
 
     // Modified-key composer edits are gated on no modal owning the keyboard:
@@ -1566,11 +1998,37 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
 
     if is_alt_char(&key, 'a') || is_ctrl_char(&key, 'r') {
         // Recovery key: re-open a hidden pending modal so an accidental Esc never
-        // wedges the turn (DO-NOT-SHIP #1). Precedence is deterministic — a hidden
-        // question is re-shown FIRST, since a pending AskUserQuestion blocks the
-        // turn at the same boundary as an approval but is answered through a
-        // distinct picker; an approval is only re-shown if there is no hidden
-        // question to recover.
+        // wedges the turn (DO-NOT-SHIP #1). When no hidden modal exists and Ctrl+R
+        // was pressed in the composer, open fuzzy reverse-history search!
+        let has_hidden_question = store
+            .state
+            .user_question
+            .as_ref()
+            .is_some_and(|picker| !picker.visible);
+        let has_hidden_approval = store
+            .state
+            .approval
+            .as_ref()
+            .is_some_and(|approval| !approval.visible);
+        if has_hidden_question || has_hidden_approval || is_alt_char(&key, 'a') {
+            if !store.show_pending_user_question() {
+                store.show_pending_approval();
+            }
+            return KeyAction::Continue;
+        }
+        if !modal_owns_keyboard(store)
+            && !store.state.menu_stack.is_active()
+            && store.state.focus == FocusPane::Composer
+        {
+            if store.state.vim_mode
+                && store.state.composer_mode == crate::model::ComposerMode::Normal
+            {
+                store.state.redo_composer();
+            } else {
+                store.open_history_search();
+            }
+            return KeyAction::Continue;
+        }
         if !store.show_pending_user_question() {
             store.show_pending_approval();
         }
@@ -1639,9 +2097,16 @@ pub(crate) fn handle_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         && store.state.focus == FocusPane::Composer
         && !store.state.transcript_pager_active
     {
-        return store
-            .send_pending_now_command()
-            .map_or(KeyAction::Continue, KeyAction::send);
+        if let Some(command) = store.send_pending_now_command() {
+            return KeyAction::send(command);
+        }
+        if !modal_owns_keyboard(store) && !store.state.menu_stack.is_active() {
+            store.state.leader_pending_since = Some(Instant::now());
+            store.state.status =
+                "Leader (Ctrl+X): e=editor · y=copy code · p=palette · f=find · r=history · z=undo"
+                    .into();
+        }
+        return KeyAction::Continue;
     }
 
     // ONE key, cycling. `select_next_hunk` wraps ((current + 1) % len), so a
@@ -1824,6 +2289,21 @@ fn handle_paste(store: &mut Store, text: &str) -> KeyAction {
     // paste with a visible status beats silently editing the hidden composer.
     if modal_owns_keyboard(store) {
         store.state.status = t!("status.paste_ignored_dialog_open").into_owned();
+        return KeyAction::Continue;
+    }
+
+    // (b2) Active inline history or transcript search owns paste input so
+    // pasted queries refine the search instead of leaking into the composer.
+    if store.state.history_search.active {
+        let single_line = text.replace(['\n', '\r'], " ");
+        store.state.history_search.query.push_str(&single_line);
+        store.refresh_history_search_matches();
+        return KeyAction::Continue;
+    }
+    if store.state.transcript_search.active {
+        let single_line = text.replace(['\n', '\r'], " ");
+        store.state.transcript_search.query.push_str(&single_line);
+        store.update_transcript_search_matches();
         return KeyAction::Continue;
     }
 
@@ -2038,10 +2518,6 @@ fn handle_agent_peek_key(store: &mut Store, key: KeyEvent) -> KeyAction {
 }
 
 fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
-    if store.state.activity_navigator.active {
-        return handle_activity_navigator_key(store, key);
-    }
-
     if store
         .state
         .approval
@@ -2058,6 +2534,18 @@ fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         .is_some_and(|picker| picker.visible)
     {
         return handle_user_question_key(store, key);
+    }
+
+    if store.state.swarm_cockpit.active {
+        return handle_swarm_cockpit_key(store, key);
+    }
+
+    if store.state.artifact_picker.active {
+        return handle_artifact_picker_key(store, key);
+    }
+
+    if store.state.activity_navigator.active {
+        return handle_activity_navigator_key(store, key);
     }
 
     if store.state.task_output.active {
@@ -2128,9 +2616,13 @@ fn handle_plain_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         KeyCode::BackTab
             if store.state.focus == FocusPane::Composer && !store.state.transcript_pager_active =>
         {
-            store.state.select_prev_chat_view();
-            if let Some(command) = store.agent_view_output_fetch_command() {
-                return KeyAction::send(command);
+            if !store.state.active_session_agents().is_empty() {
+                store.state.select_prev_chat_view();
+                if let Some(command) = store.agent_view_output_fetch_command() {
+                    return KeyAction::send(command);
+                }
+            } else {
+                store.cycle_coding_mode();
             }
         }
         // Esc clears a stale peek selection (an `Agent(id)` whose agent has
@@ -2490,6 +2982,22 @@ fn handle_composer_modified_key(store: &mut Store, key: KeyEvent) -> bool {
                 store.state.delete_composer_prev_word();
                 return true;
             }
+            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                store.state.redo_composer();
+                return true;
+            }
+            KeyCode::Char('Z') => {
+                store.state.redo_composer();
+                return true;
+            }
+            KeyCode::Char('z') => {
+                store.state.undo_composer();
+                return true;
+            }
+            KeyCode::Char('Y') => {
+                store.state.yank_composer_kill_ring();
+                return true;
+            }
             _ => {}
         }
     }
@@ -2534,6 +3042,10 @@ fn handle_composer_modified_key(store: &mut Store, key: KeyEvent) -> bool {
             }
             KeyCode::Char('k') => {
                 store.state.kill_composer_to_line_end();
+                return true;
+            }
+            KeyCode::Char('_') => {
+                store.state.undo_composer();
                 return true;
             }
             _ => {}
@@ -2634,6 +3146,9 @@ fn handle_composer_vim_key(store: &mut Store, key: &KeyEvent) -> Option<KeyActio
         'G' => store.state.move_composer_cursor_buffer_end(),
         // Edits.
         'x' => store.state.delete_composer_next_char(),
+        'u' => {
+            store.state.undo_composer();
+        }
         // Operator/jump prefixes — wait for the second key.
         'g' | 'd' | 'c' => store.state.composer_vim_pending = Some(c),
         // Enter Insert mode (positioning variants).
@@ -2919,6 +3434,19 @@ fn menu_composer_edit_active(store: &Store) -> bool {
         // holds real prompt text (plus the `@` trigger), but every keystroke
         // belongs to the picker's search filter until it closes.
         && !file_picker_menu_active(store)
+        // The Command Palette (`Ctrl+P` / `Ctrl+X p`) always owns typing, Esc,
+        // and Enter so opening it with an existing draft filters actions instead
+        // of editing or clearing the user's draft.
+        && !command_palette_menu_active(store)
+}
+
+/// True while the fuzzy Command Palette is the active menu frame.
+fn command_palette_menu_active(store: &Store) -> bool {
+    store
+        .state
+        .menu_stack
+        .active()
+        .is_some_and(|frame| frame.id.as_str() == crate::menu::registry::MENU_COMMAND_PALETTE)
 }
 
 /// True while the `@` composer file picker (#363) is the active menu frame.
@@ -3247,6 +3775,477 @@ fn clamp_diff_overlay_scroll(store: &mut Store) {
 /// diff-specific keys (hunk nav / stage / view toggle) and adds the same
 /// scroll keys the other full-screen detail panes have, so a long diff is
 /// actually readable end-to-end.
+fn dispatch_bound_action(
+    store: &mut Store,
+    action: crate::keymap_config::BoundAction,
+) -> KeyAction {
+    use crate::keymap_config::BoundAction;
+    match action {
+        BoundAction::CommandPalette => {
+            store.open_menu(crate::menu::MenuId::from(
+                crate::menu::registry::MENU_COMMAND_PALETTE,
+            ));
+        }
+        BoundAction::ReverseHistorySearch => {
+            store.open_history_search();
+        }
+        BoundAction::TranscriptSearch => {
+            store.open_transcript_search();
+        }
+        BoundAction::OpenExternalEditor => {
+            store.state.pending_external_editor = true;
+            store.state.status = "Opening composer in external editor…".into();
+        }
+        BoundAction::CopyLastCodeBlock => {
+            store.copy_last_code_block();
+        }
+        BoundAction::SwarmCockpit => {
+            store.open_swarm_cockpit();
+        }
+        BoundAction::ToggleWorkMode => {
+            store.cycle_coding_mode();
+        }
+        BoundAction::ComposerUndo => {
+            store.state.undo_composer();
+        }
+        BoundAction::ComposerRedo => {
+            store.state.redo_composer();
+        }
+        BoundAction::LeaderPrefix => {
+            store.state.leader_pending_since = Some(Instant::now());
+        }
+    }
+    KeyAction::Continue
+}
+
+fn handle_history_search_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Esc => store.cancel_history_search(),
+        KeyCode::Enter => store.accept_history_search(),
+        KeyCode::Down => store.state.history_search.select_next(),
+        KeyCode::Up => store.state.history_search.select_prev(),
+        KeyCode::Backspace => {
+            store.state.history_search.query.pop();
+            store.refresh_history_search_matches();
+        }
+        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            store.state.history_search.select_next();
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            store.state.history_search.query.push(ch);
+            store.refresh_history_search_matches();
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
+fn handle_transcript_search_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Esc => store.state.transcript_search.close(),
+        KeyCode::Enter | KeyCode::Down => store.state.transcript_search.select_next(),
+        KeyCode::Up => store.state.transcript_search.select_prev(),
+        KeyCode::Backspace => {
+            store.state.transcript_search.query.pop();
+            store.update_transcript_search_matches();
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            store.state.transcript_search.query.push(ch);
+            store.update_transcript_search_matches();
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
+fn handle_swarm_cockpit_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    use crate::swarm_cockpit::{
+        SwarmBoardMessage, SwarmCockpitTab, WorktreeLandingAction, collect_swarm_workers,
+        execute_worktree_action, inspect_worktree_diff_stat,
+    };
+
+    if store.state.swarm_cockpit.steering {
+        match key.code {
+            KeyCode::Esc => {
+                store.state.swarm_cockpit.steering = false;
+                store.state.swarm_cockpit.steer_input.clear();
+                store.state.status = "Steer input cancelled".into();
+            }
+            KeyCode::Backspace => {
+                store.state.swarm_cockpit.steer_input.pop();
+            }
+            KeyCode::Enter => {
+                let text = store.state.swarm_cockpit.steer_input.trim().to_string();
+                if text.is_empty() {
+                    store.state.swarm_cockpit.steering = false;
+                    return KeyAction::Continue;
+                }
+                if store.state.readonly {
+                    store.state.status =
+                        "Read-only mode: steering is disabled (input preserved).".into();
+                    return KeyAction::Continue;
+                }
+                let workers = collect_swarm_workers(&store.state);
+                let selected = workers.get(
+                    store
+                        .state
+                        .swarm_cockpit
+                        .selected_worker
+                        .min(workers.len().saturating_sub(1)),
+                );
+                let active_sid = store.active_session().map(|s| s.id.clone());
+                if store.state.swarm_cockpit.tab == SwarmCockpitTab::Board {
+                    if let Some(sid) = active_sid {
+                        store.state.swarm_cockpit.steering = false;
+                        store.state.swarm_cockpit.steer_input.clear();
+                        store
+                            .state
+                            .swarm_cockpit
+                            .push_board_message(SwarmBoardMessage {
+                                sender: "operator".into(),
+                                recipient: "all".into(),
+                                body: text.clone(),
+                                kind: "broadcast".into(),
+                            });
+                        store.state.status = "Broadcasting message to workspace team…".into();
+                        return KeyAction::send(AppUiCommand::WorkspaceTeam(
+                            crate::workspace_team::Command::Message {
+                                session_id: sid,
+                                agent_id: None,
+                                broadcast: true,
+                                message: text,
+                                occurrence_id: crate::workspace_team::occurrence(),
+                            },
+                        ));
+                    }
+                    store.state.status = "No active session to broadcast to.".into();
+                } else if let Some(worker) = selected {
+                    let expected_turn_id = store
+                        .state
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == worker.session_id)
+                        .and_then(|s| s.live_reply.as_ref().map(|r| r.turn_id.clone()));
+                    let cmd = if worker.is_live {
+                        AppUiCommand::TurnSteer(crate::model::TurnSteerParams {
+                            session_id: worker.session_id.clone(),
+                            expected_turn_id,
+                            input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
+                                text: text.clone(),
+                            }],
+                        })
+                    } else {
+                        AppUiCommand::SubmitPrompt(
+                            octos_ui_protocol::ui_protocol::TurnStartParams {
+                                origin: None,
+                                tool_context: None,
+                                session_id: worker.session_id.clone(),
+                                turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+                                input: vec![octos_ui_protocol::ui_protocol::InputItem::Text {
+                                    text: text.clone(),
+                                }],
+                                media: Vec::new(),
+                                topic: None,
+                                rewrite_for: None,
+                                reasoning_effort: None,
+                                live_video: false,
+                            },
+                        )
+                    };
+                    store.state.swarm_cockpit.steering = false;
+                    store.state.swarm_cockpit.steer_input.clear();
+                    store
+                        .state
+                        .swarm_cockpit
+                        .push_board_message(SwarmBoardMessage {
+                            sender: "operator".into(),
+                            recipient: worker.label.clone(),
+                            body: text,
+                            kind: if worker.is_live { "steer" } else { "prompt" }.into(),
+                        });
+                    store.state.status = format!("Steering worker `{}`…", worker.label);
+                    return KeyAction::send(cmd);
+                } else {
+                    store.state.status = "No worker selected to steer (input preserved).".into();
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                store.state.swarm_cockpit.steer_input.push(ch);
+            }
+            _ => {}
+        }
+        return KeyAction::Continue;
+    }
+
+    if let Some(pending) = store.state.swarm_cockpit.pending_worktree_action.clone() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                store.state.swarm_cockpit.pending_worktree_action = None;
+                if let Some(root) = store.effective_workspace_root() {
+                    match execute_worktree_action(&root, &pending) {
+                        Ok(msg) => {
+                            store.state.status = msg;
+                            let refreshed = crate::swarm_cockpit::discover_peer_worktrees(
+                                Some(&root),
+                                &store.state.peer_session_meta,
+                            );
+                            store.state.swarm_cockpit.worktrees = refreshed;
+                            if store.state.swarm_cockpit.selected_worktree
+                                >= store.state.swarm_cockpit.worktrees.len()
+                            {
+                                store.state.swarm_cockpit.selected_worktree = 0;
+                            }
+                        }
+                        Err(err) => {
+                            store.state.status = format!("Worktree action failed: {err}");
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                store.state.swarm_cockpit.pending_worktree_action = None;
+                store.state.status = "Worktree action cancelled".into();
+            }
+            _ => {}
+        }
+        return KeyAction::Continue;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            store.state.swarm_cockpit.close();
+            store.state.status = "Swarm Cockpit closed".into();
+        }
+        KeyCode::Tab => {
+            store.state.swarm_cockpit.tab = store.state.swarm_cockpit.tab.next();
+        }
+        KeyCode::BackTab => {
+            store.state.swarm_cockpit.tab = store.state.swarm_cockpit.tab.prev();
+        }
+        KeyCode::Char('1') => store.state.swarm_cockpit.tab = SwarmCockpitTab::Workers,
+        KeyCode::Char('2') => store.state.swarm_cockpit.tab = SwarmCockpitTab::Board,
+        KeyCode::Char('3') => store.state.swarm_cockpit.tab = SwarmCockpitTab::Worktrees,
+        KeyCode::Char('s') => {
+            store.state.swarm_cockpit.steering = true;
+            store.state.swarm_cockpit.steer_input.clear();
+        }
+        KeyCode::Down | KeyCode::Char('j') => match store.state.swarm_cockpit.tab {
+            SwarmCockpitTab::Workers => {
+                let count = collect_swarm_workers(&store.state).len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worker =
+                        (store.state.swarm_cockpit.selected_worker + 1) % count;
+                }
+            }
+            SwarmCockpitTab::Board => {
+                let max = store
+                    .state
+                    .swarm_cockpit
+                    .board_messages
+                    .len()
+                    .saturating_sub(1);
+                store.state.swarm_cockpit.board_scroll =
+                    (store.state.swarm_cockpit.board_scroll + 1).min(max);
+            }
+            SwarmCockpitTab::Worktrees => {
+                let count = store.state.swarm_cockpit.worktrees.len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worktree =
+                        (store.state.swarm_cockpit.selected_worktree + 1) % count;
+                }
+            }
+        },
+        KeyCode::Up | KeyCode::Char('k') => match store.state.swarm_cockpit.tab {
+            SwarmCockpitTab::Workers => {
+                let count = collect_swarm_workers(&store.state).len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worker =
+                        (store.state.swarm_cockpit.selected_worker + count - 1) % count;
+                }
+            }
+            SwarmCockpitTab::Board => {
+                store.state.swarm_cockpit.board_scroll =
+                    store.state.swarm_cockpit.board_scroll.saturating_sub(1);
+            }
+            SwarmCockpitTab::Worktrees => {
+                let count = store.state.swarm_cockpit.worktrees.len();
+                if count > 0 {
+                    store.state.swarm_cockpit.selected_worktree =
+                        (store.state.swarm_cockpit.selected_worktree + count - 1) % count;
+                }
+            }
+        },
+        KeyCode::Enter if store.state.swarm_cockpit.tab == SwarmCockpitTab::Workers => {
+            let workers = collect_swarm_workers(&store.state);
+            if let Some(worker) = workers.get(
+                store
+                    .state
+                    .swarm_cockpit
+                    .selected_worker
+                    .min(workers.len().saturating_sub(1)),
+            ) && let Some(idx) = store
+                .state
+                .sessions
+                .iter()
+                .position(|s| s.id == worker.session_id)
+            {
+                store.switch_selected_session_locally(idx);
+                store.state.swarm_cockpit.close();
+                store.state.status = format!("Focused worker session `{}`", worker.label);
+            }
+        }
+        KeyCode::Char(ch @ ('y' | 'n'))
+            if store.state.swarm_cockpit.tab == SwarmCockpitTab::Workers =>
+        {
+            let workers = collect_swarm_workers(&store.state);
+            if let Some(worker) = workers.get(
+                store
+                    .state
+                    .swarm_cockpit
+                    .selected_worker
+                    .min(workers.len().saturating_sub(1)),
+            ) {
+                let approve = ch == 'y';
+                let modal_action = if approve {
+                    crate::model::ApprovalModalAction::ApproveRequest
+                } else {
+                    crate::model::ApprovalModalAction::DenyRequest
+                };
+                if store
+                    .state
+                    .pending_session_approvals
+                    .contains_key(&worker.session_id)
+                {
+                    if let Some(cmd) =
+                        store.respond_peer_approval_command(&worker.session_id, modal_action)
+                    {
+                        return KeyAction::send(cmd);
+                    }
+                } else if let Some(ref approval) = store.state.approval
+                    && approval.session_id == worker.session_id
+                {
+                    let cmd = AppUiCommand::RespondApproval(
+                        octos_ui_protocol::ui_protocol::ApprovalRespondParams {
+                            session_id: approval.session_id.clone(),
+                            approval_id: approval.approval_id.clone(),
+                            decision: modal_action.decision(),
+                            approval_scope: Some(modal_action.approval_scope().into()),
+                            client_note: Some(if approve {
+                                "approved in Swarm Cockpit".into()
+                            } else {
+                                "denied in Swarm Cockpit".into()
+                            }),
+                            notification_event_id: None,
+                        },
+                    );
+                    store.state.approval = None;
+                    store.state.status = if approve {
+                        format!("Approved pending request for `{}`", worker.label)
+                    } else {
+                        format!("Denied pending request for `{}`", worker.label)
+                    };
+                    return KeyAction::send(cmd);
+                }
+            }
+        }
+        KeyCode::Char('d') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+                .cloned()
+                && let Some(root) = store.effective_workspace_root()
+            {
+                let preview = inspect_worktree_diff_stat(&root, &wt.branch);
+                store.state.swarm_cockpit.worktree_diff_preview = Some(preview);
+            }
+        }
+        KeyCode::Char('m') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+            {
+                store.state.swarm_cockpit.pending_worktree_action =
+                    Some(WorktreeLandingAction::Merge {
+                        branch: wt.branch.clone(),
+                    });
+            }
+        }
+        KeyCode::Char('c') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+            {
+                store.state.swarm_cockpit.pending_worktree_action =
+                    Some(WorktreeLandingAction::CherryPick {
+                        branch: wt.branch.clone(),
+                    });
+            }
+        }
+        KeyCode::Char('x') if store.state.swarm_cockpit.tab == SwarmCockpitTab::Worktrees => {
+            if let Some(wt) = store
+                .state
+                .swarm_cockpit
+                .worktrees
+                .get(store.state.swarm_cockpit.selected_worktree)
+            {
+                store.state.swarm_cockpit.pending_worktree_action =
+                    Some(WorktreeLandingAction::Discard {
+                        branch: wt.branch.clone(),
+                        path: wt.path.clone(),
+                    });
+            }
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
+fn handle_artifact_picker_key(store: &mut Store, key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Esc => {
+            store.state.artifact_picker.close();
+            store.state.status = "Artifact Picker closed".into();
+        }
+        KeyCode::Down | KeyCode::Char('j') => store.state.artifact_picker.select_next(),
+        KeyCode::Up | KeyCode::Char('k') => store.state.artifact_picker.select_prev(),
+        KeyCode::PageDown => {
+            store.state.artifact_picker.preview_scroll = store
+                .state
+                .artifact_picker
+                .preview_scroll
+                .saturating_add(10);
+        }
+        KeyCode::PageUp => {
+            store.state.artifact_picker.preview_scroll = store
+                .state
+                .artifact_picker
+                .preview_scroll
+                .saturating_sub(10);
+        }
+        KeyCode::Char('e') => {
+            if let Some(path) = store
+                .state
+                .artifact_picker
+                .selected_entry()
+                .and_then(|e| e.file_path.clone())
+            {
+                store.state.artifact_picker.pending_open_in_editor = Some(path.clone());
+                store.state.status = format!("Opening {} in $EDITOR…", path.display());
+            } else {
+                store.state.status = "Selected artifact is in-memory (no local file path).".into();
+            }
+        }
+        _ => {}
+    }
+    KeyAction::Continue
+}
+
 fn handle_diff_preview_key(store: &mut Store, key: KeyEvent) -> KeyAction {
     if store.state.diff_preview.browsing {
         if key.code == KeyCode::Tab || key.code == KeyCode::Char('r') {
@@ -3312,6 +4311,15 @@ fn handle_diff_preview_key(store: &mut Store, key: KeyEvent) -> KeyAction {
         }
         KeyCode::End => {
             store.state.diff_preview.scroll = 0;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            store.state.diff_preview.scroll_right(8);
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            store.state.diff_preview.scroll_left(8);
+        }
+        KeyCode::Char('0') => {
+            store.state.diff_preview.scroll_x = 0;
         }
         KeyCode::Char(']') => {
             store.select_next_diff_hunk();
@@ -3687,6 +4695,8 @@ struct TerminalGuard {
     /// scrolls the pager). It must never be on in the inline chat flow, where
     /// it would defeat native terminal selection/copy.
     mouse_captured: bool,
+    /// Whether Kitty keyboard protocol progressive enhancement was pushed at startup.
+    #[cfg_attr(test, allow(dead_code))]
     /// The live inline viewport while running in Inline mode. On drop we
     /// clear from this row down so the composer's last frames (status bar,
     /// menu, spinner) don't fossilize in the user's scrollback — the inline
@@ -3826,6 +4836,16 @@ impl Drop for TerminalGuard {
         #[cfg(not(test))]
         {
             let mut stdout = io::stdout();
+            let _ = std::io::Write::write_all(
+                &mut stdout,
+                crate::terminal_proto::CursorShape::Default
+                    .decscusr_sequence()
+                    .as_bytes(),
+            );
+            let _ = std::io::Write::write_all(
+                &mut stdout,
+                crate::terminal_proto::osc_reset_title().as_bytes(),
+            );
             self.restore_render_surface_on_exit(&mut stdout);
             let _ = disable_raw_mode();
             let _ = execute!(stdout, DisableBracketedPaste, DisableFocusChange, Show);
@@ -3926,13 +4946,11 @@ mod tests {
 
     use crate::model::{ActivityKind, AppState, LiveReply, SessionView, TaskView};
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use octos_core::{
-        Message, SessionKey, TaskId,
-        ui_protocol::{
-            ApprovalDecision, ApprovalId, ApprovalRequestedEvent, PreviewId, QuestionId,
-            TaskRuntimeState, TurnId, UiNotification, UiProtocolCapabilities, UserQuestion,
-            UserQuestionOption, UserQuestionRequestedEvent, approval_scopes,
-        },
+    use octos_core::{Message, SessionKey, TaskId};
+    use octos_ui_protocol::ui_protocol::{
+        ApprovalDecision, ApprovalId, ApprovalRequestedEvent, PreviewId, QuestionId,
+        TaskRuntimeState, TurnId, UiNotification, UiProtocolCapabilities, UserQuestion,
+        UserQuestionOption, UserQuestionRequestedEvent, approval_scopes,
     };
     use ratatui::{
         backend::{ClearType, WindowSize},
@@ -4042,7 +5060,7 @@ mod tests {
     }
 
     impl AppUiBackend for FakeBackend {
-        fn bootstrap(&mut self) -> Result<octos_core::app_ui::AppUiSnapshot> {
+        fn bootstrap(&mut self) -> Result<octos_ui_protocol::app_ui::AppUiSnapshot> {
             unreachable!("drain tests do not bootstrap the backend")
         }
 
@@ -4269,8 +5287,8 @@ mod tests {
     fn sample_agent_record(
         session_id: &SessionKey,
         id: &str,
-    ) -> octos_core::ui_protocol::UiAgentRecord {
-        octos_core::ui_protocol::UiAgentRecord {
+    ) -> octos_ui_protocol::ui_protocol::UiAgentRecord {
+        octos_ui_protocol::ui_protocol::UiAgentRecord {
             agent_id: id.into(),
             parent_agent_id: None,
             session_id: session_id.clone(),
@@ -4294,8 +5312,8 @@ mod tests {
         }
     }
 
-    fn sample_goal(objective: &str) -> octos_core::ui_protocol::UiGoalRecord {
-        octos_core::ui_protocol::UiGoalRecord {
+    fn sample_goal(objective: &str) -> octos_ui_protocol::ui_protocol::UiGoalRecord {
+        octos_ui_protocol::ui_protocol::UiGoalRecord {
             profile_id: Some("coding".into()),
             goal_id: "goal_01".into(),
             objective: objective.into(),
@@ -4855,8 +5873,8 @@ mod tests {
 
         // The turn settles while the popup is open: restore defers again.
         store.apply_event(AppUiEvent::Protocol(
-            octos_core::ui_protocol::UiNotification::TurnError(
-                octos_core::ui_protocol::TurnErrorEvent {
+            octos_ui_protocol::ui_protocol::UiNotification::TurnError(
+                octos_ui_protocol::ui_protocol::TurnErrorEvent {
                     token_usage: None,
                     partial_result: None,
                     session_id,
@@ -5345,7 +6363,7 @@ mod tests {
         // Turn-scoped evidence: the last started turn reached its terminal.
         let turn_id = TurnId::new();
         store.apply_event(AppUiEvent::Protocol(UiNotification::TurnStarted(
-            octos_core::ui_protocol::TurnStartedEvent {
+            octos_ui_protocol::ui_protocol::TurnStartedEvent {
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 timestamp: chrono::Utc::now(),
@@ -5353,7 +6371,7 @@ mod tests {
             },
         )));
         store.apply_event(AppUiEvent::Protocol(UiNotification::TurnError(
-            octos_core::ui_protocol::TurnErrorEvent {
+            octos_ui_protocol::ui_protocol::TurnErrorEvent {
                 token_usage: None,
                 partial_result: None,
                 session_id: session_id.clone(),
@@ -5383,7 +6401,9 @@ mod tests {
             KeyAction::Send(command) => match *command {
                 AppUiCommand::SubmitPrompt(params) => {
                     let text = params.input.iter().find_map(|item| match item {
-                        octos_core::ui_protocol::InputItem::Text { text } => Some(text.clone()),
+                        octos_ui_protocol::ui_protocol::InputItem::Text { text } => {
+                            Some(text.clone())
+                        }
                         _ => None,
                     });
                     assert_eq!(text.as_deref(), Some("queued behind phantom"));
@@ -5602,7 +6622,7 @@ mod tests {
         );
 
         // Replacement child: epoch marker, scoped open, relaunch reconcile.
-        let opened: octos_core::ui_protocol::SessionOpened =
+        let opened: octos_ui_protocol::ui_protocol::SessionOpened =
             serde_json::from_value(serde_json::json!({
                 "session_id": session_id,
                 "active_profile_id": "coding",
@@ -5627,7 +6647,7 @@ mod tests {
                     AppUiCommand::SubmitPrompt(params)
                         if params.input.iter().any(|item| matches!(
                             item,
-                            octos_core::ui_protocol::InputItem::Text { text }
+                            octos_ui_protocol::ui_protocol::InputItem::Text { text }
                                 if text == "prompt typed during the daemon restart"
                         ))
                 )
@@ -5703,7 +6723,7 @@ done
         send_command(
             &mut backend,
             &mut store,
-            AppUiCommand::OpenSession(octos_core::ui_protocol::SessionOpenParams {
+            AppUiCommand::OpenSession(octos_ui_protocol::ui_protocol::SessionOpenParams {
                 client_commands: None,
                 session_id: session_id.clone(),
                 topic: None,
@@ -5712,6 +6732,7 @@ done
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }),
         );
         store.state.composer = "prompt typed during the daemon restart".into();
@@ -7613,8 +8634,8 @@ done
         let mut store = store_with_expanded_diff_overlay();
         store.state.approval = Some(crate::model::ApprovalModalState {
             session_id: store.state.sessions[0].id.clone(),
-            approval_id: octos_core::ui_protocol::ApprovalId::new(),
-            turn_id: octos_core::ui_protocol::TurnId::new(),
+            approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
             tool_name: "shell".into(),
             title: "Run command".into(),
             body: "approve?".into(),
@@ -7907,8 +8928,8 @@ done
         store.state.focus = FocusPane::Composer;
         store.state.target = Some("ws://127.0.0.1:50080/api/ui-protocol/ws".into());
         store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods([
-            octos_core::ui_protocol::methods::PERMISSION_PROFILE_LIST,
-            octos_core::ui_protocol::methods::PERMISSION_PROFILE_SET,
+            octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_LIST,
+            octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_SET,
         ]));
 
         for ch in "/permissions".chars() {
@@ -8210,7 +9231,7 @@ done
         let mut store = store_with_sessions(1);
         store.state.focus = FocusPane::Composer;
         store.state.set_capabilities(UiProtocolCapabilities::new(
-            &[octos_core::ui_protocol::methods::TASK_CANCEL],
+            &[octos_ui_protocol::ui_protocol::methods::TASK_CANCEL],
             &[],
         ));
         // Index 0 (the selected row): already completed.
@@ -8397,7 +9418,9 @@ done
             .find_map(|command| match command {
                 AppUiCommand::SubmitPrompt(params) => {
                     params.input.iter().find_map(|item| match item {
-                        octos_core::ui_protocol::InputItem::Text { text } => Some(text.clone()),
+                        octos_ui_protocol::ui_protocol::InputItem::Text { text } => {
+                            Some(text.clone())
+                        }
                         _ => None,
                     })
                 }
@@ -9452,6 +10475,975 @@ done
         assert_eq!(
             params.approval_scope.as_deref(),
             Some(approval_scopes::REQUEST)
+        );
+    }
+
+    #[test]
+    fn mouse_move_and_key_release_do_not_trigger_redraws() {
+        use crossterm::event::{KeyEventKind, KeyEventState, MouseEvent};
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!terminal_event_needs_redraw(&moved));
+
+        let release = Event::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        });
+        assert!(!terminal_event_needs_redraw(&release));
+
+        let repeat = Event::Key(KeyEvent {
+            code: KeyCode::Down,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: KeyEventState::NONE,
+        });
+        assert!(terminal_event_needs_redraw(&repeat));
+
+        let wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(terminal_event_needs_redraw(&wheel));
+    }
+
+    #[test]
+    fn m3_grapheme_cursor_sticky_col_undo_redo_and_kill_ring() {
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        store.state.insert_composer_text("a👨‍👩‍👧‍👦b\nxy\n12345");
+        // Move cursor left across a multi-codepoint ZWJ emoji grapheme
+        store.state.composer_cursor = Some("a👨‍👩‍👧‍👦b".len());
+        store.state.move_composer_cursor_left(); // before 'b'
+        assert_eq!(store.state.composer_cursor_index(), "a👨‍👩‍👧‍👦".len());
+        store.state.move_composer_cursor_left(); // before whole ZWJ emoji grapheme!
+        assert_eq!(store.state.composer_cursor_index(), 1);
+        store.state.delete_composer_next_char(); // deletes whole ZWJ emoji in 1 stroke
+        assert!(store.state.composer.starts_with("ab\n"));
+        assert!(store.state.undo_composer());
+        assert!(store.state.composer.starts_with("a👨‍👩‍👧‍👦b\n"));
+        assert!(store.state.redo_composer());
+        assert!(store.state.composer.starts_with("ab\n"));
+
+        // Kill to line end + yank kill ring
+        store.state.set_composer_text("hello world");
+        store.state.composer_cursor = Some(5);
+        store.state.kill_composer_to_line_end();
+        assert_eq!(store.state.composer, "hello");
+        assert!(store.state.yank_composer_kill_ring());
+        assert_eq!(store.state.composer, "hello world");
+    }
+
+    #[test]
+    fn m3_leader_chord_palette_search_history_and_diff_pan() {
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        store
+            .state
+            .composer_history
+            .record("cargo test --workspace");
+        store.state.composer_history.record("git status -sb");
+
+        // Ctrl+X with empty queue arms leader chord; then `p` opens Command Palette
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+        assert!(store.state.leader_pending_since.is_some());
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        );
+        assert!(store.state.leader_pending_since.is_none());
+        assert_eq!(
+            store
+                .state
+                .menu_stack
+                .active()
+                .map(|frame| frame.id.as_str()),
+            Some(crate::menu::registry::MENU_COMMAND_PALETTE)
+        );
+        store.close_all_menus();
+
+        // Ctrl+R with no hidden modal opens reverse history search
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        assert!(store.state.history_search.active);
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert!(!store.state.history_search.matches.is_empty());
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(!store.state.history_search.active);
+        assert_eq!(store.state.composer, "cargo test --workspace");
+
+        // FocusGained / FocusLost tracks terminal_focused
+        let _ = handle_terminal_event(&mut store, Event::FocusLost);
+        assert!(!store.state.terminal_focused);
+        let _ = handle_terminal_event(&mut store, Event::FocusGained);
+        assert!(store.state.terminal_focused);
+
+        // Diff horizontal scroll
+        store.state.diff_preview.scroll_right(16);
+        assert_eq!(store.state.diff_preview.scroll_x, 16);
+        store.state.diff_preview.scroll_left(8);
+        assert_eq!(store.state.diff_preview.scroll_x, 8);
+    }
+
+    #[test]
+    fn m3_codex_remediation_palette_search_paste_keymap_and_undo() {
+        // 1. [P1] Command palette with nonempty draft preserves draft & filters palette.
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        store.state.set_composer_text("keep my draft");
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        assert!(command_palette_menu_active(&store));
+        assert!(!menu_composer_edit_active(&store));
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert_eq!(store.state.composer, "keep my draft");
+        let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(store.state.composer, "keep my draft");
+
+        // 2. [P1] Idle viewport reserves rows for active history/transcript search + [P2] scrolled selection window.
+        for i in 0..8 {
+            store
+                .state
+                .composer_history
+                .record(&format!("cmd-entry-{i}"));
+        }
+        store.open_history_search();
+        assert!(crate::app::live_ui_height(&store.state, 80, 24) >= 8);
+        assert_eq!(store.state.history_search.matches.len(), 8);
+        for _ in 0..7 {
+            store.state.history_search.select_next();
+        }
+        assert_eq!(store.state.history_search.selected, 7);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let palette = Palette::for_theme(crate::cli::ThemeName::Codex);
+        term.draw(|f| crate::app::render_viewport(f, &store.state, palette))
+            .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        let expected_selected = store.state.history_search.selected_entry().unwrap();
+        assert!(
+            rendered.contains(expected_selected),
+            "expected selected 8th history entry `{expected_selected}` to scroll into view"
+        );
+
+        // 3. [P2] Paste routes to active history search, not the composer.
+        let _ = handle_paste(&mut store, "entry-3");
+        assert_eq!(store.state.history_search.query, "entry-3");
+        assert_eq!(store.state.composer, "keep my draft");
+
+        // 4. [P2] Visible modal takes keyboard priority over active search.
+        store.state.task_output.active = true;
+        let q_before = store.state.history_search.query.clone();
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            store.state.history_search.query, q_before,
+            "visible modal must intercept keys ahead of hidden search"
+        );
+        store.state.task_output.active = false;
+        store.cancel_history_search();
+
+        // 5. [P2] Direct custom keymap.toml override works in handle_key.
+        store.state.keymap = crate::keymap_config::KeymapConfig::from_toml_str(
+            "[bindings]\ncommand_palette = \"ctrl+k\"\n",
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+        assert!(command_palette_menu_active(&store));
+        store.close_all_menus();
+
+        // 6. [P2] `@file#L10-20` preserves `#` delimiter in inserted text.
+        store.state.file_picker = Some(crate::file_picker::FilePickerState {
+            root: ".".into(),
+            files: vec!["src/main.rs".into()],
+            truncated: false,
+        });
+        store.open_menu(crate::menu::MenuId::from(
+            crate::menu::registry::MENU_FILE_PICKER,
+        ));
+        for ch in "main#L10-20".chars() {
+            let _ = handle_key(
+                &mut store,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            );
+        }
+        let Some(crate::menu::MenuBuildResult::Ready(spec)) = store.state.active_menu.as_ref()
+        else {
+            panic!("expected ready file picker menu");
+        };
+        assert_eq!(spec.items.len(), 1);
+        assert!(
+            matches!(
+                &spec.items[0].action,
+                crate::menu::MenuAction::Local(crate::menu::LocalAction::InsertComposerText(text))
+                    if text == "src/main.rs#L10-20 "
+            ),
+            "unexpected action: {:?}",
+            spec.items[0].action
+        );
+        store.close_all_menus();
+        store.state.file_picker = None;
+
+        // 7. [P2] Collapsed paste deletion records undo snapshot & session switch isolates undo.
+        store.state.set_composer_text("");
+        store.state.composer_undo.clear();
+        let big_paste = "line1\nline2\nline3\nline4\nline5\n";
+        store.state.insert_pasted_text(big_paste);
+        store.state.delete_composer_prev_char();
+        assert!(store.state.composer.is_empty());
+        assert!(store.state.undo_composer());
+        assert_eq!(store.state.composer, big_paste);
+
+        let mut second_session = store.state.sessions[0].clone();
+        second_session.id = SessionKey::new("tui", "s-second");
+        second_session.title = "second".into();
+        second_session.messages.clear();
+        store.state.sessions.push(second_session);
+        store.state.set_composer_text("session-a-draft");
+        store.state.insert_composer_text("-edit");
+        store.switch_selected_session_locally(1);
+        assert!(
+            !store.state.undo_composer(),
+            "session B must not undo session A edits"
+        );
+
+        // 8. [P2] Side-by-side diff pans cell content BEFORE truncation.
+        let long_old = format!("{}OLD_TAIL_MARKER", "a".repeat(80));
+        let long_new = format!("{}NEW_TAIL_MARKER", "b".repeat(80));
+        let hunk_lines = vec![
+            crate::model::DiffPreviewLine {
+                kind: "removed".into(),
+                old_line: Some(1),
+                new_line: None,
+                content: long_old,
+            },
+            crate::model::DiffPreviewLine {
+                kind: "added".into(),
+                old_line: None,
+                new_line: Some(1),
+                content: long_new,
+            },
+        ];
+        let mut panned_lines = Vec::new();
+        crate::app::push_diff_hunk_body_scrolled(
+            &mut panned_lines,
+            palette,
+            &hunk_lines,
+            true,
+            100,
+            None,
+            crate::app::DiffRowFit::Clip,
+            70,
+        );
+        let row_text: String = panned_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(row_text.contains("OLD_TAIL_MARKER"), "row={row_text}");
+        assert!(row_text.contains("NEW_TAIL_MARKER"), "row={row_text}");
+    }
+
+    #[test]
+    fn m4_coding_mode_redo_fork_and_custom_commands() {
+        let mut store = Store::from_snapshot(
+            crate::transport::MockAppUiBackend::default()
+                .bootstrap()
+                .unwrap(),
+        );
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Build);
+
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Plan);
+        store.state.set_composer_text("Design caching layer");
+        let cmd = store.compose_command().expect("expected SubmitPrompt");
+        match cmd {
+            AppUiCommand::SubmitPrompt(params) => {
+                let first = match &params.input[0] {
+                    octos_ui_protocol::ui_protocol::InputItem::Text { text } => text.as_str(),
+                    _ => "",
+                };
+                assert!(first.contains("PLAN MODE"));
+                assert!(first.contains("Design caching layer"));
+            }
+            other => panic!("expected SubmitPrompt, got {other:?}"),
+        }
+
+        store.state.set_composer_text("/mode review");
+        let _ = store.compose_command();
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Review);
+
+        store.state.workspace_diagnostics = Some(crate::lsp_diag::WorkspaceDiagnostics {
+            tool: "cargo check".into(),
+            errors: 2,
+            warnings: 1,
+            items: vec![],
+            scan_error: None,
+            scanned_at: Instant::now(),
+        });
+        let backend = ratatui::backend::TestBackend::new(140, 24);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let palette = Palette::for_theme(crate::cli::ThemeName::Codex);
+        term.draw(|f| crate::app::render_viewport(f, &store.state, palette))
+            .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("[REVIEW]"),
+            "missing [REVIEW] in status bar"
+        );
+        assert!(
+            rendered.contains("[diag: 2E/1W]"),
+            "missing [diag: 2E/1W] in status bar"
+        );
+
+        // Enable connected protocol runtime for protocol-mutating commands (/fork, /redo)
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        store.state.set_composer_text("/fork my-branch");
+        let fork_cmd = store.compose_command();
+        assert!(
+            matches!(
+                fork_cmd,
+                Some(AppUiCommand::SessionFork(ref p)) if p.new_chat_id == "my-branch"
+            ),
+            "expected SessionFork, got {fork_cmd:?}"
+        );
+
+        let active_sid = store.active_session().unwrap().id.clone();
+        store
+            .state
+            .snapshot_redo_by_session
+            .entry(active_sid)
+            .or_default()
+            .push("snap-42".into());
+        store.state.set_composer_text("/redo");
+        let redo_cmd = store.compose_command();
+        assert!(
+            matches!(
+                redo_cmd,
+                Some(AppUiCommand::SnapshotRestore(ref p)) if p.snapshot_id == "snap-42"
+            ),
+            "expected SnapshotRestore for snap-42, got {redo_cmd:?}"
+        );
+
+        store.state.set_composer_text("/diagnostics");
+        let _ = store.compose_command();
+        assert!(store.state.pending_diagnostics_scan);
+    }
+
+    #[test]
+    fn m4_codex_remediation_redo_pre_restore_per_session_failure_preservation_and_fork_decode() {
+        let mut backend = crate::transport::MockAppUiBackend::default();
+        let snapshot = backend.bootstrap().unwrap();
+        let mut store = Store::from_snapshot(snapshot);
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        let session_a = store.active_session().unwrap().id.clone();
+        let session_b = store.state.sessions[1].id.clone();
+        assert_ne!(session_a, session_b);
+
+        // Simulate initial snapshot list on session A.
+        store.state.snapshots_state = Some(crate::model::SnapshotListResult {
+            session_id: Some(session_a.clone()),
+            enabled: true,
+            available: true,
+            snapshots: vec![crate::model::SnapshotInfoView {
+                id: "snap-old".into(),
+                label: "pre-turn".into(),
+                timestamp_unix: 100,
+            }],
+            restored: None,
+        });
+
+        // User triggers undo via menu action -> pending restore recorded, redo stack still empty!
+        let _ = store.dispatch_menu_action(crate::menu::MenuAction::SendAppUi(Box::new(
+            AppUiCommand::SnapshotRestore(crate::model::SnapshotRestoreParams {
+                session_id: session_a.clone(),
+                snapshot_id: "snap-old".into(),
+            }),
+        )));
+        assert!(
+            store
+                .state
+                .snapshot_redo_by_session
+                .get(&session_a)
+                .is_none_or(|v| v.is_empty()),
+            "redo entry must NOT be recorded before server confirms restore with pre-restore snapshot"
+        );
+
+        // Server responds with restored="snap-old" and new "pre-restore" snapshot -> captured as redo target!
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::SnapshotList(
+            crate::client_event::SnapshotListClientEvent {
+                message: "Restored snap-old".into(),
+                result: crate::model::SnapshotListResult {
+                    session_id: Some(session_a.clone()),
+                    enabled: true,
+                    available: true,
+                    snapshots: vec![
+                        crate::model::SnapshotInfoView {
+                            id: "snap-pre-restore-1".into(),
+                            label: "pre-restore".into(),
+                            timestamp_unix: 200,
+                        },
+                        crate::model::SnapshotInfoView {
+                            id: "snap-old".into(),
+                            label: "pre-turn".into(),
+                            timestamp_unix: 100,
+                        },
+                    ],
+                    restored: Some("snap-old".into()),
+                },
+            },
+        ));
+        assert_eq!(
+            store.state.snapshot_redo_by_session.get(&session_a),
+            Some(&vec!["snap-pre-restore-1".to_string()])
+        );
+
+        // Switching to session B must NOT expose session A's redo entry!
+        store.switch_selected_session_locally(1);
+        store.state.set_composer_text("/redo");
+        assert!(
+            store.compose_command().is_none(),
+            "session B must not redo session A's snapshot"
+        );
+
+        // Switch back to session A -> /redo dispatches restore WITHOUT popping prematurely!
+        store.switch_selected_session_locally(0);
+        store.state.set_composer_text("/redo");
+        let redo_cmd = store.compose_command();
+        assert!(matches!(
+            redo_cmd,
+            Some(AppUiCommand::SnapshotRestore(ref p))
+                if p.session_id == session_a && p.snapshot_id == "snap-pre-restore-1"
+        ));
+        assert_eq!(
+            store.state.snapshot_redo_by_session.get(&session_a),
+            Some(&vec!["snap-pre-restore-1".to_string()]),
+            "redo entry must stay intact while restore is in flight"
+        );
+
+        // Server rejects restore (e.g. turn running / files edited) -> redo entry preserved!
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::RpcError(
+            crate::client_event::RpcErrorClientEvent {
+                code: "invalid_params".into(),
+                message: "cannot restore while turn is running".into(),
+                method: crate::model::APPUI_METHOD_SNAPSHOT_RESTORE.into(),
+                request_id: Some("req-1".into()),
+                session_id: None,
+            },
+        ));
+        assert_eq!(
+            store.state.snapshot_redo_by_session.get(&session_a),
+            Some(&vec!["snap-pre-restore-1".to_string()]),
+            "failed redo must preserve redo entry for retry"
+        );
+
+        // Retry /redo and confirm restore succeeds -> NOW redo entry is popped!
+        store.state.set_composer_text("/redo");
+        let _ = store.compose_command();
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::SnapshotList(
+            crate::client_event::SnapshotListClientEvent {
+                message: "Restored snap-pre-restore-1".into(),
+                result: crate::model::SnapshotListResult {
+                    session_id: Some(session_a.clone()),
+                    enabled: true,
+                    available: true,
+                    snapshots: vec![],
+                    restored: Some("snap-pre-restore-1".into()),
+                },
+            },
+        ));
+        assert!(
+            store
+                .state
+                .snapshot_redo_by_session
+                .get(&session_a)
+                .is_none_or(|v| v.is_empty()),
+            "confirmed redo restore must pop redo entry"
+        );
+
+        // ClientEvent::SessionFork must emit OpenSession for the newly forked branch.
+        let forked_id = octos_core::SessionKey::new("local", "forked-branch");
+        let open_cmd = store.apply_client_event(crate::client_event::ClientEvent::SessionFork(
+            octos_ui_protocol::ui_protocol::SessionForkResult {
+                new_session_id: forked_id.clone(),
+                parent_session_id: session_a.clone(),
+                copied_messages: 3,
+            },
+        ));
+        assert!(matches!(
+            open_cmd,
+            Some(AppUiCommand::OpenSession(ref p)) if p.session_id == forked_id
+        ));
+
+        // CodingMode prefix MUST apply before queue_only (Tab) staging while a turn is active.
+        store.state.coding_mode = crate::model::CodingMode::Plan;
+        store.state.set_run_state_in_progress();
+        store.state.set_composer_text("refactor parser");
+        assert!(store.queue_composer_command().is_none());
+        assert!(
+            store
+                .state
+                .pending_messages
+                .last()
+                .is_some_and(|m| m.contains("[PLAN MODE") && m.contains("refactor parser")),
+            "Tab-staged prompt in Plan mode must preserve read-only Plan prefix"
+        );
+
+        // `--cwd` (`launch_cwd`) must be used by /init and custom command resolution.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        let cmd_dir = dir.path().join(".octos/commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(cmd_dir.join("ping.md"), "Run ping on $ARGUMENTS").unwrap();
+        store.state.workspace.root.clear();
+        store.state.launch_cwd = Some(dir.path().to_path_buf());
+        store.state.coding_mode = crate::model::CodingMode::Build;
+        store.state.run_state = crate::model::SessionRunState::Idle;
+
+        store.state.set_composer_text("/init");
+        let _ = store.compose_command();
+        assert!(
+            dir.path().join("AGENTS.md").is_file(),
+            "/init must write AGENTS.md into launch_cwd, not process cwd"
+        );
+
+        store.state.set_composer_text("/ping target-module");
+        let custom_cmd = store.compose_command();
+        assert!(
+            matches!(custom_cmd, Some(AppUiCommand::SubmitPrompt(_))),
+            "custom command in launch_cwd/.octos/commands must resolve and submit"
+        );
+    }
+
+    #[test]
+    fn m5_swarm_cockpit_artifacts_workflows_schedule_and_oasp_telemetry_end_to_end() {
+        let mut backend = crate::transport::MockAppUiBackend::default();
+        let snapshot = backend.bootstrap().unwrap();
+        let mut store = Store::from_snapshot(snapshot);
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        let active_sid = store.active_session().unwrap().id.clone();
+
+        store
+            .state
+            .oasp_telemetry
+            .entry(active_sid.clone())
+            .or_default()
+            .record_envelope_usage(&octos_ui_protocol::ui_protocol::EnvelopeTokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 300,
+                reasoning_tokens: 500,
+                cache_read_tokens: 8_000,
+                cache_write_tokens: 1_000,
+            });
+        store
+            .state
+            .oasp_telemetry
+            .get_mut(&active_sid)
+            .unwrap()
+            .discovered_context_window = Some(1_048_576);
+
+        store.state.set_session_plan(
+            &active_sid,
+            Some(octos_ui_protocol::ui_protocol::UiPlanRecord {
+                items: vec![
+                    octos_ui_protocol::ui_protocol::UiPlanItem {
+                        id: "1".into(),
+                        title: "Audit architecture".into(),
+                        status: octos_ui_protocol::ui_protocol::PlanItemStatus::Completed,
+                        priority: None,
+                    },
+                    octos_ui_protocol::ui_protocol::UiPlanItem {
+                        id: "2".into(),
+                        title: "Ship Swarm Cockpit".into(),
+                        status: octos_ui_protocol::ui_protocol::PlanItemStatus::InProgress,
+                        priority: None,
+                    },
+                ],
+                title: Some("M5 Delivery".into()),
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            }),
+            None,
+        );
+
+        let tb = ratatui::backend::TestBackend::new(160, 28);
+        let mut term = ratatui::Terminal::new(tb).unwrap();
+        let palette = Palette::for_theme(crate::cli::ThemeName::Codex);
+        term.draw(|f| crate::app::render_viewport(f, &store.state, palette))
+            .unwrap();
+        let status_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            status_buf.contains("[KV: 80% L1]"),
+            "missing OASP KV cache badge in status bar"
+        );
+        assert!(
+            status_buf.contains("[plan 1/2"),
+            "missing plan HUD badge in status bar"
+        );
+
+        store.state.set_composer_text("/plan hud");
+        let _ = store.compose_command();
+        assert!(store.state.plan_hud_collapsed);
+
+        store.state.set_composer_text("/plan migrate auth layer");
+        let plan_cmd = store.compose_command();
+        assert_eq!(store.state.coding_mode, crate::model::CodingMode::Plan);
+        assert!(matches!(plan_cmd, Some(AppUiCommand::SubmitPrompt(_))));
+
+        store.state.coding_mode = crate::model::CodingMode::Build;
+        store.state.run_state = crate::model::SessionRunState::Idle;
+        store.state.set_composer_text("/grill-me new cache");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::SubmitPrompt(_))
+        ));
+
+        store.state.run_state = crate::model::SessionRunState::Idle;
+        store.state.set_composer_text("/boost fix race condition");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::SubmitPrompt(_))
+        ));
+
+        store
+            .state
+            .set_composer_text("/schedule cron \"*/5 * * * *\" verify build");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::CronCreate(_))
+        ));
+
+        store
+            .state
+            .set_composer_text("/schedule watch tests --every 30 -- cargo test");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::MonitorCreate(_))
+        ));
+
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_GET,
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION,
+            ],
+            [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
+        ));
+        store
+            .state
+            .set_composer_text("/goal operator reopen operator re-opened");
+        assert!(matches!(
+            store.compose_command(),
+            Some(AppUiCommand::GoalOperatorTransition(_))
+        ));
+
+        store.state.set_composer_text("/swarm");
+        let _ = store.compose_command();
+        assert!(store.state.swarm_cockpit.active);
+        assert!(modal_owns_keyboard(&store));
+        assert!(crate::app::wants_fullscreen_overlay(&store.state));
+
+        term.draw(|f| crate::app::render(f, &store.state, palette))
+            .unwrap();
+        let cockpit_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(cockpit_buf.contains("SWARM COCKPIT"));
+
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            store.state.swarm_cockpit.tab,
+            crate::swarm_cockpit::SwarmCockpitTab::Board
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            store.state.swarm_cockpit.tab,
+            crate::swarm_cockpit::SwarmCockpitTab::Worktrees
+        );
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        );
+        let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!store.state.swarm_cockpit.active);
+
+        let dir = tempfile::tempdir().unwrap();
+        let art_dir = dir.path().join(".octos/artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::write(
+            art_dir.join("walkthrough.md"),
+            "# Walkthrough\n\n```mermaid\nflowchart LR\nClient --> Server\n```\n",
+        )
+        .unwrap();
+        store.state.workspace.root.clear();
+        store.state.launch_cwd = Some(dir.path().to_path_buf());
+
+        store.state.set_composer_text("/artifact");
+        let _ = store.compose_command();
+        assert!(store.state.artifact_picker.active);
+        assert!(modal_owns_keyboard(&store));
+
+        // Navigate down to `walkthrough.md` (marking it [REVIEWED] along the way).
+        let max_steps = store.state.artifact_picker.entries.len();
+        for _ in 0..max_steps {
+            if store
+                .state
+                .artifact_picker
+                .selected_entry()
+                .is_some_and(|e| e.title == "walkthrough.md")
+            {
+                break;
+            }
+            let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(
+            store
+                .state
+                .artifact_picker
+                .selected_entry()
+                .map(|e| e.title.as_str()),
+            Some("walkthrough.md")
+        );
+
+        term.draw(|f| crate::app::render(f, &store.state, palette))
+            .unwrap();
+        let art_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(art_buf.contains("walkthrough.md"));
+        assert!(art_buf.contains("[Client]"));
+
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        assert!(store.state.artifact_picker.pending_open_in_editor.is_some());
+        let _ = handle_key(&mut store, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!store.state.artifact_picker.active);
+    }
+
+    #[test]
+    fn m5_codex_remediation_swarm_prepare_steer_bg_approval_precedence_schedule_and_reload() {
+        let mut backend = crate::transport::MockAppUiBackend::default();
+        let snapshot = backend.bootstrap().unwrap();
+        let mut store = Store::from_snapshot(snapshot);
+        store.state.target = Some("ws://127.0.0.1:8765/ui".into());
+        store.state.capabilities = Some(crate::menu::CapabilitySet::from_methods_and_features(
+            [
+                crate::model::APPUI_METHOD_PEER_PREPARE,
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_GET,
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION,
+            ],
+            [crate::model::APPUI_FEATURE_CODING_AUTONOMY_V1],
+        ));
+
+        // 1. `/swarm shard1 | shard2` MUST populate `pending_peer_prepare` so workers start!
+        store
+            .state
+            .set_composer_text("/swarm audit auth | fix tests");
+        let prep_cmd = store.compose_command();
+        assert!(matches!(prep_cmd, Some(AppUiCommand::PeerPrepare(_))));
+        assert!(
+            store.state.pending_peer_prepare.is_some(),
+            "/swarm must register pending_peer_prepare"
+        );
+
+        // 2. `/goal operator pause` is rejected (only reopen | archive accepted by pinned backend).
+        store.state.set_composer_text("/goal operator pause nope");
+        assert!(store.compose_command().is_none());
+        assert!(store.state.status.contains("reopen"));
+
+        // 3. CronList and MonitorList populate readable `artifact_detail` view!
+        let _ = store.apply_client_event(crate::client_event::ClientEvent::CronList(
+            octos_ui_protocol::ui_protocol::CronListResult {
+                folder_trigger_supported: false,
+                jobs: serde_json::json!([
+                    { "id": "job-42", "enabled": true, "schedule": "*/5 * * * *", "message": "check ci" }
+                ]),
+                count: 1,
+                gateway_running: true,
+                truncated: false,
+            },
+        ));
+        assert!(store.state.artifact_detail.active);
+        assert!(store.state.artifact_detail.content.contains("job-42"));
+        store.state.artifact_detail.close();
+
+        // 4. Background worker stashed approval shows in cockpit and answers via `y`!
+        let bg_sid = store.state.sessions[1].id.clone();
+        store.state.pending_session_approvals.insert(
+            bg_sid.clone(),
+            crate::model::ApprovalModalState {
+                session_id: bg_sid.clone(),
+                approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+                turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+                tool_name: "shell".into(),
+                title: "Run cargo test".into(),
+                body: "Background worker requests shell exec".into(),
+                approval_kind: None,
+                risk: None,
+                typed_details: None,
+                render_hints: None,
+                visible: true,
+            },
+        );
+        // Mark background worker as live-running to also test TurnSteer!
+        store.state.sessions[1].live_reply = Some(octos_ui_protocol::app_ui::AppUiLiveReply {
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+            text: "working...".into(),
+        });
+
+        store.open_swarm_cockpit();
+        let workers = crate::swarm_cockpit::collect_swarm_workers(&store.state);
+        assert!(
+            workers
+                .iter()
+                .any(|w| w.session_id == bg_sid && w.has_pending_decision),
+            "background stashed approval must appear on Swarm Cockpit worker row"
+        );
+        // Select background worker (index 1) and press `y` -> emits RespondApproval for bg_sid!
+        store.state.swarm_cockpit.selected_worker = 1;
+        let appr_act = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        assert!(
+            matches!(appr_act, KeyAction::Send(ref cmd) if matches!(cmd.as_ref(), AppUiCommand::RespondApproval(p) if p.session_id == bg_sid)),
+            "pressing y in cockpit must answer background worker's stashed approval"
+        );
+
+        // Press `s` on live-running worker -> must emit TurnSteer (not SubmitPrompt)!
+        let _ = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        );
+        for ch in "focus on auth".chars() {
+            let _ = handle_key(
+                &mut store,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            );
+        }
+        let steer_act = handle_key(
+            &mut store,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(
+            matches!(steer_act, KeyAction::Send(ref cmd) if matches!(cmd.as_ref(), AppUiCommand::TurnSteer(p) if p.session_id == bg_sid)),
+            "steering a live-running worker must dispatch TurnSteer, not SubmitPrompt"
+        );
+
+        // 5. Incoming foreground decision takes precedence over open Swarm Cockpit!
+        store.state.approval = Some(crate::model::ApprovalModalState {
+            session_id: store.active_session().unwrap().id.clone(),
+            approval_id: octos_ui_protocol::ui_protocol::ApprovalId::new(),
+            turn_id: octos_ui_protocol::ui_protocol::TurnId::new(),
+            tool_name: "shell".into(),
+            title: "Foreground approval".into(),
+            body: "Urgent decision".into(),
+            approval_kind: None,
+            risk: None,
+            typed_details: None,
+            render_hints: None,
+            visible: true,
+        });
+        assert!(store.show_pending_approval());
+        assert!(
+            !store.state.swarm_cockpit.active,
+            "reveal_pending_decision must close Swarm Cockpit so decision is visible"
+        );
+
+        // 6. Artifact reload after external editor edit updates cached body in place!
+        let dir = tempfile::tempdir().unwrap();
+        let art_dir = dir.path().join(".octos/artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let file = art_dir.join("notes.md");
+        std::fs::write(&file, "before edit").unwrap();
+        store.state.workspace.root.clear();
+        store.state.launch_cwd = Some(dir.path().to_path_buf());
+        store.open_artifact_picker();
+        std::fs::write(&file, "after edit from $EDITOR").unwrap();
+        assert!(store.state.artifact_picker.reload_edited_path(&file));
+        assert!(
+            store
+                .state
+                .artifact_picker
+                .entries
+                .iter()
+                .any(|e| e.file_path.as_deref() == Some(file.as_path())
+                    && e.body == "after edit from $EDITOR")
         );
     }
 }

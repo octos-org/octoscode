@@ -7,6 +7,7 @@ license = "Apache-2.0"
 repository = "https://github.com/octos-org/octoscode"
 homepage = "https://github.com/octos-org/octoscode"
 description = "Terminal UI client for the Octos UI Protocol"
+default-run = "octoscode"
 
 [[bin]]
 name = "octoscode"
@@ -21,7 +22,8 @@ path = "src/main.rs"
 # Pin the exact commit behind the matching octos release tag recorded in
 # `backend_ensure`, so source builds and auto-provisioned binaries share one
 # protocol revision.
-octos-core = { git = "https://github.com/octos-org/octos", rev = "4f58167b4830db4c54f6c30e9484d52949ef4495" }
+octos-core = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
+octos-ui-protocol = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
 # Startup splash animation engine (specs/task-startup-splash.spec). Git dep +
 # optional local patch, same pattern as octos-core above. ttfx itself only
 # depends on clap + terminal_size.
@@ -32,7 +34,7 @@ fs2 = "0.4"
 libc = "0.2"
 color-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 shlex = "1.3"
@@ -68,24 +70,37 @@ rustix = "1.1.4"
 # SIGCONT via the async-signal-safe flag pattern (0.3.18 is already in the
 # tree transitively via crossterm/signal-hook-mio).
 signal-hook = "0.3.18"
-
-[dev-dependencies]
-# Pure-documentation OLP v1 contract tests parse the lane-template TOML block
-# in docs/OUTER_LOOP_PROTOCOL.md (tests/olp_contract.rs). toml is already in
-# the lockfile transitively; pinning the same line keeps this a zero-delta add.
+# M3 TUI engine upgrades: .gitignore-aware file picker, GFM markdown, intra-line word diff, TOML themes/keymaps.
+ignore = "0.4"
 toml = "0.8"
+pulldown-cmark = { version = "0.13", default-features = false }
+similar = "2"
+# Optional in-process OLP fallback so single-binary installs (`cargo install`,
+# Homebrew, npm) keep `octoscode olp` / `outer-duty` working when sibling
+# `octoloop` is not separately installed.
+octos-client-protocol = { path = "crates/octos-client-protocol" }
+octos-olp = { path = "crates/octos-olp", optional = true }
 
 [features]
-default = ["update"]
+default = ["update", "olp-fallback", "mock-backend"]
 # Enables axoupdater-backed in-place self-update for cargo-dist installs.
 # Distro/package builds can disable it (matches rustup's `no-self-update`).
 update = ["dep:axoupdater"]
+# In-process fallback to `octos-olp` when the sibling `octoloop` binary is not
+# installed alongside `octoscode`. Distro builds that package `octoloop`
+# separately can disable this feature.
+olp-fallback = ["dep:octos-olp"]
+# Enables the built-in `--mode mock` fixture backend for demos and UI tests.
+# Slim production builds can disable this feature.
+mock-backend = []
 
 [lints.rust]
 unsafe_code = "deny"
 
 [workspace]
 resolver = "3"
+members = [".", "crates/octos-client-protocol", "crates/octos-olp"]
+default-members = ["."]
 
 # The profile that 'dist' will build with
 [profile.dist]

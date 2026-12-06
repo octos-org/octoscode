@@ -695,7 +695,7 @@ pub(crate) const REQUIRED_OCTOS_RELEASE: &str = "v2.1.0-rc.1";
 /// Test-only: its whole job is to be compared against Cargo.toml, so it would
 /// be dead weight in a real build.
 #[cfg(test)]
-pub(crate) const REQUIRED_OCTOS_CORE_REV: &str = "4f58167b4830db4c54f6c30e9484d52949ef4495";
+pub(crate) const REQUIRED_OCTOS_CORE_REV: &str = "fb963eb7bfa034e13597afb7e399249a859e2188";
 /// Env var overriding the octos release tag to install (fork / pinned build).
 const OCTOS_RELEASE_ENV: &str = "OCTOSCODE_OCTOS_RELEASE";
 /// The octos server-bundle asset name for THIS build's target platform, or
@@ -756,15 +756,14 @@ fn install_octos_bundle() -> Result<()> {
     let bytes =
         http_get_bytes(&bundle_url).wrap_err("failed to download the octos server bundle")?;
 
-    // Integrity-check before extracting an executable we're about to run. A
-    // missing checksum (older releases) warns but doesn't hard-fail; a mismatch
-    // does.
-    match http_get_string(&sha_url) {
-        Ok(published) => verify_sha256(&bytes, &published)?,
-        Err(err) => eprintln!(
-            "octoscode: could not fetch the bundle checksum ({err}); skipping verification"
-        ),
-    }
+    // Fail closed: never extract and execute a downloaded binary whose
+    // published SHA-256 checksum could not be fetched and verified.
+    let published = http_get_string(&sha_url).wrap_err_with(|| {
+        format!(
+            "failed to fetch bundle checksum from {sha_url}; refusing to extract unverified binary"
+        )
+    })?;
+    verify_sha256(&bytes, &published)?;
 
     extract_octos_bundle(&bytes, asset, &install_dir)
         .wrap_err("failed to extract the octos server bundle")?;

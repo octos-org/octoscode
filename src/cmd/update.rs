@@ -416,13 +416,26 @@ fn print_self_update_json(updated: bool, old_version: &str, new_version: Option<
 /// Advisor-only self-update when the `update` feature is compiled out: detect
 /// + print the one-line installer command (matches rustup's `no-self-update`).
 #[cfg(not(feature = "update"))]
-fn self_update(_args: &UpdateArgs, current: &Version) -> Result<UpdateOutcome> {
-    println!(
-        "octoscode {current} was installed by the cargo-dist installer, but this build was \
+fn self_update(args: &UpdateArgs, current: &Version) -> Result<UpdateOutcome> {
+    let upgrade_command = InstallMethod::Unknown.upgrade_command();
+    if args.json {
+        let payload = serde_json::json!({
+            "current": current.to_string(),
+            "outcome": "deferred_to_package_manager",
+            "update_feature_enabled": false,
+            "upgrade_command": upgrade_command,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            println!("{text}");
+        }
+    } else {
+        println!(
+            "octoscode {current} was installed by the cargo-dist installer, but this build was \
 compiled without in-place self-update (`update` feature off)."
-    );
-    if let Some(cmd) = InstallMethod::Unknown.upgrade_command() {
-        println!("To upgrade, re-run the installer:\n    {cmd}");
+        );
+        if let Some(cmd) = upgrade_command {
+            println!("To upgrade, re-run the installer:\n    {cmd}");
+        }
     }
     Ok(UpdateOutcome::DeferredToPackageManager)
 }

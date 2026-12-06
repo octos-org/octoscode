@@ -64,9 +64,9 @@ jobs:
       # --all-targets covers lib, bins, tests and benches, and compiles
       # everything clippy would — so a separate `cargo check` job would only
       # repeat this work.
-      - run: scripts/verify.sh -- cargo test --all-targets
+      - run: scripts/verify.sh -- cargo test --workspace --all-targets
       # --all-targets skips doctests, so run them separately.
-      - run: scripts/verify.sh -- cargo test --doc
+      - run: scripts/verify.sh -- cargo test --workspace --doc
 
   # Windows counterpart of `test`: #641 made the suite portable, but until now
   # no runner executed it on Windows — the gap that let octos#2662's
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-targets
+      - run: cargo test --workspace --all-targets
 
   clippy:
     name: clippy
@@ -102,7 +102,7 @@ jobs:
           save-if: false
       # Gating, not reporting: the 5 warnings `main` carried are cleared in
       # this same PR, so the baseline is zero and any new one fails the build.
-      - run: scripts/verify.sh -- cargo clippy --all-targets -- -D warnings
+      - run: scripts/verify.sh -- cargo clippy --workspace --all-targets -- -D warnings
 
   ci-required:
     name: CI required

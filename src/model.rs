@@ -1,19 +1,21 @@
 use std::time::Instant;
 
-use octos_core::app_ui::{APP_UI_API_V1, AppUiLiveReply, AppUiSession, AppUiSnapshot, AppUiTask};
-use octos_core::ui_protocol::{
+use octos_core::{Message, SessionKey, TaskId};
+use octos_ui_protocol::app_ui::{
+    APP_UI_API_V1, AppUiLiveReply, AppUiSession, AppUiSnapshot, AppUiTask,
+};
+use octos_ui_protocol::ui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRenderHints, ApprovalRequestedEvent,
     ApprovalScopesListParams, ApprovalTypedDetails, DiffPreviewGetParams, InputItem, OutputCursor,
     PermissionProfileListParams, PermissionProfileSelection, PermissionProfileSetParams, PreviewId,
-    QuestionId, SessionHydrateParams, SessionListParams, SessionOrchestrationEvent,
-    SessionRollbackParams, TaskArtifactReadParams, TaskCancelParams, TaskListParams,
-    TaskOutputReadParams, TaskRestartFromNodeParams, TaskRuntimeState, ThreadGraphGetParams,
-    ThreadGraphGetResult, TurnId, TurnInterruptParams, TurnStartParams, TurnStateGetParams,
-    TurnStateGetResult, UiPaneSnapshot, UiProtocolCapabilities, UiRetryBackoff, UserQuestion,
-    UserQuestionAnswer, UserQuestionOption, UserQuestionRequestedEvent, UserQuestionRespondParams,
-    approval_scopes,
+    ProfileDeleteParams, ProfileListParams, ProfileSetDefaultParams, QuestionId,
+    SessionHydrateParams, SessionListParams, SessionOrchestrationEvent, SessionRollbackParams,
+    TaskArtifactReadParams, TaskCancelParams, TaskListParams, TaskOutputReadParams,
+    TaskRestartFromNodeParams, TaskRuntimeState, ThreadGraphGetParams, ThreadGraphGetResult,
+    TurnId, TurnInterruptParams, TurnStartParams, TurnStateGetParams, TurnStateGetResult,
+    UiPaneSnapshot, UiProtocolCapabilities, UiRetryBackoff, UserQuestion, UserQuestionAnswer,
+    UserQuestionOption, UserQuestionRequestedEvent, UserQuestionRespondParams, approval_scopes,
 };
-use octos_core::{Message, SessionKey, TaskId};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -178,7 +180,7 @@ pub const APPUI_FEATURE_SESSION_WORKSPACE_CWD_V1: &str = "session.workspace_cwd.
 /// emit `cwd` until the server advertises
 /// [`APPUI_FEATURE_SESSION_WORKSPACE_CWD_V1`]. Callers pass the
 /// `supported_features` slice from
-/// [`octos_core::ui_protocol::UiProtocolCapabilities`] (or the
+/// [`octos_ui_protocol::ui_protocol::UiProtocolCapabilities`] (or the
 /// equivalent slice the TUI's `CapabilitySet` tracks).
 pub fn session_open_may_include_cwd<S: AsRef<str>>(supported_features: &[S]) -> bool {
     supported_features
@@ -200,7 +202,7 @@ pub fn effective_workspace_root_for_display<'a>(
     server_workspace_root.or(requested_cwd)
 }
 
-/// Scrub `cwd` from a [`octos_core::ui_protocol::SessionOpenParams`]
+/// Scrub `cwd` from a [`octos_ui_protocol::ui_protocol::SessionOpenParams`]
 /// when the negotiated capabilities do not advertise
 /// [`APPUI_FEATURE_SESSION_WORKSPACE_CWD_V1`]. Returns the params
 /// unchanged when the feature is present (or when `cwd` was already
@@ -208,9 +210,9 @@ pub fn effective_workspace_root_for_display<'a>(
 /// `session/open` so that compatible-but-old servers do not silently
 /// ignore the requested cwd.
 pub fn scrub_session_open_cwd_for_capabilities<S: AsRef<str>>(
-    mut params: octos_core::ui_protocol::SessionOpenParams,
+    mut params: octos_ui_protocol::ui_protocol::SessionOpenParams,
     supported_features: &[S],
-) -> octos_core::ui_protocol::SessionOpenParams {
+) -> octos_ui_protocol::ui_protocol::SessionOpenParams {
     if params.cwd.is_some() && !session_open_may_include_cwd(supported_features) {
         params.cwd = None;
     }
@@ -389,7 +391,7 @@ pub struct AgentListParams {
 pub struct AgentListResult {
     pub session_id: SessionKey,
     #[serde(default)]
-    pub agents: Vec<octos_core::ui_protocol::UiAgentRecord>,
+    pub agents: Vec<octos_ui_protocol::ui_protocol::UiAgentRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +403,7 @@ pub struct AgentStatusReadParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentStatusReadResult {
     pub session_id: SessionKey,
-    pub agent: octos_core::ui_protocol::UiAgentRecord,
+    pub agent: octos_ui_protocol::ui_protocol::UiAgentRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,7 +434,7 @@ pub struct AgentArtifactListResult {
     pub session_id: SessionKey,
     pub agent_id: String,
     #[serde(default)]
-    pub artifacts: Vec<octos_core::ui_protocol::UiAgentArtifact>,
+    pub artifacts: Vec<octos_ui_protocol::ui_protocol::UiAgentArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,7 +451,7 @@ pub struct AgentArtifactReadParams {
 pub struct AgentArtifactReadResult {
     pub session_id: SessionKey,
     pub agent_id: String,
-    pub artifact: octos_core::ui_protocol::UiAgentArtifact,
+    pub artifact: octos_ui_protocol::ui_protocol::UiAgentArtifact,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
@@ -467,7 +469,7 @@ pub struct AgentInterruptResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<octos_core::ui_protocol::UiAgentRecord>,
+    pub agent: Option<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
@@ -485,7 +487,7 @@ pub struct AgentCloseResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<octos_core::ui_protocol::UiAgentRecord>,
+    pub agent: Option<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
@@ -503,7 +505,7 @@ pub struct SessionGoalGetResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+    pub goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
 }
 
 /// Logical action a `/goal` subcommand performed. This is a TUI-side
@@ -559,7 +561,7 @@ pub struct SessionGoalSetResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+    pub goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_actor: Option<String>,
 }
@@ -624,7 +626,7 @@ pub struct LoopCreateParams {
 pub struct LoopCreateResult {
     pub session_id: SessionKey,
     #[serde(rename = "loop")]
-    pub loop_state: octos_core::ui_protocol::UiLoopRecord,
+    pub loop_state: octos_ui_protocol::ui_protocol::UiLoopRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -649,7 +651,7 @@ pub struct LoopListResult {
     #[serde(default)]
     pub profile_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_loop_records")]
-    pub loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+    pub loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
 }
 
 /// Decode `loops` one record at a time, dropping the ones that do not fit
@@ -669,7 +671,7 @@ pub struct LoopListResult {
 /// losing the list.
 fn deserialize_loop_records<'de, D>(
     deserializer: D,
-) -> Result<Vec<octos_core::ui_protocol::UiLoopRecord>, D::Error>
+) -> Result<Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -695,9 +697,9 @@ pub struct LoopMutationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
-    pub loop_state: Option<octos_core::ui_protocol::UiLoopRecord>,
+    pub loop_state: Option<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fire: Option<octos_core::ui_protocol::UiLoopFire>,
+    pub fire: Option<octos_ui_protocol::ui_protocol::UiLoopFire>,
 }
 
 /// Per-session autonomy mirror state. Populated by `agent/list`,
@@ -707,10 +709,10 @@ pub struct LoopMutationResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionAutonomyState {
     pub session_id: SessionKey,
-    pub agents: Vec<octos_core::ui_protocol::UiAgentRecord>,
+    pub agents: Vec<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     pub agent_outputs: Vec<AutonomyAgentOutputCache>,
     pub agent_artifacts: Vec<AutonomyAgentArtifactCache>,
-    pub goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+    pub goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
     pub goal_transition_actor: Option<String>,
     /// #1959 — highest goal-event `generation` applied for this session. The
     /// backend stamps every `SessionGoalUpdated`/`SessionGoalCleared` with a
@@ -720,10 +722,10 @@ pub struct SessionAutonomyState {
     /// resurrect the cleared chip. `0` (legacy / unstamped backend) always
     /// applies and never advances the watermark.
     pub last_goal_event_generation: u64,
-    pub loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+    pub loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     /// Latest model-authored plan/todo checklist (`plan/updated`). `None` until
     /// the agent calls `update_plan` this session.
-    pub plan: Option<octos_core::ui_protocol::UiPlanRecord>,
+    pub plan: Option<octos_ui_protocol::ui_protocol::UiPlanRecord>,
     /// Turn that authored the current `plan`, when known. The plan is per-turn
     /// working state, so it is cleared when this turn completes.
     pub plan_turn_id: Option<TurnId>,
@@ -799,7 +801,7 @@ pub struct AutonomyAgentOutputCache {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutonomyAgentArtifactCache {
     pub agent_id: String,
-    pub artifacts: Vec<octos_core::ui_protocol::UiAgentArtifact>,
+    pub artifacts: Vec<octos_ui_protocol::ui_protocol::UiAgentArtifact>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,10 +851,10 @@ where
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AppUiCommand {
-    OpenSession(octos_core::ui_protocol::SessionOpenParams),
+    OpenSession(octos_ui_protocol::ui_protocol::SessionOpenParams),
     SubmitPrompt(TurnStartParams),
     InterruptTurn(TurnInterruptParams),
-    RespondApproval(octos_core::ui_protocol::ApprovalRespondParams),
+    RespondApproval(octos_ui_protocol::ui_protocol::ApprovalRespondParams),
     RespondUserQuestion(UserQuestionRespondParams),
     ListApprovalScopes(ApprovalScopesListParams),
     GetDiffPreview(DiffPreviewGetParams),
@@ -888,7 +890,7 @@ pub enum AppUiCommand {
     StartReview(ReviewStartParams),
     ListConfigCapabilities(ConfigCapabilitiesListParams),
     ReadSessionStatus(SessionStatusReadParams),
-    SessionBtw(octos_core::ui_protocol::SessionBtwParams),
+    SessionBtw(octos_ui_protocol::ui_protocol::SessionBtwParams),
     CompactContext(SessionCompactParams),
     SetCompactionMode(SessionCompactModeParams),
     ListModels(ModelListParams),
@@ -913,6 +915,9 @@ pub enum AppUiCommand {
     AuthMe(AuthMeParams),
     AuthLogout(AuthLogoutParams),
     ProfileLocalCreate(ProfileLocalCreateParams),
+    ProfileList(ProfileListParams),
+    ProfileSetDefault(ProfileSetDefaultParams),
+    ProfileDelete(ProfileDeleteParams),
     ProfileLlmCatalog(ProfileLlmCatalogParams),
     ProfileLlmList(ProfileLlmListParams),
     ProfileLlmUpsert(ProfileLlmUpsertParams),
@@ -925,6 +930,8 @@ pub enum AppUiCommand {
     SnapshotList(SnapshotListParams),
     /// #1768: restore the session workspace to a snapshot.
     SnapshotRestore(SnapshotRestoreParams),
+    /// M4: fork the active session into a child branch (`session/fork`).
+    SessionFork(octos_ui_protocol::ui_protocol::SessionForkParams),
     /// #395: prepare a peer session for `/peer` (durable brief + slug/topic).
     /// A MUTATING method — intentionally NOT listed in
     /// [`ProtocolAppUiBackend::readonly_allows_command`], so it is blocked in
@@ -957,12 +964,23 @@ pub enum AppUiCommand {
     GetSessionGoal(SessionGoalGetParams),
     SetSessionGoal(SessionGoalSetParams),
     ClearSessionGoal(SessionGoalClearParams),
+    GoalOperatorTransition(octos_ui_protocol::autonomy_rpc::GoalOperatorTransitionParams),
     CreateLoop(LoopCreateParams),
     ListLoops(LoopListParams),
     DeleteLoop(LoopIdParams),
     PauseLoop(LoopIdParams),
     ResumeLoop(LoopIdParams),
     FireLoopNow(LoopIdParams),
+    CronList(octos_ui_protocol::ui_protocol::CronListParams),
+    CronCreate(octos_ui_protocol::ui_protocol::CronCreateParams),
+    CronToggle(octos_ui_protocol::ui_protocol::CronToggleParams),
+    CronDelete(octos_ui_protocol::ui_protocol::CronDeleteParams),
+    CronRunNow(octos_ui_protocol::ui_protocol::CronRunNowParams),
+    MonitorList(octos_ui_protocol::autonomy_rpc::AutonomyListParams),
+    MonitorCreate(octos_ui_protocol::autonomy_rpc::MonitorCreateParams),
+    MonitorPause(octos_ui_protocol::autonomy_rpc::MonitorIdParams),
+    MonitorResume(octos_ui_protocol::autonomy_rpc::MonitorIdParams),
+    MonitorDelete(octos_ui_protocol::autonomy_rpc::MonitorIdParams),
     /// `!`-bang client-local shell exec (Claude Code's `!` model). Runs a
     /// native shell command on the machine octoscode runs on — NOT the
     /// agent's sandboxed server `shell` tool — so it intentionally bypasses
@@ -981,40 +999,44 @@ pub enum AppUiCommand {
 impl AppUiCommand {
     pub fn method(&self) -> &'static str {
         match self {
-            Self::OpenSession(_) => octos_core::ui_protocol::methods::SESSION_OPEN,
-            Self::SubmitPrompt(_) => octos_core::ui_protocol::methods::TURN_START,
-            Self::InterruptTurn(_) => octos_core::ui_protocol::methods::TURN_INTERRUPT,
-            Self::RespondApproval(_) => octos_core::ui_protocol::methods::APPROVAL_RESPOND,
-            Self::RespondUserQuestion(_) => octos_core::ui_protocol::methods::USER_QUESTION_RESPOND,
-            Self::ListApprovalScopes(_) => octos_core::ui_protocol::methods::APPROVAL_SCOPES_LIST,
-            Self::GetDiffPreview(_) => octos_core::ui_protocol::methods::DIFF_PREVIEW_GET,
-            Self::GetWorkspaceDiff { .. } => "diff/workspace/get",
-            Self::ListTasks(_) => octos_core::ui_protocol::methods::TASK_LIST,
-            Self::CancelTask(_) => octos_core::ui_protocol::methods::TASK_CANCEL,
-            Self::RestartTaskFromNode(_) => {
-                octos_core::ui_protocol::methods::TASK_RESTART_FROM_NODE
+            Self::OpenSession(_) => octos_ui_protocol::ui_protocol::methods::SESSION_OPEN,
+            Self::SubmitPrompt(_) => octos_ui_protocol::ui_protocol::methods::TURN_START,
+            Self::InterruptTurn(_) => octos_ui_protocol::ui_protocol::methods::TURN_INTERRUPT,
+            Self::RespondApproval(_) => octos_ui_protocol::ui_protocol::methods::APPROVAL_RESPOND,
+            Self::RespondUserQuestion(_) => {
+                octos_ui_protocol::ui_protocol::methods::USER_QUESTION_RESPOND
             }
-            Self::ReadTaskOutput(_) => octos_core::ui_protocol::methods::TASK_OUTPUT_READ,
+            Self::ListApprovalScopes(_) => {
+                octos_ui_protocol::ui_protocol::methods::APPROVAL_SCOPES_LIST
+            }
+            Self::GetDiffPreview(_) => octos_ui_protocol::ui_protocol::methods::DIFF_PREVIEW_GET,
+            Self::GetWorkspaceDiff { .. } => "diff/workspace/get",
+            Self::ListTasks(_) => octos_ui_protocol::ui_protocol::methods::TASK_LIST,
+            Self::CancelTask(_) => octos_ui_protocol::ui_protocol::methods::TASK_CANCEL,
+            Self::RestartTaskFromNode(_) => {
+                octos_ui_protocol::ui_protocol::methods::TASK_RESTART_FROM_NODE
+            }
+            Self::ReadTaskOutput(_) => octos_ui_protocol::ui_protocol::methods::TASK_OUTPUT_READ,
             Self::ReadTaskArtifact(_) => APPUI_METHOD_TASK_ARTIFACT_READ,
             Self::HydrateSession(_) => APPUI_METHOD_SESSION_HYDRATE,
-            Self::ListSessions(_) => octos_core::ui_protocol::methods::SESSION_LIST,
+            Self::ListSessions(_) => octos_ui_protocol::ui_protocol::methods::SESSION_LIST,
             Self::LaunchResolve(_) => APPUI_METHOD_LAUNCH_RESOLVE,
-            Self::SessionRollback(_) => octos_core::ui_protocol::methods::SESSION_ROLLBACK,
+            Self::SessionRollback(_) => octos_ui_protocol::ui_protocol::methods::SESSION_ROLLBACK,
             Self::GetThreadGraph(_) => APPUI_METHOD_THREAD_GRAPH_GET,
             Self::GetTurnState(_) => APPUI_METHOD_TURN_STATE_GET,
             Self::StartReview(_) => APPUI_METHOD_REVIEW_START,
             Self::ListConfigCapabilities(_) => APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
             Self::ReadSessionStatus(_) => APPUI_METHOD_SESSION_STATUS_READ,
-            Self::SessionBtw(_) => octos_core::ui_protocol::methods::SESSION_BTW,
+            Self::SessionBtw(_) => octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
             Self::CompactContext(_) => APPUI_METHOD_SESSION_COMPACT,
             Self::SetCompactionMode(_) => APPUI_METHOD_SESSION_COMPACT_MODE_SET,
             Self::ListModels(_) | Self::ProfileLlmList(_) => APPUI_METHOD_MODEL_LIST,
             Self::SelectModel(_) | Self::ProfileLlmSelect(_) => APPUI_METHOD_MODEL_SELECT,
             Self::ListPermissionProfiles(_) => {
-                octos_core::ui_protocol::methods::PERMISSION_PROFILE_LIST
+                octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_LIST
             }
             Self::SetPermissionProfile(_) => {
-                octos_core::ui_protocol::methods::PERMISSION_PROFILE_SET
+                octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_SET
             }
             Self::ListMcpStatus(_) => APPUI_METHOD_MCP_STATUS_LIST,
             Self::ListToolStatus(_) => APPUI_METHOD_TOOL_STATUS_LIST,
@@ -1034,6 +1056,11 @@ impl AppUiCommand {
             Self::AuthMe(_) => APPUI_METHOD_AUTH_ME,
             Self::AuthLogout(_) => APPUI_METHOD_AUTH_LOGOUT,
             Self::ProfileLocalCreate(_) => APPUI_METHOD_PROFILE_LOCAL_CREATE,
+            Self::ProfileList(_) => octos_ui_protocol::ui_protocol::methods::PROFILE_LIST,
+            Self::ProfileSetDefault(_) => {
+                octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT
+            }
+            Self::ProfileDelete(_) => octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE,
             Self::ProfileLlmCatalog(_) => APPUI_METHOD_PROFILE_LLM_CATALOG,
             Self::ProfileLlmUpsert(_) => APPUI_METHOD_PROFILE_LLM_UPSERT,
             Self::ProfileLlmDelete(_) => APPUI_METHOD_PROFILE_LLM_DELETE,
@@ -1042,6 +1069,7 @@ impl AppUiCommand {
             Self::ProfileSubProvidersList(_) => APPUI_METHOD_PROFILE_SUB_PROVIDERS_LIST,
             Self::SnapshotList(_) => APPUI_METHOD_SNAPSHOT_LIST,
             Self::SnapshotRestore(_) => APPUI_METHOD_SNAPSHOT_RESTORE,
+            Self::SessionFork(_) => octos_ui_protocol::ui_protocol::methods::SESSION_FORK,
             Self::PeerPrepare(_) => APPUI_METHOD_PEER_PREPARE,
             Self::TurnSteer(_) => APPUI_METHOD_TURN_STEER,
             Self::PeerGather(_) => APPUI_METHOD_PEER_GATHER,
@@ -1062,12 +1090,25 @@ impl AppUiCommand {
             Self::GetSessionGoal(_) => APPUI_METHOD_SESSION_GOAL_GET,
             Self::SetSessionGoal(_) => APPUI_METHOD_SESSION_GOAL_SET,
             Self::ClearSessionGoal(_) => APPUI_METHOD_SESSION_GOAL_CLEAR,
+            Self::GoalOperatorTransition(_) => {
+                octos_ui_protocol::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION
+            }
             Self::CreateLoop(_) => APPUI_METHOD_LOOP_CREATE,
             Self::ListLoops(_) => APPUI_METHOD_LOOP_LIST,
             Self::DeleteLoop(_) => APPUI_METHOD_LOOP_DELETE,
             Self::PauseLoop(_) => APPUI_METHOD_LOOP_PAUSE,
             Self::ResumeLoop(_) => APPUI_METHOD_LOOP_RESUME,
             Self::FireLoopNow(_) => APPUI_METHOD_LOOP_FIRE_NOW,
+            Self::CronList(_) => octos_ui_protocol::ui_protocol::methods::CRON_LIST,
+            Self::CronCreate(_) => octos_ui_protocol::ui_protocol::methods::CRON_CREATE,
+            Self::CronToggle(_) => octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE,
+            Self::CronDelete(_) => octos_ui_protocol::ui_protocol::methods::CRON_DELETE,
+            Self::CronRunNow(_) => octos_ui_protocol::ui_protocol::methods::CRON_RUN_NOW,
+            Self::MonitorList(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_LIST,
+            Self::MonitorCreate(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_CREATE,
+            Self::MonitorPause(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_PAUSE,
+            Self::MonitorResume(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_RESUME,
+            Self::MonitorDelete(_) => octos_ui_protocol::ui_protocol::methods::MONITOR_DELETE,
             // `!`-bang local exec never crosses the wire; the event loop
             // intercepts it before backend dispatch. This pseudo
             // method only exists so diagnostics can name the command.
@@ -1492,7 +1533,7 @@ pub struct SessionUsageStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCursorStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<octos_core::ui_protocol::UiCursor>,
+    pub cursor: Option<octos_ui_protocol::ui_protocol::UiCursor>,
     #[serde(default)]
     pub healthy: bool,
     #[serde(default)]
@@ -1799,6 +1840,39 @@ impl ContextCacheDiagnostics {
             && self.last_cache_invalidation_reason.is_none()
             && self.semantic_head_id.is_none()
             && self.semantic_head_kind.is_none()
+    }
+
+    /// Build sanitized, length-bounded display diagnostics directly from the
+    /// typed `UiContextState` fields provided by `octos-ui-protocol`.
+    pub fn from_ui_context_state(
+        state: &octos_ui_protocol::ui_protocol::UiContextState,
+    ) -> Option<Self> {
+        fn sanitize_label(raw: Option<&str>) -> Option<String> {
+            const MAX_DIAGNOSTIC_CHARS: usize = 256;
+            let raw = raw?;
+            let sanitized = crate::sanitize::strip_terminal_controls(raw);
+            let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized.is_empty() {
+                return None;
+            }
+            let mut chars = normalized.chars();
+            let bounded: String = chars.by_ref().take(MAX_DIAGNOSTIC_CHARS).collect();
+            Some(if chars.next().is_some() {
+                format!("{bounded}…")
+            } else {
+                bounded
+            })
+        }
+
+        let diagnostics = Self {
+            cache_epoch_id: sanitize_label(state.cache_epoch_id.as_deref()),
+            last_cache_invalidation_reason: sanitize_label(
+                state.last_cache_invalidation_reason.as_deref(),
+            ),
+            semantic_head_id: sanitize_label(state.semantic_head_id.as_deref()),
+            semantic_head_kind: sanitize_label(state.semantic_head_kind.as_deref()),
+        };
+        (!diagnostics.is_empty()).then_some(diagnostics)
     }
 }
 
@@ -2374,7 +2448,7 @@ pub enum OnboardingAction {
     ResetWorkspace,
     /// M22-D: stage a permission-profile update to apply after the
     /// first session opens. `None` clears the staged choice.
-    StagePermissionProfile(Option<octos_core::ui_protocol::PermissionProfileUpdate>),
+    StagePermissionProfile(Option<octos_ui_protocol::ui_protocol::PermissionProfileUpdate>),
     /// M22-F: render the doctor report (pass/warn/fail/skip per
     /// onboarding category) in the status line and as an
     /// activity entry.
@@ -2638,7 +2712,7 @@ pub struct OnboardingWizardState {
     /// After `session/open` succeeds and `permission/profile/set`
     /// is supported, the store sends the staged update; the
     /// server's runtime policy stamp is the final authority.
-    pub staged_permission_profile: Option<octos_core::ui_protocol::PermissionProfileUpdate>,
+    pub staged_permission_profile: Option<octos_ui_protocol::ui_protocol::PermissionProfileUpdate>,
     /// M22-D: human-readable mismatch reason when the runtime
     /// policy stamp diverges from the staged permission profile
     /// (server clamped or rejected the user's choice). `None`
@@ -4780,6 +4854,12 @@ pub struct AppState {
     /// also drives the `*` current marker in the `/theme` menu.
     pub theme: crate::cli::ThemeName,
     pub sessions: Vec<SessionView>,
+    /// Monotonic counter bumped whenever committed session messages may have
+    /// changed through `Store`. Paired with `messages_revision_tracked`, lets
+    /// `ScrollbackTracker::sync` skip O(N) full-history hashing on hot
+    /// streaming/typing/tick frames.
+    pub messages_revision: u64,
+    pub messages_revision_tracked: bool,
     /// Latest whole-job orchestration status per session (`session/orchestration`).
     /// Drives the composer top-border job indicator; absent/`active:false` hides it.
     pub orchestration: std::collections::HashMap<SessionKey, SessionOrchestrationEvent>,
@@ -4861,7 +4941,7 @@ pub struct AppState {
     /// (gateway/profile) default. Only affects thinking-capable models.
     /// Preserved across `Snapshot` replays (see `apply_event`).
     pub session_reasoning_effort:
-        std::collections::HashMap<SessionKey, octos_core::ui_protocol::ReasoningEffortLevel>,
+        std::collections::HashMap<SessionKey, octos_ui_protocol::ui_protocol::ReasoningEffortLevel>,
     /// Per-session opt-in to render the committed `reasoning_content` as a
     /// capped "· reasoning" block in the transcript. Absent/false = the
     /// codex-style quiet default (spinner + inspector only). Toggled from the
@@ -5024,6 +5104,63 @@ pub struct AppState {
     pub git: GitPaneState,
     pub composer: String,
     pub composer_cursor: Option<usize>,
+    /// Sticky display-width column preserved across consecutive Up/Down
+    /// vertical cursor motions inside multi-line composer drafts.
+    pub composer_sticky_col: Option<usize>,
+    /// Bounded undo/redo stack for the active session's composer buffer.
+    pub composer_undo: crate::composer::ComposerUndoStack,
+    /// Per-session stashed undo/redo stacks so switching sessions never leaks
+    /// undo history across drafts.
+    pub composer_undo_by_session:
+        std::collections::HashMap<SessionKey, crate::composer::ComposerUndoStack>,
+    /// Bounded Emacs-style kill ring (`Ctrl+K`/`Ctrl+U`/`Ctrl+W`/`dd`).
+    pub composer_kill_ring: crate::composer::ComposerKillRing,
+    /// Active keymap configuration (loaded from `~/.config/octoscode/keymap.toml`).
+    pub keymap: crate::keymap_config::KeymapConfig,
+    /// Armed leader-key timestamp (set when `Ctrl+X` has no pending prompt to send).
+    pub leader_pending_since: Option<std::time::Instant>,
+    /// Flag polled by the event loop to cleanly suspend the TUI and open `$EDITOR`.
+    pub pending_external_editor: bool,
+    /// Whether the host terminal window currently has OS focus (for OSC 9/777).
+    pub terminal_focused: bool,
+    /// Inline transcript search overlay state (`Ctrl+X f`).
+    pub transcript_search: TranscriptSearchState,
+    /// Inline fuzzy reverse-history search state (`Ctrl+R` / `Ctrl+X r`).
+    pub history_search: HistorySearchState,
+    /// Active coding mode (`Build` / `Plan` / `Review`, toggled via `Shift+Tab` or `/mode`).
+    pub coding_mode: CodingMode,
+    /// Per-session `pre-restore` snapshot IDs recorded after `/undo` restores so `/redo` steps forward safely.
+    pub snapshot_redo_by_session: std::collections::HashMap<SessionKey, Vec<String>>,
+    /// In-flight `snapshot/restore` request metadata so `/redo` only pops on confirmed success
+    /// and `/undo` captures the newly created `pre-restore` snapshot ID.
+    pub pending_snapshot_restore: Option<PendingSnapshotRestore>,
+    /// Latest workspace toolchain/LSP diagnostic scan result (`/diagnostics`).
+    pub workspace_diagnostics: Option<crate::lsp_diag::WorkspaceDiagnostics>,
+    /// Flag polled by the event loop to kick off a non-blocking background diagnostics scan.
+    pub pending_diagnostics_scan: bool,
+    /// Optional active native multi-field form overlay (`MenuFormState`).
+    pub active_form: Option<crate::local_probe::MenuFormState>,
+    /// Explicit `--cwd` passed at CLI launch (used for local workflows before fallback to process cwd).
+    pub launch_cwd: Option<std::path::PathBuf>,
+    /// Optional `--model` / `--provider` launch override armed until the initial session hydrates.
+    pub startup_model_override: Option<(String, Option<String>)>,
+    /// True when `--continue` was passed at launch to auto-open the most recent session.
+    pub startup_continue_last: bool,
+    /// True when `--fork` was passed at launch to branch the initial session after hydration.
+    pub startup_fork_session: bool,
+    /// Per-session OASP & prompt KV-cache telemetry (hit rate, L1 residency, -32010 evictions).
+    pub oasp_telemetry:
+        std::collections::HashMap<SessionKey, crate::oasp_telemetry::OaspSessionTelemetry>,
+    /// Unified Multi-Agent & Swarm Cockpit overlay state (`/swarm`, `Ctrl+X a`).
+    pub swarm_cockpit: crate::swarm_cockpit::SwarmCockpitState,
+    /// Interactive `/artifact` picker & GFM/Mermaid preview overlay state.
+    pub artifact_picker: crate::artifacts_view::ArtifactPickerState,
+    /// Whether the live `plan/updated` checklist HUD chip is collapsed (`/plan hud`).
+    pub plan_hud_collapsed: bool,
+    /// Cached zero-token monitor watchers (`monitor/list`, `monitor/updated`).
+    pub monitors: Vec<octos_ui_protocol::ui_protocol::UiMonitorRecord>,
+    /// Last reported cron job count (`cron/list`).
+    pub cron_jobs_count: Option<usize>,
     /// True when the composer currently holds a large UNEDITED paste, so it
     /// renders as a compact `[paste]` block. Set only by the paste path (real
     /// paste events), cleared on any manual edit (type/delete/clear/submit) —
@@ -6140,6 +6277,10 @@ impl TaskOutputDetailState {
         self.task_id = Some(task_id);
         self.title = title;
         self.output = output;
+        octos_client_protocol::clamp_bounded_utf8(
+            &mut self.output,
+            octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+        );
         self.cursor = cursor;
         self.scroll = 0;
     }
@@ -6155,7 +6296,11 @@ impl TaskOutputDetailState {
     }
 
     pub fn append_output(&mut self, text: &str, cursor: OutputCursor) {
-        self.output.push_str(text);
+        octos_client_protocol::append_bounded_utf8(
+            &mut self.output,
+            text,
+            octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+        );
         self.cursor = Some(cursor);
         self.scroll = 0;
     }
@@ -6186,7 +6331,7 @@ impl ArtifactDetailState {
     pub fn open_agent_artifact(
         &mut self,
         agent_id: &str,
-        artifact: &octos_core::ui_protocol::UiAgentArtifact,
+        artifact: &octos_ui_protocol::ui_protocol::UiAgentArtifact,
         content: Option<String>,
     ) {
         self.active = true;
@@ -6201,7 +6346,7 @@ impl ArtifactDetailState {
     pub fn open_task_artifact(
         &mut self,
         task_id: &TaskId,
-        artifact: &octos_core::ui_protocol::TaskArtifactRecord,
+        artifact: &octos_ui_protocol::ui_protocol::TaskArtifactRecord,
         content: Option<String>,
     ) {
         self.active = true;
@@ -6531,6 +6676,146 @@ pub fn transcript_wrap_width_for(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
 }
 
+/// Tracks an in-flight `snapshot/restore` so the store knows whether it was an
+/// undo (record the server's new `pre-restore` snapshot) or a redo (pop only on
+/// confirmed success, keeping the redo entry intact on failure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSnapshotRestore {
+    pub session_id: SessionKey,
+    pub target_snapshot_id: String,
+    pub is_redo: bool,
+    pub previous_snapshot_ids: Vec<String>,
+}
+
+/// Operator coding workflow mode toggled via `Shift+Tab`, `Ctrl+X m`, or `/mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodingMode {
+    /// Full agent build/edit mode (default).
+    #[default]
+    Build,
+    /// Read-only architectural planning mode.
+    Plan,
+    /// Critical code review mode (report defects without mutating files).
+    Review,
+}
+
+impl CodingMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Build => Self::Plan,
+            Self::Plan => Self::Review,
+            Self::Review => Self::Build,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Plan => "plan",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Build => "BUILD",
+            Self::Plan => "PLAN",
+            Self::Review => "REVIEW",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "build" | "code" | "edit" => Some(Self::Build),
+            "plan" | "architect" => Some(Self::Plan),
+            "review" | "audit" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn to_work_mode(self) -> octos_ui_protocol::ui_protocol::WorkMode {
+        match self {
+            Self::Build => octos_ui_protocol::ui_protocol::WorkMode::Code,
+            Self::Plan | Self::Review => octos_ui_protocol::ui_protocol::WorkMode::Chat,
+        }
+    }
+
+    /// Optional read-only instruction directive prepended to user prompts in
+    /// Plan/Review modes so the backend respects operator intent even when a
+    /// server does not yet switch tool policy per-turn.
+    pub fn prompt_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Build => None,
+            Self::Plan => Some("[PLAN MODE — Read-only architectural planning. Analyze and propose a step-by-step plan without modifying files or running mutating commands.]
+
+"),
+            Self::Review => Some("[REVIEW MODE — Read-only critical code review. Identify bugs, security issues, and regressions with file/line references without editing files.]
+
+"),
+        }
+    }
+}
+
+/// Inline transcript search bar state (`Ctrl+X f`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptSearchState {
+    pub active: bool,
+    pub query: String,
+    /// `(message_index, excerpt)` matches in the active session's transcript.
+    pub matches: Vec<(usize, String)>,
+    pub selected: usize,
+}
+
+impl TranscriptSearchState {
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + 1) % self.matches.len();
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
+        }
+    }
+}
+
+/// Inline reverse-history fuzzy search bar state (`Ctrl+R` / `Ctrl+X r`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistorySearchState {
+    pub active: bool,
+    pub query: String,
+    pub stashed_draft: String,
+    pub matches: Vec<String>,
+    pub selected: usize,
+}
+
+impl HistorySearchState {
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + 1) % self.matches.len();
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.matches.is_empty() {
+            self.selected = (self.selected + self.matches.len() - 1) % self.matches.len();
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&str> {
+        self.matches.get(self.selected).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffPreviewPaneState {
     pub workspace: bool,
@@ -6546,6 +6831,8 @@ pub struct DiffPreviewPaneState {
     pub preview: Option<DiffPreview>,
     pub error: Option<String>,
     pub scroll: usize,
+    /// Horizontal pan offset (display columns) for wide lines in the diff modal.
+    pub scroll_x: usize,
     pub selected_file: usize,
     pub selected_hunk: usize,
     /// `v` toggles unified <-> side-by-side while the preview is open. A view
@@ -6579,6 +6866,7 @@ impl DiffPreviewPaneState {
             preview: None,
             error: None,
             scroll: 0,
+            scroll_x: 0,
             selected_file: 0,
             selected_hunk: 0,
             side_by_side: self.side_by_side,
@@ -6612,6 +6900,7 @@ impl DiffPreviewPaneState {
         self.preview = Some(result.preview);
         self.error = None;
         self.scroll = 0;
+        self.scroll_x = 0;
         self.clamp_selection();
     }
 
@@ -6654,6 +6943,14 @@ impl DiffPreviewPaneState {
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    pub fn scroll_right(&mut self, cols: usize) {
+        self.scroll_x = self.scroll_x.saturating_add(cols).min(4_096);
+    }
+
+    pub fn scroll_left(&mut self, cols: usize) {
+        self.scroll_x = self.scroll_x.saturating_sub(cols);
     }
 
     pub fn select_next_hunk(&mut self) {
@@ -7234,6 +7531,8 @@ impl AppState {
         Self {
             theme: crate::cli::ThemeName::default(),
             sessions,
+            messages_revision: 0,
+            messages_revision_tracked: false,
             orchestration: std::collections::HashMap::new(),
             session_usage: std::collections::HashMap::new(),
             session_context_window: std::collections::HashMap::new(),
@@ -7285,6 +7584,32 @@ impl AppState {
             git: panes.git,
             composer: String::new(),
             composer_cursor: None,
+            composer_sticky_col: None,
+            composer_undo: crate::composer::ComposerUndoStack::default(),
+            composer_undo_by_session: std::collections::HashMap::new(),
+            composer_kill_ring: crate::composer::ComposerKillRing::default(),
+            keymap: crate::keymap_config::KeymapConfig::default(),
+            leader_pending_since: None,
+            pending_external_editor: false,
+            terminal_focused: true,
+            transcript_search: TranscriptSearchState::default(),
+            history_search: HistorySearchState::default(),
+            coding_mode: CodingMode::Build,
+            snapshot_redo_by_session: std::collections::HashMap::new(),
+            pending_snapshot_restore: None,
+            workspace_diagnostics: None,
+            pending_diagnostics_scan: false,
+            active_form: None,
+            launch_cwd: None,
+            startup_model_override: None,
+            startup_continue_last: false,
+            startup_fork_session: false,
+            oasp_telemetry: std::collections::HashMap::new(),
+            swarm_cockpit: crate::swarm_cockpit::SwarmCockpitState::default(),
+            artifact_picker: crate::artifacts_view::ArtifactPickerState::default(),
+            plan_hud_collapsed: false,
+            monitors: Vec::new(),
+            cron_jobs_count: None,
             composer_pasted: false,
             composer_paste_span: None,
             composer_drafts: Vec::new(),
@@ -7469,7 +7794,7 @@ impl AppState {
     pub fn set_session_agents(
         &mut self,
         session_id: &SessionKey,
-        agents: Vec<octos_core::ui_protocol::UiAgentRecord>,
+        agents: Vec<octos_ui_protocol::ui_protocol::UiAgentRecord>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
         entry.agents = agents;
@@ -7485,7 +7810,7 @@ impl AppState {
     pub fn upsert_session_agent(
         &mut self,
         session_id: &SessionKey,
-        agent: octos_core::ui_protocol::UiAgentRecord,
+        agent: octos_ui_protocol::ui_protocol::UiAgentRecord,
     ) {
         // Agent Dock unread (#323): a LIVE transition into a terminal status
         // while the user is not viewing this agent marks it unseen — the
@@ -7577,7 +7902,7 @@ impl AppState {
     pub fn set_session_loops(
         &mut self,
         session_id: &SessionKey,
-        loops: Vec<octos_core::ui_protocol::UiLoopRecord>,
+        loops: Vec<octos_ui_protocol::ui_protocol::UiLoopRecord>,
     ) -> usize {
         let entry = self.session_autonomy_mut(session_id);
         entry.loops = loops
@@ -7592,7 +7917,7 @@ impl AppState {
     pub fn upsert_session_loop(
         &mut self,
         session_id: &SessionKey,
-        loop_state: octos_core::ui_protocol::UiLoopRecord,
+        loop_state: octos_ui_protocol::ui_protocol::UiLoopRecord,
     ) {
         let entry = self.session_autonomy_mut(session_id);
         if loop_state.status == "deleted" {
@@ -7627,7 +7952,7 @@ impl AppState {
     pub fn set_session_goal(
         &mut self,
         session_id: &SessionKey,
-        goal: Option<octos_core::ui_protocol::UiGoalRecord>,
+        goal: Option<octos_ui_protocol::ui_protocol::UiGoalRecord>,
         transition_actor: Option<String>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
@@ -7682,7 +8007,7 @@ impl AppState {
     pub fn set_session_plan(
         &mut self,
         session_id: &SessionKey,
-        plan: Option<octos_core::ui_protocol::UiPlanRecord>,
+        plan: Option<octos_ui_protocol::ui_protocol::UiPlanRecord>,
         turn_id: Option<TurnId>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
@@ -7734,9 +8059,13 @@ impl AppState {
         &mut self,
         session_id: &SessionKey,
         agent_id: &str,
-        text: String,
+        mut text: String,
         cursor: OutputCursor,
     ) {
+        octos_client_protocol::clamp_bounded_utf8(
+            &mut text,
+            octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+        );
         let entry = self.session_autonomy_mut(session_id);
         if let Some(pos) = entry
             .agent_outputs
@@ -7777,14 +8106,27 @@ impl AppState {
             if cursor.offset < cache.cursor.offset {
                 // Backend rewound; replace.
                 cache.text = text.to_string();
+                octos_client_protocol::clamp_bounded_utf8(
+                    &mut cache.text,
+                    octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+                );
             } else {
-                cache.text.push_str(text);
+                octos_client_protocol::append_bounded_utf8(
+                    &mut cache.text,
+                    text,
+                    octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+                );
             }
             cache.cursor = cursor;
         } else {
+            let mut bounded = text.to_string();
+            octos_client_protocol::clamp_bounded_utf8(
+                &mut bounded,
+                octos_client_protocol::MAX_TASK_OUTPUT_BYTES,
+            );
             entry.agent_outputs.push(AutonomyAgentOutputCache {
                 agent_id: agent_id.to_string(),
-                text: text.to_string(),
+                text: bounded,
                 cursor,
             });
         }
@@ -7868,7 +8210,7 @@ impl AppState {
         &mut self,
         session_id: &SessionKey,
         agent_id: &str,
-        artifacts: Vec<octos_core::ui_protocol::UiAgentArtifact>,
+        artifacts: Vec<octos_ui_protocol::ui_protocol::UiAgentArtifact>,
     ) {
         let entry = self.session_autonomy_mut(session_id);
         if let Some(pos) = entry
@@ -8163,9 +8505,262 @@ impl AppState {
     /// `peer_send_input`) and a focused peer's output is kept out of the
     /// master's immutable native scrollback. A non-peer or absent focus reads
     /// `false`.
+    #[inline]
+    pub fn bump_messages_revision(&mut self) {
+        self.messages_revision = self.messages_revision.wrapping_add(1);
+    }
+
+    /// Single source of truth for whether a session is an opened peer session
+    /// (replacing fragile `topic().starts_with("peer-")` heuristics).
+    #[inline]
+    pub fn is_peer_session(&self, session_id: &SessionKey) -> bool {
+        self.opened_peer_sessions.contains(session_id)
+    }
+
     pub fn focused_session_is_peer(&self) -> bool {
         self.active_session()
-            .is_some_and(|session| self.opened_peer_sessions.contains(&session.id))
+            .is_some_and(|session| self.is_peer_session(&session.id))
+    }
+
+    /// Merge a server `AppUiSnapshot` into `self` IN PLACE, updating ONLY
+    /// server-owned snapshot fields (`sessions`, `selected_session`, `status`,
+    /// `target`, `readonly`, derived panes & run_state) while preserving all
+    /// client-local UI, peer, autonomy, aside, theme, and history state with
+    /// zero 45-field deep clones and zero accidental clobbering.
+    pub fn apply_snapshot_in_place(&mut self, snapshot: AppUiSnapshot) {
+        let panes = SnapshotPaneSeed::from_snapshot(&snapshot);
+        let selected_session = if snapshot.sessions.is_empty() {
+            0
+        } else {
+            snapshot.selected_session.min(snapshot.sessions.len() - 1)
+        };
+        self.sessions = snapshot.sessions;
+        self.selected_session = selected_session;
+        self.selected_task = 0;
+        self.status = snapshot.status;
+        self.target = snapshot.target;
+        self.readonly = snapshot.readonly;
+        self.artifacts = panes.artifacts;
+        self.workspace = panes.workspace;
+        self.git = panes.git;
+        self.run_state = initial_run_state(&self.sessions, self.selected_session);
+        self.run_state_started_at = self.run_state.is_active().then(Instant::now);
+
+        // Deliberate reconnect resets:
+        // - Drop provider catalog so a restarted/upgraded server's key-env
+        //   markers are refetched freshly.
+        // - Reset history browsing cursor (keeping entries intact).
+        // - Clear transient in-flight hydrate/modal latches tied to the prior
+        //   snapshot view.
+        self.profile_llm_catalog = None;
+        self.composer_history.reset_navigation();
+        self.hydrate_in_flight.clear();
+        self.approval = None;
+        self.user_question = None;
+
+        // A live reply carried by the snapshot was produced by the currently
+        // connected child — stamp it under the current connection epoch.
+        for session in &self.sessions {
+            if session.live_reply.is_some() {
+                self.live_reply_epochs
+                    .insert(session.id.clone(), self.connection_epoch);
+            }
+        }
+
+        // Settle staged gates and retained steers reflected by canonical
+        // snapshot history BEFORE restoring un-echoed optimistic user rows.
+        self.settle_staged_gates_reflected_by_snapshot();
+        let session_ids: Vec<SessionKey> = self
+            .sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+        for session_id in &session_ids {
+            self.settle_retained_steers_reflected_by_history(session_id);
+        }
+        // Temporarily detach `background_completion_rows` across
+        // `restore_optimistic_user_messages` (O(1) move, zero clone) so
+        // pre-attached row indices are not double-shifted when optimistic rows
+        // are re-inserted onto a fresh legacy snapshot.
+        let prior_background_completion_rows = std::mem::take(&mut self.background_completion_rows);
+        self.restore_optimistic_user_messages();
+        self.background_completion_rows = prior_background_completion_rows;
+        self.prune_background_completion_rows();
+        self.bump_messages_revision();
+    }
+
+    /// Resolve the active workspace root for local workflows (`/init`,
+    /// `/diagnostics`, custom commands, `/rules`, `@` file picker):
+    /// active session runtime workspace/cwd -> workspace pane root -> CLI `--cwd` -> process cwd.
+    pub fn effective_workspace_root(&self) -> Option<std::path::PathBuf> {
+        self.active_session()
+            .and_then(|session| self.runtime_status_for(&session.id))
+            .and_then(|status| status.workspace_root.as_deref().or(status.cwd.as_deref()))
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                let root = self.workspace.root.as_str();
+                (!root.is_empty())
+                    .then(|| std::path::PathBuf::from(root))
+                    .filter(|path| path.is_dir())
+            })
+            .or_else(|| self.launch_cwd.clone().filter(|path| path.is_dir()))
+            .or_else(|| std::env::current_dir().ok())
+    }
+
+    /// Atomically purge EVERY per-session entry across all state maps/vecs for
+    /// a permanently closed session (e.g. `peer/closed`), eliminating memory
+    /// leaks across long multi-agent runs.
+    pub fn purge_session_state(&mut self, session_id: &SessionKey) {
+        self.workspace_teams.remove(session_id);
+        self.orchestration.remove(session_id);
+        self.session_usage.remove(session_id);
+        self.session_context_window.remove(session_id);
+        self.oasp_telemetry.remove(session_id);
+        self.completed_turns.remove(session_id);
+        self.live_reply_epochs.remove(session_id);
+        self.errored_turns.remove(session_id);
+        self.session_retry.remove(session_id);
+        self.session_status_word.remove(session_id);
+        self.session_reasoning_effort.remove(session_id);
+        self.session_reasoning_display.remove(session_id);
+        self.finalized_by_switch.remove(session_id);
+        self.loop_fire_counts
+            .retain(|(sid, _), _| sid != session_id);
+        self.loop_attributed_turns
+            .retain(|(sid, _)| sid != session_id);
+        self.pending_loop_attribution.remove(session_id);
+        if self.pending_loop_list_menu.as_ref() == Some(session_id) {
+            self.pending_loop_list_menu = None;
+        }
+        self.composer_drafts
+            .retain(|draft| &draft.session_id != session_id);
+        self.composer_undo_by_session.remove(session_id);
+        self.snapshot_redo_by_session.remove(session_id);
+        if self
+            .pending_snapshot_restore
+            .as_ref()
+            .is_some_and(|p| &p.session_id == session_id)
+        {
+            self.pending_snapshot_restore = None;
+        }
+        self.pending_messages_by_session.remove(session_id);
+        self.staged_submit_in_flight.remove(session_id);
+        self.optimistic_user_messages
+            .retain(|m| &m.session_id != session_id);
+        self.turn_prompt_anchors
+            .retain(|a| &a.session_id != session_id);
+        self.live_reply_segment_boundaries
+            .retain(|(sid, _), _| sid != session_id);
+        self.v2_live_assistant_segments
+            .retain(|(sid, _), _| sid != session_id);
+        self.assistant_projection_lanes
+            .retain(|(sid, _), _| sid != session_id);
+        self.v2_turn_ids.retain(|(sid, _), _| sid != session_id);
+        self.stale_hydrate_refreshes
+            .retain(|(sid, _, _)| sid != session_id);
+        self.live_reasoning.retain(|(sid, _), _| sid != session_id);
+        self.live_compaction.remove(session_id);
+        self.background_activity.remove(session_id);
+        self.pre_token_turns.remove(session_id);
+        self.interrupted_turns.remove(session_id);
+        self.unhealthy_cursors.remove(session_id);
+        self.interrupt_dropped_output
+            .retain(|(sid, _)| sid != session_id);
+        self.last_started_turn.remove(session_id);
+        self.phantom_probe_sent.remove(session_id);
+        self.hydrate_in_flight.remove(session_id);
+        self.unread_turns.remove(session_id);
+        self.pending_turn_steers
+            .retain(|s| &s.session_id != session_id);
+        self.retained_steers.retain(|s| &s.session_id != session_id);
+        self.pending_session_approvals.remove(session_id);
+        self.pending_session_questions.remove(session_id);
+        self.task_output_cursors
+            .retain(|c| &c.session_id != session_id);
+        self.turn_activity_logs
+            .retain(|log| &log.session_id != session_id);
+        self.turn_activity_summaries
+            .retain(|summary| &summary.session_id != session_id);
+        self.applied_hydrate_tool_envelopes
+            .retain(|(sid, _, _)| sid != &session_id.0);
+        self.background_completion_rows
+            .retain(|(sid, _), _| sid != session_id);
+        self.turn_started_at.retain(|(sid, _), _| sid != session_id);
+        self.btw_asides.remove(session_id);
+        self.permission_profiles
+            .retain(|p| &p.session_id != session_id);
+        self.session_runtime_statuses
+            .retain(|s| &s.session_id != session_id);
+        self.session_model_catalogs
+            .retain(|c| &c.session_id != session_id);
+        self.session_mcp_catalogs
+            .retain(|c| &c.session_id != session_id);
+        self.session_tool_catalogs
+            .retain(|c| &c.session_id != session_id);
+        self.context_lifecycle
+            .retain(|c| &c.session_id != session_id);
+        self.session_autonomy
+            .retain(|a| &a.session_id != session_id);
+        if self
+            .pending_rewind_prefill
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == session_id)
+        {
+            self.pending_rewind_prefill = None;
+        }
+        self.pending_interrupt_restores
+            .retain(|r| &r.session_id != session_id);
+        if self.task_output.session_id.as_ref() == Some(session_id) {
+            self.task_output.close();
+        }
+    }
+
+    /// Enforce strict memory bounds on long-lived turn/envelope tracking caches
+    /// across multi-hour runs while ALWAYS preserving aliases and metadata for
+    /// active/live turns (preventing mid-stream TurnId aliasing splits).
+    pub fn prune_bounded_turn_caches(&mut self) {
+        let cap = octos_client_protocol::MAX_TRACKED_TURNS;
+        let mut active_turns: std::collections::HashSet<(SessionKey, TurnId)> =
+            std::collections::HashSet::new();
+        for session in &self.sessions {
+            if let Some(live) = &session.live_reply {
+                active_turns.insert((session.id.clone(), live.turn_id.clone()));
+            }
+        }
+        for (sid, tid) in &self.last_started_turn {
+            active_turns.insert((sid.clone(), tid.clone()));
+        }
+        for (sid, tid) in self.v2_live_assistant_segments.keys() {
+            active_turns.insert((sid.clone(), tid.clone()));
+        }
+        octos_client_protocol::bound_hash_map_preserving(
+            &mut self.v2_turn_ids,
+            cap,
+            |(sid, _), tid| active_turns.contains(&(sid.clone(), tid.clone())),
+        );
+        octos_client_protocol::bound_hash_set(&mut self.applied_hydrate_tool_envelopes, cap);
+        octos_client_protocol::bound_hash_map(&mut self.loop_fire_counts, cap);
+        octos_client_protocol::bound_hash_set_preserving(
+            &mut self.loop_attributed_turns,
+            cap,
+            |key| active_turns.contains(key),
+        );
+        octos_client_protocol::bound_hash_map_preserving(
+            &mut self.turn_started_at,
+            cap,
+            |key, _| active_turns.contains(key),
+        );
+        octos_client_protocol::bound_hash_set_preserving(
+            &mut self.interrupt_dropped_output,
+            cap,
+            |key| active_turns.contains(key),
+        );
+        octos_client_protocol::bound_hash_set_preserving(
+            &mut self.stale_hydrate_refreshes,
+            cap,
+            |(sid, tid, _)| active_turns.contains(&(sid.clone(), tid.clone())),
+        );
     }
 
     /// The topmost peer with a stashed approval that is ACTUALLY VISIBLE in the
@@ -8317,6 +8912,7 @@ impl AppState {
     }
 
     pub fn restore_optimistic_user_messages(&mut self) {
+        self.bump_messages_revision();
         self.restore_optimistic_user_messages_inner(true, None, &[]);
     }
 
@@ -8660,6 +9256,7 @@ impl AppState {
         turn_id: &TurnId,
         content: &str,
     ) {
+        self.bump_messages_revision();
         let Some(position) = self
             .optimistic_user_messages
             .iter()
@@ -9535,7 +10132,7 @@ impl AppState {
 
     /// Sub-agents of the active session, in display order (stable by
     /// `agent_id`). Empty when there is no active session or it has none.
-    pub fn active_session_agents(&self) -> &[octos_core::ui_protocol::UiAgentRecord] {
+    pub fn active_session_agents(&self) -> &[octos_ui_protocol::ui_protocol::UiAgentRecord] {
         let Some(session) = self.active_session() else {
             return &[];
         };
@@ -9546,7 +10143,7 @@ impl AppState {
 
     /// Active-session loop roster for the `/loop` list menu — mirrors
     /// `active_session_agents` but for `UiLoopRecord`s.
-    pub fn active_session_loops(&self) -> &[octos_core::ui_protocol::UiLoopRecord] {
+    pub fn active_session_loops(&self) -> &[octos_ui_protocol::ui_protocol::UiLoopRecord] {
         let Some(session) = self.active_session() else {
             return &[];
         };
@@ -9651,7 +10248,7 @@ impl AppState {
     pub fn active_agent_record(
         &self,
         agent_id: &str,
-    ) -> Option<&octos_core::ui_protocol::UiAgentRecord> {
+    ) -> Option<&octos_ui_protocol::ui_protocol::UiAgentRecord> {
         self.active_session_agents()
             .iter()
             .find(|agent| agent.agent_id == agent_id)
@@ -10489,6 +11086,9 @@ impl AppState {
             return;
         };
         let text = self.composer.clone();
+        let undo_stack = std::mem::take(&mut self.composer_undo);
+        self.composer_undo_by_session
+            .insert(session_id.clone(), undo_stack);
         if let Some(draft) = self
             .composer_drafts
             .iter_mut()
@@ -10506,9 +11106,11 @@ impl AppState {
         // A restored draft is editable text, not a fresh paste — render it inline.
         self.composer_pasted = false;
         self.composer_paste_span = None;
+        self.composer_sticky_col = None;
         let Some(session_id) = self.active_session().map(|session| session.id.clone()) else {
             self.composer.clear();
             self.composer_cursor = None;
+            self.composer_undo.clear();
             return;
         };
         self.composer = self
@@ -10517,13 +11119,70 @@ impl AppState {
             .find(|draft| draft.session_id == session_id)
             .map(|draft| draft.text.clone())
             .unwrap_or_default();
+        self.composer_undo = self
+            .composer_undo_by_session
+            .remove(&session_id)
+            .unwrap_or_default();
         self.composer_cursor = None;
+    }
+
+    pub fn record_composer_undo_snapshot(&mut self) {
+        let cursor = self.composer_cursor_index();
+        self.composer_undo.record(&self.composer, cursor);
+    }
+
+    pub fn undo_composer(&mut self) -> bool {
+        let cursor = self.composer_cursor_index();
+        let Some(prev) = self.composer_undo.undo(&self.composer, cursor) else {
+            return false;
+        };
+        self.composer = prev.text;
+        self.composer_cursor = Some(self.clamp_composer_cursor(prev.cursor));
+        self.composer_sticky_col = None;
+        self.composer_pasted = false;
+        self.composer_paste_span = None;
+        true
+    }
+
+    pub fn redo_composer(&mut self) -> bool {
+        let cursor = self.composer_cursor_index();
+        let Some(next) = self.composer_undo.redo(&self.composer, cursor) else {
+            return false;
+        };
+        self.composer = next.text;
+        self.composer_cursor = Some(self.clamp_composer_cursor(next.cursor));
+        self.composer_sticky_col = None;
+        self.composer_pasted = false;
+        self.composer_paste_span = None;
+        true
+    }
+
+    pub fn yank_composer_kill_ring(&mut self) -> bool {
+        let Some(text) = self.composer_kill_ring.latest().map(str::to_owned) else {
+            return false;
+        };
+        self.insert_composer_text(&text);
+        true
+    }
+
+    pub fn replace_composer_from_external_editor(&mut self, text: String) {
+        self.record_composer_undo_snapshot();
+        self.composer = text;
+        self.composer_cursor = Some(self.composer.len());
+        self.composer_sticky_col = None;
+        self.composer_pasted = false;
+        self.composer_paste_span = None;
     }
 
     pub fn clear_current_composer_draft(&mut self) {
         let session_id = self.active_session().map(|session| session.id.clone());
+        if !self.composer.is_empty() {
+            self.record_composer_undo_snapshot();
+            self.composer_kill_ring.push(self.composer.clone());
+        }
         self.composer.clear();
         self.composer_cursor = None;
+        self.composer_sticky_col = None;
         self.composer_pasted = false;
         self.composer_paste_span = None;
         // Clearing the composer (e.g. Ctrl+U) ends any history browse, so the
@@ -10564,9 +11223,11 @@ impl AppState {
             return;
         }
 
+        self.record_composer_undo_snapshot();
         let cursor = self.composer_cursor_index();
         self.composer.insert_str(cursor, text);
         self.composer_cursor = Some(cursor + text.len());
+        self.composer_sticky_col = None;
 
         // Record the pasted byte range; a second paste while collapsed unions
         // with the existing span (the chip presents them as one block), shifting
@@ -10626,8 +11287,10 @@ impl AppState {
             }
         }
 
+        self.record_composer_undo_snapshot();
         self.composer.insert_str(cursor, text);
         self.composer_cursor = Some(cursor + text.len());
+        self.composer_sticky_col = None;
         self.composer_pasted = false;
 
         if let Some(span) = paste_span.as_mut()
@@ -10688,7 +11351,9 @@ impl AppState {
                     && self.composer.is_char_boundary(span.start)
                     && self.composer.is_char_boundary(span.end) =>
             {
-                self.composer.drain(span.clone());
+                self.record_composer_undo_snapshot();
+                let killed: String = self.composer.drain(span.clone()).collect();
+                self.composer_kill_ring.push(killed);
                 self.composer_pasted = false;
                 if self.composer.trim().is_empty() {
                     // Nothing but the paste (± whitespace): behave like #380
@@ -10709,11 +11374,14 @@ impl AppState {
         }
         self.composer_pasted = false;
         self.composer_paste_span = None;
+        self.composer_sticky_col = None;
         let cursor = self.composer_cursor_index();
-        let Some(prev) = prev_char_boundary(&self.composer, cursor) else {
+        if cursor == 0 {
             self.composer_cursor = Some(0);
             return;
-        };
+        }
+        let prev = crate::composer::prev_grapheme_boundary(&self.composer, cursor);
+        self.record_composer_undo_snapshot();
         self.composer.drain(prev..cursor);
         self.composer_cursor = Some(prev);
     }
@@ -10725,24 +11393,34 @@ impl AppState {
         }
         self.composer_pasted = false;
         self.composer_paste_span = None;
+        self.composer_sticky_col = None;
         let cursor = self.composer_cursor_index();
-        let Some(next) = next_char_boundary(&self.composer, cursor) else {
+        if cursor >= self.composer.len() {
             self.composer_cursor = Some(self.composer.len());
             return;
-        };
+        }
+        let next = crate::composer::next_grapheme_boundary(&self.composer, cursor);
+        self.record_composer_undo_snapshot();
         self.composer.drain(cursor..next);
         self.composer_cursor = Some(cursor);
     }
 
     pub fn move_composer_cursor_left(&mut self) {
         let cursor = self.composer_cursor_index();
-        self.composer_cursor = Some(prev_char_boundary(&self.composer, cursor).unwrap_or(0));
+        self.composer_sticky_col = None;
+        self.composer_cursor = Some(crate::composer::prev_grapheme_boundary(
+            &self.composer,
+            cursor,
+        ));
     }
 
     pub fn move_composer_cursor_right(&mut self) {
         let cursor = self.composer_cursor_index();
-        self.composer_cursor =
-            Some(next_char_boundary(&self.composer, cursor).unwrap_or(self.composer.len()));
+        self.composer_sticky_col = None;
+        self.composer_cursor = Some(crate::composer::next_grapheme_boundary(
+            &self.composer,
+            cursor,
+        ));
     }
 
     pub fn move_composer_cursor_line_start(&mut self) {
@@ -10751,6 +11429,7 @@ impl AppState {
             .rfind('\n')
             .map(|idx| idx + 1)
             .unwrap_or(0);
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(line_start);
     }
 
@@ -10760,54 +11439,44 @@ impl AppState {
             .find('\n')
             .map(|offset| cursor + offset)
             .unwrap_or(self.composer.len());
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(line_end);
     }
 
-    /// Move the cursor up one logical line (`\n`-separated), preserving the
-    /// column (char offset within the line). Returns `false` when already on the
-    /// first line so the caller can fall back to scrolling the transcript.
+    /// Move the cursor up one logical line (`\n`-separated), preserving a
+    /// sticky Unicode display-width column across short intermediate lines.
+    /// Returns `false` when already on the first line so the caller can fall
+    /// back to scrolling the transcript.
     pub fn move_composer_cursor_up(&mut self) -> bool {
         let cursor = self.composer_cursor_index();
-        let line_start = self.composer[..cursor]
-            .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        if line_start == 0 {
+        let Some((next, col)) = crate::composer::move_vertical_with_sticky_col(
+            &self.composer,
+            cursor,
+            -1,
+            self.composer_sticky_col,
+        ) else {
             return false;
-        }
-        let column = self.composer[line_start..cursor].chars().count();
-        let prev_line_start = self.composer[..line_start - 1]
-            .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        let prev_line = &self.composer[prev_line_start..line_start - 1];
-        self.composer_cursor = Some(prev_line_start + byte_offset_for_column(prev_line, column));
+        };
+        self.composer_cursor = Some(next);
+        self.composer_sticky_col = Some(col);
         true
     }
 
-    /// Move the cursor down one logical line, preserving the column. Returns
-    /// `false` when already on the last line so the caller can fall back to
-    /// scrolling the transcript.
+    /// Move the cursor down one logical line, preserving the sticky display-width
+    /// column. Returns `false` when already on the last line so the caller can
+    /// fall back to scrolling the transcript.
     pub fn move_composer_cursor_down(&mut self) -> bool {
         let cursor = self.composer_cursor_index();
-        let Some(newline) = self.composer[cursor..]
-            .find('\n')
-            .map(|offset| cursor + offset)
-        else {
+        let Some((next, col)) = crate::composer::move_vertical_with_sticky_col(
+            &self.composer,
+            cursor,
+            1,
+            self.composer_sticky_col,
+        ) else {
             return false;
         };
-        let line_start = self.composer[..cursor]
-            .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        let column = self.composer[line_start..cursor].chars().count();
-        let next_line_start = newline + 1;
-        let next_line_end = self.composer[next_line_start..]
-            .find('\n')
-            .map(|offset| next_line_start + offset)
-            .unwrap_or(self.composer.len());
-        let next_line = &self.composer[next_line_start..next_line_end];
-        self.composer_cursor = Some(next_line_start + byte_offset_for_column(next_line, column));
+        self.composer_cursor = Some(next);
+        self.composer_sticky_col = Some(col);
         true
     }
 
@@ -10838,7 +11507,12 @@ impl AppState {
         }
         let cursor = self.composer_cursor_index();
         let end = vim_word_forward_boundary(&self.composer, cursor);
-        self.composer.drain(cursor..end);
+        if cursor < end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(cursor..end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(cursor);
     }
 
@@ -10876,7 +11550,12 @@ impl AppState {
         } else {
             (line_start, line_end, 0)
         };
-        self.composer.drain(drain_start..drain_end);
+        if drain_start < drain_end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(drain_start..drain_end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(self.clamp_composer_cursor(new_cursor));
     }
 
@@ -10897,7 +11576,12 @@ impl AppState {
             .find('\n')
             .map(|offset| cursor + offset)
             .unwrap_or(self.composer.len());
-        self.composer.drain(line_start..line_end);
+        if line_start < line_end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(line_start..line_end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(line_start);
     }
 
@@ -10909,9 +11593,11 @@ impl AppState {
 
     /// Vim `O`: open a new line above the current one, cursor on it.
     pub fn open_composer_line_above(&mut self) {
+        self.record_composer_undo_snapshot();
         self.move_composer_cursor_line_start();
         let at = self.composer_cursor_index();
         self.composer.insert(at, '\n');
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(at);
     }
 
@@ -10928,7 +11614,12 @@ impl AppState {
         }
         let cursor = self.composer_cursor_index();
         let start = prev_word_boundary(&self.composer, cursor);
-        self.composer.drain(start..cursor);
+        if start < cursor {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(start..cursor).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(start);
     }
 
@@ -10940,7 +11631,12 @@ impl AppState {
         }
         let cursor = self.composer_cursor_index();
         let end = next_word_boundary(&self.composer, cursor);
-        self.composer.drain(cursor..end);
+        if cursor < end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(cursor..end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(cursor);
     }
 
@@ -10955,7 +11651,12 @@ impl AppState {
             .find('\n')
             .map(|offset| cursor + offset)
             .unwrap_or(self.composer.len());
-        self.composer.drain(cursor..end);
+        if cursor < end {
+            self.record_composer_undo_snapshot();
+            let killed: String = self.composer.drain(cursor..end).collect();
+            self.composer_kill_ring.push(killed);
+        }
+        self.composer_sticky_col = None;
         self.composer_cursor = Some(cursor);
     }
 
@@ -10988,16 +11689,6 @@ fn is_protocol_target(target: &str) -> bool {
         || target
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("stdio:"))
-}
-
-/// Byte offset within `line` at the given column (char count), clamped to the
-/// end of the line when it is shorter than `column`. `line` must not contain a
-/// `\n` (callers pass a single logical line).
-fn byte_offset_for_column(line: &str, column: usize) -> usize {
-    line.char_indices()
-        .nth(column)
-        .map(|(idx, _)| idx)
-        .unwrap_or(line.len())
 }
 
 fn prev_char_boundary(text: &str, cursor: usize) -> Option<usize> {
@@ -11811,7 +12502,7 @@ mod tests {
         assert!(provider(false, Some("  ")).key_satisfied());
         assert!(!provider(false, Some("OPENAI_API_KEY")).key_satisfied());
     }
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         UiArtifactPaneItem, UiArtifactPaneSnapshot, UiGitHistoryItem, UiGitPaneSnapshot,
         UiGitStatusItem, UiWorkspacePaneEntry, UiWorkspacePaneSnapshot,
     };
@@ -12208,7 +12899,7 @@ mod tests {
     /// LATEST local open may remain, at the front, and the cap still holds.
     #[test]
     fn rapid_local_switches_queue_only_the_latest_session_open_first() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let open = |id: &str| {
             AppUiCommand::OpenSession(SessionOpenParams {
                 client_commands: None,
@@ -12219,6 +12910,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             })
         };
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
@@ -12229,6 +12921,7 @@ mod tests {
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }));
         }
         state.enqueue_local_session_open_front(open("local:b"));
@@ -12263,7 +12956,7 @@ mod tests {
 
     #[test]
     fn hydration_queue_overflow_never_evicts_a_session_open() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let session_id = SessionKey("local:switch".into());
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
         for _ in 0..15 {
@@ -12273,6 +12966,7 @@ mod tests {
                 cursor: None,
                 limit: None,
                 workspace_id: None,
+                work_mode: None,
             }));
         }
         state
@@ -12286,6 +12980,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }));
         assert_eq!(
             state.pending_autonomy_hydration.len(),
@@ -12335,7 +13030,7 @@ mod tests {
     /// open being evicted.
     #[test]
     fn hydration_queue_full_of_opens_drops_the_incoming_command_and_reports_it() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
         for index in 0..16 {
             state.enqueue_autonomy_hydration(AppUiCommand::OpenSession(SessionOpenParams {
@@ -12347,6 +13042,7 @@ mod tests {
                 sandbox: None,
                 after: None,
                 session_ref: None,
+                work_mode: None,
             }));
         }
         let dropped_session = SessionKey("local:dropped".into());
@@ -12355,6 +13051,8 @@ mod tests {
             session_id: dropped_session.clone(),
             after: None,
             include: Vec::new(),
+            session_ref: None,
+            message_cursor: None,
         });
         let method = dropped.method().to_string();
 
@@ -12378,7 +13076,7 @@ mod tests {
 
     #[test]
     fn local_session_open_eviction_clears_hydrate_in_flight() {
-        use octos_core::ui_protocol::SessionOpenParams;
+        use octos_ui_protocol::ui_protocol::SessionOpenParams;
         let mut state = AppState::new(Vec::new(), 0, "ready".into(), None, false);
         for index in 0..16 {
             let session_id = SessionKey(format!("local:{index}"));
@@ -12387,6 +13085,8 @@ mod tests {
                 session_id,
                 after: None,
                 include: Vec::new(),
+                session_ref: None,
+                message_cursor: None,
             }));
         }
         state.enqueue_local_session_open_front(AppUiCommand::OpenSession(SessionOpenParams {
@@ -12398,6 +13098,7 @@ mod tests {
             sandbox: None,
             after: None,
             session_ref: None,
+            work_mode: None,
         }));
         assert_eq!(state.pending_autonomy_hydration.len(), 16);
         assert!(
@@ -13351,6 +14052,7 @@ mod tests {
             cursor: None,
             limit: None,
             workspace_id: None,
+            work_mode: None,
         };
         let wire = serde_json::to_value(&params).expect("SessionListParams serializes");
         assert_eq!(wire, serde_json::json!({}));
@@ -13368,6 +14070,7 @@ mod tests {
             cursor: None,
             limit: None,
             workspace_id: None,
+            work_mode: None,
         };
         let wire = serde_json::to_value(&params).expect("SessionListParams serializes");
         assert_eq!(wire, serde_json::json!({ "cwd": "/tmp/project" }));
