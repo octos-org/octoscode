@@ -83,7 +83,7 @@ def calls(tokens):
     found = []
     for i, token in enumerate(tokens):
         base = os.path.basename(token)
-        if base == "octoscode" and i + 1 < len(tokens) and tokens[i + 1] == "olp":
+        if base in ("octoscode", "octoloop") and i + 1 < len(tokens) and tokens[i + 1] == "olp":
             found.append(("cli", token, i))
         elif SCRIPT_RE.match(base):
             found.append(("script", token, i))
@@ -367,7 +367,7 @@ def check_keepalive(report, home):
 
 # --- running processes on a replaced binary -------------------------------
 
-COMPONENTS = ("octoscode", "octos", "herdr")
+COMPONENTS = ("octoscode", "octoloop", "octos", "herdr")
 
 
 def running_components():

@@ -608,6 +608,36 @@ command:
     desc: 在打开的会话间切换（Ctrl+S/Alt+S）—— 实时回合与未读标记。
   undo:
     desc: 将工作区文件回滚到修改前的快照（#1768）。
+  redo:
+    desc: 重做已撤销的工作区快照。
+  fork:
+    desc: 将当前会话分叉为新分支。
+  mode:
+    desc: 切换编码模式（build / plan / review）。
+  diagnostics:
+    desc: 扫描工作区编译器与代码检查诊断。
+  init:
+    desc: 为当前仓库生成初始 AGENTS.md 指南。
+  local:
+    desc: 探测本机 LLM / OASP 回环端口并检测 API Key 环境变量。
+  rules:
+    desc: 查看已配置的项目与用户规则。
+  hooks:
+    desc: 查看已配置的项目与用户钩子。
+  plugins:
+    desc: 查看已配置的项目与用户插件。
+  swarm:
+    desc: 打开统一蜂群控制台（并行 Worker、团队消息板、Worktree 合并）。
+  artifact:
+    desc: 打开交互式产物预览器（支持 GFM/Mermaid 渲染与 $EDITOR 编辑）。
+  plan:
+    desc: 切换至只读 Plan 规划模式、提交规划任务，或切换 `/plan hud` 进度条。
+  grill_me:
+    desc: 发起交互式需求与架构访谈，理清设计决策后再动手。
+  boost:
+    desc: 启动深度多视角分析、架构规划与严格验证流程。
+  schedule:
+    desc: 管理 5 段式 Cron 定时任务与零 Token 进程/文件监听器。
   peer:
     desc: "派生一个带持久任务简报的同伴智能体会话：/peer [--go] [--worktree] [--cwd <path>] [--n <2-8>] <brief>。"
   gather:
@@ -687,6 +717,13 @@ menu:
       fire-now: "⚡ fire-now — 立即触发一轮"
       pause: "⏸ pause — 暂停调度,直到恢复"
       resume: "▶ resume — 恢复调度"
+  loop_delete:
+    no_target: 当前没有待删除的循环。
+    title: "删除循环 %{id}？"
+    subtitle: 此操作将永久删除该循环且不可恢复。
+    yes: 是，删除循环
+    yes_desc: 立即永久删除当前选中的循环。
+    no: 否，保留循环
   loops:
     row_hint: "回车查看操作 · → 暂停/恢复"
     subtitle: "%{count} 个循环 · %{active} 活跃 · %{paused} 暂停"

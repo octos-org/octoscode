@@ -1,4 +1,4 @@
-use octos_core::ui_protocol::UiProtocolCapabilities;
+use octos_ui_protocol::ui_protocol::UiProtocolCapabilities;
 
 use crate::menu::types::CommandSpec;
 
@@ -578,7 +578,7 @@ pub fn evaluate_command(
 
 #[cfg(test)]
 mod tests {
-    use octos_core::ui_protocol::{UnsupportedCapabilityReport, methods};
+    use octos_ui_protocol::ui_protocol::{UnsupportedCapabilityReport, methods};
 
     use super::*;
     use crate::menu::types::{CommandCategory, CommandEntry, InlineArgMode, MenuId};

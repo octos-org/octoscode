@@ -13,8 +13,8 @@
 mod olp_env;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use octos_core::ui_protocol::TurnId;
 use octos_core::{Message, SessionKey};
+use octos_ui_protocol::ui_protocol::TurnId;
 use octoscode::app;
 use octoscode::cli::ThemeName;
 use octoscode::event_loop::{KeyAction, handle_terminal_event};

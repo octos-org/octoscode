@@ -53,6 +53,9 @@ pub struct ScrollbackTracker {
     /// insert (reply text, committed history) clears it, so continuation rows
     /// can never orphan under unrelated content.
     tail_activity_turn: Option<String>,
+    /// Last `AppState::messages_revision` observed when `messages_revision_tracked`
+    /// is enabled, letting steady-state frames skip O(N) full-history hashing.
+    last_messages_revision: Option<u64>,
 }
 
 /// What the event loop should do with scrollback before drawing the viewport.
@@ -86,6 +89,7 @@ impl ScrollbackTracker {
     /// content that already streamed live.
     pub fn mark_committed_flush_stale(&mut self) {
         self.last = CommittedFingerprint::default();
+        self.last_messages_revision = None;
         self.flushed_messages = 0;
         self.archived_activity.clear();
         self.last_flushed_ends_blank = false;
@@ -117,7 +121,20 @@ impl ScrollbackTracker {
         palette: Palette,
         wrap_width: usize,
     ) -> ScrollbackUpdate {
-        let fingerprint = app::committed_messages_fingerprint(app);
+        let fingerprint = if app.messages_revision_tracked
+            && self.last_messages_revision == Some(app.messages_revision)
+            && app.active_session().is_some_and(|session| {
+                session.id.0 == self.last.session_id
+                    && session.messages.len() == self.last.message_count
+            }) {
+            self.last.clone()
+        } else {
+            let next = app::committed_messages_fingerprint(app);
+            if app.messages_revision_tracked {
+                self.last_messages_revision = Some(app.messages_revision);
+            }
+            next
+        };
         let previous_live_tail_had_guarded_sections = self.live_tail_had_guarded_sections;
         let (previous_live, next_live) = self.reconcile_active_live(app);
         let mut lines_to_insert = Vec::new();
@@ -365,8 +382,8 @@ mod tests {
     };
     use octos_core::Message;
     use octos_core::SessionKey;
-    use octos_core::app_ui::AppUiSession;
-    use octos_core::ui_protocol::TurnId;
+    use octos_ui_protocol::app_ui::AppUiSession;
+    use octos_ui_protocol::ui_protocol::TurnId;
 
     fn palette() -> Palette {
         Palette::for_theme(ThemeName::Slate)

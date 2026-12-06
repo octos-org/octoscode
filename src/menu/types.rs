@@ -198,8 +198,10 @@ pub enum AppUiActionKind {
 impl AppUiActionKind {
     pub fn method(self) -> &'static str {
         match self {
-            Self::InterruptTurn => octos_core::ui_protocol::methods::TURN_INTERRUPT,
-            Self::ApprovalScopesList => octos_core::ui_protocol::methods::APPROVAL_SCOPES_LIST,
+            Self::InterruptTurn => octos_ui_protocol::ui_protocol::methods::TURN_INTERRUPT,
+            Self::ApprovalScopesList => {
+                octos_ui_protocol::ui_protocol::methods::APPROVAL_SCOPES_LIST
+            }
             Self::ModelList => crate::model::APPUI_METHOD_MODEL_LIST,
             Self::ModelSelect => crate::model::APPUI_METHOD_MODEL_SELECT,
             Self::AuthStatus => crate::model::APPUI_METHOD_AUTH_STATUS,
@@ -218,9 +220,11 @@ impl AppUiActionKind {
             Self::SessionStatusRead => crate::model::APPUI_METHOD_SESSION_STATUS_READ,
             Self::ReviewStart => crate::model::APPUI_METHOD_REVIEW_START,
             Self::PermissionProfileList => {
-                octos_core::ui_protocol::methods::PERMISSION_PROFILE_LIST
+                octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_LIST
             }
-            Self::PermissionProfileSet => octos_core::ui_protocol::methods::PERMISSION_PROFILE_SET,
+            Self::PermissionProfileSet => {
+                octos_ui_protocol::ui_protocol::methods::PERMISSION_PROFILE_SET
+            }
             Self::ApprovalScopesClear => "approval/scopes/clear",
             Self::McpStatusList => crate::model::APPUI_METHOD_MCP_STATUS_LIST,
             Self::McpConfigList => crate::model::APPUI_METHOD_MCP_CONFIG_LIST,
@@ -293,6 +297,10 @@ pub enum LocalAction {
     StopActiveTurn,
     Exit,
     ShowHelp,
+    OpenExternalEditor,
+    CopyLastCodeBlock,
+    OpenTranscriptSearch,
+    OpenHistorySearch,
     SetTheme(String),
     SaveStatusLine(Vec<String>),
     SaveTerminalTitle(Vec<String>),
@@ -342,7 +350,7 @@ pub enum LocalAction {
     SetThinking,
     /// Set the per-session reasoning effort to a specific level from the
     /// `/thinking` selection menu. `None` clears the override (server default).
-    SetThinkingLevel(Option<octos_core::ui_protocol::ReasoningEffortLevel>),
+    SetThinkingLevel(Option<octos_ui_protocol::ui_protocol::ReasoningEffortLevel>),
     /// Toggle whether committed reasoning renders as a transcript block
     /// for the active session (`/thinking` display row).
     ToggleReasoningDisplay,
@@ -729,12 +737,14 @@ pub struct MenuAppSnapshot<'a> {
     pub current_profile: Option<&'a str>,
     /// Active session's reasoning effort, for marking the current `/thinking`
     /// menu item. `None` = server default (no per-session override).
-    pub reasoning_effort: Option<octos_core::ui_protocol::ReasoningEffortLevel>,
+    pub reasoning_effort: Option<octos_ui_protocol::ui_protocol::ReasoningEffortLevel>,
     /// Whether the active session renders reasoning as a transcript block,
     /// for the `/thinking` display toggle row's on/off state.
     pub reasoning_display: bool,
-    pub permission_profile: Option<octos_core::ui_protocol::PermissionProfileSelection>,
+    pub permission_profile: Option<octos_ui_protocol::ui_protocol::PermissionProfileSelection>,
     pub runtime_status: Option<&'a SessionRuntimeStatus>,
+    /// Per-session OASP & prompt KV-cache telemetry surfaced in `/cost` and `/context`.
+    pub oasp_telemetry: Option<&'a crate::oasp_telemetry::OaspSessionTelemetry>,
     pub model_catalog: Option<&'a SessionModelCatalog>,
     pub profile_llm_catalog: Option<&'a ProfileLlmCatalogResult>,
     pub profile_llm_state: Option<&'a ProfileLlmListResult>,
@@ -783,10 +793,10 @@ pub struct MenuAppSnapshot<'a> {
     pub context_cache_diagnostics: Option<&'a crate::model::ContextCacheDiagnostics>,
     /// Active-session sub-agent roster for the `/agents` picker (#323),
     /// mirrored from `AppState::active_session_agents`.
-    pub agents: &'a [octos_core::ui_protocol::UiAgentRecord],
+    pub agents: &'a [octos_ui_protocol::ui_protocol::UiAgentRecord],
     /// Active-session loop roster for the `/loop` list menu, mirrored from
     /// `AppState`'s per-session autonomy loops.
-    pub loops: &'a [octos_core::ui_protocol::UiLoopRecord],
+    pub loops: &'a [octos_ui_protocol::ui_protocol::UiLoopRecord],
     /// The loop the per-loop action submenu is currently targeting (set by
     /// `LocalAction::OpenLoopActions`, cleared when the submenu closes).
     pub loop_actions_target: Option<&'a str>,
