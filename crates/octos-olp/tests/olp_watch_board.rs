@@ -366,7 +366,17 @@ fn olp_watch_board_harvest_works_from_installed_copy() {
     .unwrap();
     let board = repo.join(".octos/OUTER_LOOP_REVIEW.md");
     std::fs::write(&board, "l1\nl2\nl3\n").unwrap();
+    // Run from the real repo root (cargo runs this test with cwd =
+    // crates/octos-olp): the harvest script falls back to
+    // $(pwd)/scripts/olp-board-append.sh, which only the temp repo lacks.
+    let real_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let mut child = Command::new("bash")
+        .current_dir(&real_repo)
         .arg(&installed)
         .arg(&board)
         .arg("ACK(blocked")
