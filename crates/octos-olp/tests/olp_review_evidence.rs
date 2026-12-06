@@ -40,6 +40,16 @@ fn script() -> PathBuf {
     p
 }
 
+/// 仓库根目录(测试 crate 位于 crates/octos-olp,helper 脚本在仓库根 scripts/)。
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
 fn fixtures() -> PathBuf {
     let mut p = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -4125,6 +4135,7 @@ fn olp_review_helper_turns_duplicate_then_valid_stays_untrusted() {
     std::fs::write(&turns, "1 completed 100\n1 errored 200\n2 completed 300\n").unwrap();
     let out = Command::new("python3")
         .arg("-B")
+        .current_dir(repo_root())
         .arg("-c")
         .arg(concat!(
             "import importlib.util, json, sys;\n",
@@ -4152,6 +4163,7 @@ fn olp_review_helper_turns_duplicate_then_valid_stays_untrusted() {
     std::fs::write(&turns, "1 completed 100\n2 completed 200\n").unwrap();
     let out2 = Command::new("python3")
         .arg("-B")
+        .current_dir(repo_root())
         .arg("-c")
         .arg(concat!(
             "import importlib.util, json, sys;\n",
@@ -4206,6 +4218,7 @@ fn olp_review_helper_identical_slot_logs_both_bound() {
     std::fs::write(d.join("reg-head.receipt.json"), "reg-head").unwrap();
     let out = Command::new("python3")
         .arg("-B")
+        .current_dir(repo_root())
         .arg("-c")
         .arg(concat!(
             "import importlib.util, json, sys, hashlib;\n",
