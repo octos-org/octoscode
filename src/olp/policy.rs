@@ -161,6 +161,9 @@ fn ask_with_timeout(
             None => format!("退出码 {code}"),
         });
     }
+    if ran.truncated {
+        return Err("输出超过 1 MiB,不算决定".to_string());
+    }
     let text = ran.stdout_text();
     text.lines()
         .rev()
@@ -226,5 +229,21 @@ mod tests {
             gone,
             "policy grandchild pid {gpid} is still alive after timeout"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversize_policy_output_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("huge-policy.sh");
+        // Emit valid JSON line plus >1 MiB of padding so `ran.truncated` is true.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"stalled\":false,\"alerts\":[]}'\ndd if=/dev/zero bs=1024 count=1050 2>/dev/null | tr '\\0' 'a'\n",
+        )
+        .unwrap();
+        let source = Source::Command(format!("sh {}", script.display()));
+        let err = ask(&source, b"{}".to_vec()).unwrap_err();
+        assert!(err.contains("输出超过 1 MiB"), "{err}");
     }
 }

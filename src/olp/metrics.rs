@@ -12,7 +12,7 @@
 //! | span | from | to |
 //! |---|---|---|
 //! | `to_claim` | dispatched | the unit's `claimed` |
-//! | `to_first_progress` | `claimed` | the first subsequent non-`claimed` `progress` event |
+//! | `to_first_progress` | `claimed` | the first subsequent progress event other than `claimed` / `undelivered` |
 //! | `work` | claimed (or dispatched, when never claimed) and every `returned` | the next receipt |
 //! | `outer_wait` | a receipt | the outer loop's `accepted` / `returned` / `voided` |
 //! | `total` | dispatched | `accepted` |
@@ -240,7 +240,11 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
             match event.kind.as_str() {
                 "progress" => {
                     let node = word(event, "node");
-                    if node != "claimed" && !saw_post_claim_progress && claimed_at.is_some() {
+                    if node != "claimed"
+                        && node != "undelivered"
+                        && !saw_post_claim_progress
+                        && claimed_at.is_some()
+                    {
                         saw_post_claim_progress = true;
                         add(&mut row.to_first_progress, claimed_at, now);
                     }
@@ -923,29 +927,33 @@ mod tests {
     fn to_first_progress_ignores_pre_claim_and_unclaimed_and_counts_only_first() {
         let events = vec![
             // Card 1: undelivered before claim (ignored), claimed at 2m,
-            // first post-claim progress at 7m (5m = 300s), second at 15m (ignored).
+            // post-claim undelivered at 4m (skipped — watcher delivery failure,
+            // not real progress), first real progress at 7m (5m = 300s),
+            // second at 15m (ignored).
             event(1, 0, "dispatched", 1, json!({"title": "有进展"})),
             event(2, 1, "progress", 1, json!({"node": "undelivered"})),
             event(3, 2, "progress", 1, json!({"node": "claimed"})),
-            event(4, 7, "progress", 1, json!({"node": "review", "round": 1})),
-            event(5, 15, "progress", 1, json!({"node": "rework", "round": 1})),
-            event(6, 20, "ack", 1, json!({"result": "done"})),
-            event(7, 21, "accepted", 1, json!({})),
-            // Card 2: claimed, no subsequent progress event -> None.
-            event(8, 0, "dispatched", 2, json!({"title": "无进展"})),
-            event(9, 1, "progress", 2, json!({"node": "claimed"})),
-            event(10, 5, "ack", 2, json!({"result": "done"})),
-            event(11, 6, "accepted", 2, json!({})),
+            event(4, 4, "progress", 1, json!({"node": "undelivered"})),
+            event(5, 7, "progress", 1, json!({"node": "review", "round": 1})),
+            event(6, 15, "progress", 1, json!({"node": "rework", "round": 1})),
+            event(7, 20, "ack", 1, json!({"result": "done"})),
+            event(8, 21, "accepted", 1, json!({})),
+            // Card 2: claimed, only post-claim undelivered (no real progress) -> None.
+            event(9, 0, "dispatched", 2, json!({"title": "无进展"})),
+            event(10, 1, "progress", 2, json!({"node": "claimed"})),
+            event(11, 3, "progress", 2, json!({"node": "undelivered"})),
+            event(12, 5, "ack", 2, json!({"result": "done"})),
+            event(13, 6, "accepted", 2, json!({})),
             // Card 3: never claimed, has progress event -> None.
-            event(12, 0, "dispatched", 3, json!({"title": "未领取"})),
-            event(13, 3, "progress", 3, json!({"node": "review", "round": 1})),
-            event(14, 5, "ack", 3, json!({"result": "done"})),
-            event(15, 6, "accepted", 3, json!({})),
+            event(14, 0, "dispatched", 3, json!({"title": "未领取"})),
+            event(15, 3, "progress", 3, json!({"node": "review", "round": 1})),
+            event(16, 5, "ack", 3, json!({"result": "done"})),
+            event(17, 6, "accepted", 3, json!({})),
             // Card 4: claimed + progress, then voided -> row records it, summary excludes it.
-            event(16, 0, "dispatched", 4, json!({"title": "作废卡"})),
-            event(17, 1, "progress", 4, json!({"node": "claimed"})),
-            event(18, 31, "progress", 4, json!({"node": "review", "round": 1})),
-            event(19, 32, "voided", 4, json!({})),
+            event(18, 0, "dispatched", 4, json!({"title": "作废卡"})),
+            event(19, 1, "progress", 4, json!({"node": "claimed"})),
+            event(20, 31, "progress", 4, json!({"node": "review", "round": 1})),
+            event(21, 32, "voided", 4, json!({})),
         ];
         let all = rows(&events);
         assert_eq!(all[0].to_first_progress, Some(300));
