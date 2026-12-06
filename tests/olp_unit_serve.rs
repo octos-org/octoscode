@@ -444,3 +444,39 @@ fn a_key_never_stands_for_two_things() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert_eq!(hub.events().len(), before);
 }
+
+#[test]
+fn usage_batch_writes_atomically_and_idempotently() {
+    let hub = Hub::new();
+    let before = hub.events().len();
+    // Invalid line anywhere refuses the whole batch without writing anything.
+    let bad = hub.unit(
+        "m07",
+        "usage-batch 1",
+        "m07:usage:1:a\tin=100\nm08:usage:1:b\tin=200\n",
+    );
+    assert_eq!(bad.status.code(), Some(3), "{}", stderr(&bad));
+    assert_eq!(hub.events().len(), before);
+
+    // Non-owned card refuses the whole batch.
+    let other = hub.unit("m07", "usage-batch 2", "m07:usage:2:a\tin=100\n");
+    assert_eq!(other.status.code(), Some(3), "{}", stderr(&other));
+    assert_eq!(hub.events().len(), before);
+
+    // Valid batch with identical usage values under distinct keys writes both.
+    let batch = "m07:usage:1:relay:1:5\tin=100 model=k3\nm07:usage:1:relay:2:9\tin=100 model=k3\n";
+    let ok = hub.unit("m07", "usage-batch 1", batch);
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    let events = hub.events();
+    assert_eq!(events.len(), before + 2);
+    assert_eq!(events[before]["key"], "m07:usage:1:relay:1:5");
+    assert_eq!(events[before + 1]["key"], "m07:usage:1:relay:2:9");
+    assert_eq!(events[before]["data"]["input_tokens"], 100);
+    assert_eq!(events[before + 1]["data"]["input_tokens"], 100);
+
+    // Replaying the same batch is idempotent.
+    let again = hub.unit("m07", "usage-batch 1", batch);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert!(stdout(&again).contains("已经记录过"), "{}", stdout(&again));
+    assert_eq!(hub.events().len(), before + 2);
+}

@@ -204,7 +204,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         return Ok(Some(args));
     }
     let by = args.by.as_deref().unwrap_or("hub").trim();
-    if !single(by) || by.contains(['(', ')', '(', ')']) {
+    if !single(by) || super::card::has_parens(by) {
         return Err("--by 必须是非空的单行,不含括号".to_string());
     }
     args.by = Some(by.to_string());
@@ -271,17 +271,20 @@ fn wake(args: &Args, pane: &str, number: u64) -> Result<(), String> {
     if unit::is_local(&args.unit) != Some(true) {
         cmd.args(["--machine", &args.unit]);
     }
-    match cmd.args(["agent", "prompt", pane, &message]).output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    cmd.args(["agent", "prompt", pane, &message]);
+    let limit = super::proc::cmd_limit(std::time::Duration::from_secs(15));
+    match super::proc::run(cmd, None, limit) {
+        Ok(ran) if ran.code == Some(0) => Ok(()),
+        Ok(ran) => {
+            let said = ran.stderr_text().trim().to_string();
             Err(if said.is_empty() {
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
+                ran.stdout_text().trim().to_string()
             } else {
                 said
             })
         }
-        Err(e) => Err(e.to_string()),
+        Err(super::proc::RunError::Timeout) => Err("herdr 超时".to_string()),
+        Err(super::proc::RunError::Spawn(e)) => Err(e.to_string()),
     }
 }
 
@@ -671,4 +674,19 @@ pub fn run(argv: &[String]) -> i32 {
     }
     println!("{number}");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_rejects_fullwidth_parentheses_in_by() {
+        for bad in ["hub（测试）", "a（b", "a）b", "a(b)"] {
+            let argv =
+                ["m07", "--log", "/tmp/log", "--title", "t", "--by", bad].map(str::to_string);
+            let err = parse(&argv).err().expect("should reject parens in --by");
+            assert!(err.contains("不含括号"), "{bad:?}: {err}");
+        }
+    }
 }

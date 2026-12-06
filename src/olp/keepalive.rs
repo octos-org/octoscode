@@ -432,16 +432,8 @@ fn require_native(backend: Backend, f: &Flags) -> Result<(), Fail> {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), Fail> {
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let written = std::fs::write(&tmp, text).and_then(|()| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        }
-        std::fs::rename(&tmp, path)
-    });
-    written.map_err(|e| Fail(1, format!("写不了 {}: {e}", path.display())))?;
+    super::proc::write_atomic_mode(path, text.as_bytes(), 0o644)
+        .map_err(|e| Fail(1, format!("写不了 {}: {e}", path.display())))?;
     println!("written {}", path.display());
     Ok(())
 }

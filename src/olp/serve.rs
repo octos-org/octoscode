@@ -41,9 +41,8 @@ const TEXT_LIMIT: u64 = 64 * 1024;
 const REFUSED: i32 = 3;
 const LOG_FAILED: i32 = 4;
 
-/// Stdin as one trimmed line. `Err` when it is longer than a line may be
-/// or holds a line break.
-fn one_line() -> Result<String, String> {
+/// Read stdin up to `TEXT_LIMIT` bytes.
+fn read_stdin_bounded() -> Result<String, String> {
     let mut text = String::new();
     std::io::stdin()
         .take(TEXT_LIMIT + 1)
@@ -52,11 +51,28 @@ fn one_line() -> Result<String, String> {
     if text.len() as u64 > TEXT_LIMIT {
         return Err("说明太长(上限 64 KiB)".to_string());
     }
+    Ok(text)
+}
+
+/// Stdin as one trimmed line. `Err` when it is longer than a line may be
+/// or holds a line break.
+fn one_line() -> Result<String, String> {
+    let text = read_stdin_bounded()?;
     let text = text.trim();
     if text.contains(['\n', '\r']) {
         return Err("说明必须是单行".to_string());
     }
     Ok(text.to_string())
+}
+
+/// True if `key` is a valid idempotency key owned by `unit`: `{unit}:<1..=180>`.
+fn valid_unit_key(unit: &str, key: &str) -> bool {
+    key.strip_prefix(&format!("{unit}:")).is_some_and(|rest| {
+        (1..=180).contains(&rest.len())
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/@+=-".contains(c))
+    })
 }
 
 /// A usage report: `in=<tokens> out=<tokens> cost=<USD> seconds=<n>
@@ -240,16 +256,7 @@ pub fn run(argv: &[String]) -> i32 {
             // own: `<unit>:…`.
             let key = match key {
                 [] => None,
-                [key]
-                    if key.strip_prefix(&format!("{unit}:")).is_some_and(|rest| {
-                        (1..=180).contains(&rest.len())
-                            && rest
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || "._:/@+=-".contains(c))
-                    }) =>
-                {
-                    Some(key.to_string())
-                }
+                [key] if valid_unit_key(&unit, key) => Some((*key).to_string()),
                 _ => return refuse(&format!("键必须以 {unit}: 开头且只含 [A-Za-z0-9._:/@+=-]")),
             };
             let Some(n) = card(n) else {
@@ -306,9 +313,14 @@ pub fn run(argv: &[String]) -> i32 {
             };
             write(&log, &unit, n, draft, false)
         }
-        ["usage", n] => {
+        ["usage", n, key @ ..] if key.len() <= 1 => {
             // What the work on a card cost, as the unit says it: tokens,
             // money, time. Told, never checked; reports on a card add up.
+            let key = match key {
+                [] => None,
+                [key] if valid_unit_key(&unit, key) => Some((*key).to_string()),
+                _ => return refuse(&format!("键必须以 {unit}: 开头且只含 [A-Za-z0-9._:/@+=-]")),
+            };
             let Some(n) = card(n) else {
                 return refuse("卡号不合法");
             };
@@ -320,30 +332,100 @@ pub fn run(argv: &[String]) -> i32 {
                 Ok(data) => data,
                 Err(why) => return refuse(&why),
             };
-            let digest = Sha256::digest(text.as_bytes());
-            let mark: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+            let key = key.unwrap_or_else(|| {
+                let digest = Sha256::digest(text.as_bytes());
+                let mark: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+                format!("{unit}:usage:{n}:{mark}")
+            });
             let draft = Draft {
                 kind: "usage".to_string(),
                 card: Some(n),
                 actor: format!("单元({unit})"),
                 unit: Some(unit.clone()),
                 // The same report sent twice (a retry) counts once.
-                key: Some(format!("{unit}:usage:{n}:{mark}")),
+                key: Some(key),
                 data,
             };
             write(&log, &unit, n, draft, false)
+        }
+        ["usage-batch", n] => {
+            // Multiple usage reports for one card in one request, each with
+            // its own key (`<key>\t<usage-fields>` or `<key> <usage-fields>`).
+            let Some(n) = card(n) else {
+                return refuse("卡号不合法");
+            };
+            let body = match read_stdin_bounded() {
+                Ok(text) => text,
+                Err(why) => return refuse(&why),
+            };
+            let mut entries: Vec<(String, serde_json::Value)> = Vec::new();
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Some((key, fields)) = line.split_once(char::is_whitespace) else {
+                    return refuse("批量用量每行格式为 <键> <用量字段>");
+                };
+                if !valid_unit_key(&unit, key) {
+                    return refuse(&format!("键必须以 {unit}: 开头且只含 [A-Za-z0-9._:/@+=-]"));
+                }
+                let data = match usage_of(fields.trim()) {
+                    Ok(data) => data,
+                    Err(why) => return refuse(&why),
+                };
+                entries.push((key.to_string(), data));
+            }
+            if entries.is_empty() {
+                return refuse("批量用量为空");
+            }
+            let result = log.append_with(|events| {
+                let floor = log.floor().map_err(|e| e.to_string())?;
+                if floor.gone.contains_key(&n) {
+                    return Err(format!("#{n} 已了结并归档,不再接受写入"));
+                }
+                own_card(events, n, &unit)?;
+                let mut drafts = Vec::new();
+                let mut seen_in_batch = std::collections::HashSet::new();
+                for (key, data) in &entries {
+                    if !seen_in_batch.insert(key.as_str()) {
+                        continue;
+                    }
+                    if said_before(events, key, "usage", Some(n))? {
+                        continue;
+                    }
+                    drafts.push(Draft {
+                        kind: "usage".to_string(),
+                        card: Some(n),
+                        actor: format!("单元({unit})"),
+                        unit: Some(unit.clone()),
+                        key: Some(key.clone()),
+                        data: data.clone(),
+                    });
+                }
+                Ok::<_, String>(drafts)
+            });
+            match result {
+                Ok(written) if written.is_empty() => {
+                    println!("#{n}:已经记录过,没有重复写入");
+                    0
+                }
+                Ok(written) => {
+                    println!("#{n}:已记录 {} 条用量", written.len());
+                    0
+                }
+                Err(AppendError::Refused(why)) => refuse(&why),
+                Err(AppendError::Log(e)) => {
+                    eprintln!("olp-hub: {e}");
+                    LOG_FAILED
+                }
+            }
         }
         ["alert", key, label] => {
             // What the unit's runtime guard saw (`olp guard forward`). It
             // is the unit's own word about itself; a card it names is
             // linked only when that card is this unit's.
-            let own_key = key.strip_prefix(&format!("{unit}:")).is_some_and(|rest| {
-                (1..=180).contains(&rest.len())
-                    && rest
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "._:/@+=-".contains(c))
-            });
-            if !own_key {
+            if !valid_unit_key(&unit, key) {
                 return refuse(&format!("键必须以 {unit}: 开头且只含 [A-Za-z0-9._:/@+=-]"));
             }
             let plain = (1..=41).contains(&label.len())
@@ -515,6 +597,8 @@ pub fn run(argv: &[String]) -> i32 {
             );
             0
         }
-        _ => refuse("这个密钥只能用于 ack、progress、usage、question、alert、events 与 inbox"),
+        _ => refuse(
+            "这个密钥只能用于 ack、progress、usage、usage-batch、question、alert、events 与 inbox",
+        ),
     }
 }

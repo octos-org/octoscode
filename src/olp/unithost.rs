@@ -135,13 +135,8 @@ fn state_path(a: &Args) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
-fn save(path: &PathBuf, data: &Value) {
-    let written = path
-        .parent()
-        .map(std::fs::create_dir_all)
-        .unwrap_or(Ok(()))
-        .and_then(|()| std::fs::write(path, data.to_string()));
-    if let Err(e) = written {
+fn save(path: &std::path::Path, data: &Value) {
+    if let Err(e) = super::proc::write_atomic(path, data.to_string().as_bytes()) {
         eprintln!("{PROG}: 记不下重启记录 {}: {e}", path.display());
     }
 }
@@ -245,14 +240,10 @@ fn screen(pane: &str, session: Option<&str>) -> Option<String> {
     if let Some(session) = session {
         cmd.args(["--session", session]);
     }
-    let out = cmd
-        .args(["pane", "read", pane])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    cmd.args(["pane", "read", pane]);
+    let limit = super::proc::cmd_limit(Duration::from_secs(15));
+    let ran = super::proc::run(cmd, None, limit).ok()?;
+    (ran.code == Some(0)).then(|| ran.stdout_text())
 }
 
 /// The opening of a prompt, enough to find it on a screen.

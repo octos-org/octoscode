@@ -15,9 +15,8 @@
 //! (the same command again is safe: ACKs and progress carry a key).
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -104,7 +103,7 @@ struct Reply {
 fn send(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     let writes = matches!(
         request.first().map(String::as_str),
-        Some("ack" | "progress" | "usage" | "question" | "alert")
+        Some("ack" | "progress" | "usage" | "usage-batch" | "question" | "alert")
     );
     // A unit that is a whole cluster says so in its conf (`cluster = …`).
     let cluster = conf().get("cluster").cloned();
@@ -327,7 +326,115 @@ pub fn progress(argv: &[String]) -> i32 {
     deliver(prog, &link, &full, &text)
 }
 
-const USAGE_USAGE: &str = "用法: octoscode olp remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>]\n      办一张卡用了多少,由办卡的一方自报;至少给一个数。同一张卡可以报多次,hub 的指标把它们加起来。知道才报,不要估。";
+const USAGE_USAGE: &str = "用法: octoscode olp remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>] [--key <键>]\n      办一张卡用了多少,由办卡的一方自报;至少给一个数。同一张卡可以报多次,hub 的指标把它们加起来。知道才报,不要估。";
+
+fn format_usage_key(unit: &str, card: &str, raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("--key 不能为空".to_string());
+    }
+    let key = if raw.starts_with(&format!("{unit}:")) {
+        raw.to_string()
+    } else {
+        format!("{unit}:usage:{card}:{raw}")
+    };
+    let ok = key.strip_prefix(&format!("{unit}:")).is_some_and(|rest| {
+        (1..=180).contains(&rest.len())
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/@+=-".contains(c))
+    });
+    if !ok {
+        return Err("--key 只允许 [A-Za-z0-9._:/@+=-],总长上限 180".to_string());
+    }
+    Ok(key)
+}
+
+fn send_single_usage(link: &Link, card: &str, key: Option<&str>, body: &str) -> Option<Reply> {
+    if let Some(key) = key {
+        let req = ["usage", card, key].map(str::to_string);
+        let reply = send(link, &req, body)?;
+        if !(reply.code == 3 && reply.stderr.contains("这个密钥只能用于")) {
+            return Some(reply);
+        }
+    }
+    let req = ["usage", card].map(str::to_string);
+    send(link, &req, body)
+}
+
+/// Send multiple `(key, usage_fields)` reports for `card` in one `usage-batch`
+/// request (chunked under the server's stdin limit), falling back to individual
+/// `usage` requests against an older hub that does not know `usage-batch`.
+pub(super) fn send_usage_batch(
+    card: u64,
+    entries: &[(String, String)],
+) -> Result<(), (i32, String)> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if !log_mode() {
+        return Err((
+            2,
+            "需要事件日志(unit.conf 里 store = log);本单元的 hub 还在用 Markdown 黑板".to_string(),
+        ));
+    }
+    let link = link(None, None).map_err(|why| (2, why))?;
+    let card_str = card.to_string();
+    let mut normalized: Vec<(String, &str)> = Vec::with_capacity(entries.len());
+    for (raw_key, usage_line) in entries {
+        let key = format_usage_key(&link.unit, &card_str, raw_key).map_err(|why| (2, why))?;
+        normalized.push((key, usage_line.as_str()));
+    }
+
+    // Keep each batch stdin comfortably below serve-log's 64 KiB TEXT_LIMIT.
+    const CHUNK_LIMIT: usize = 60 * 1024;
+    let mut start = 0;
+    while start < normalized.len() {
+        let mut payload = String::new();
+        let mut end = start;
+        while end < normalized.len() {
+            let (ref key, usage_line) = normalized[end];
+            let line_len = key.len() + 1 + usage_line.len() + 1;
+            if !payload.is_empty() && payload.len() + line_len > CHUNK_LIMIT {
+                break;
+            }
+            payload.push_str(key);
+            payload.push('\t');
+            payload.push_str(usage_line);
+            payload.push('\n');
+            end += 1;
+        }
+        let req = ["usage-batch".to_string(), card_str.clone()];
+        let reply = send(&link, &req, &payload).ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?;
+        if reply.code == 0 {
+            start = end;
+            continue;
+        }
+        if reply.code == 3 && reply.stderr.contains("这个密钥只能用于") {
+            // Older hub without `usage-batch`: fall back to individual `usage`.
+            for (key, usage_line) in &normalized[start..end] {
+                let one = send_single_usage(&link, &card_str, Some(key), usage_line)
+                    .ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?;
+                if one.code != 0 {
+                    let why = if one.stderr.is_empty() {
+                        String::from_utf8_lossy(&one.stdout).trim().to_string()
+                    } else {
+                        one.stderr
+                    };
+                    return Err((one.code, why));
+                }
+            }
+            start = end;
+            continue;
+        }
+        let why = if reply.stderr.is_empty() {
+            String::from_utf8_lossy(&reply.stdout).trim().to_string()
+        } else {
+            reply.stderr
+        };
+        return Err((reply.code, why));
+    }
+    Ok(())
+}
 
 /// `olp remote usage`: what the work on one of this unit's cards cost.
 pub fn usage(argv: &[String]) -> i32 {
@@ -335,7 +442,7 @@ pub fn usage(argv: &[String]) -> i32 {
     if !needs_log(prog) {
         return 2;
     }
-    let (mut hub, mut unit, mut number) = (None, None, None);
+    let (mut hub, mut unit, mut number, mut raw_key) = (None, None, None, None);
     let mut pairs = Vec::new();
     let mut it = argv.iter();
     while let Some(word) = it.next() {
@@ -344,9 +451,8 @@ pub fn usage(argv: &[String]) -> i32 {
                 println!("{USAGE_USAGE}");
                 return 0;
             }
-            "--hub" | "--unit" | "--in" | "--out" | "--cost" | "--seconds" | "--model" => {
-                &word[2..]
-            }
+            "--hub" | "--unit" | "--key" | "--in" | "--out" | "--cost" | "--seconds"
+            | "--model" => &word[2..],
             other if !other.starts_with("--") && number.is_none() => {
                 number = Some(other.to_string());
                 continue;
@@ -363,6 +469,7 @@ pub fn usage(argv: &[String]) -> i32 {
         match name {
             "hub" => hub = Some(value.clone()),
             "unit" => unit = Some(value.clone()),
+            "key" => raw_key = Some(value.clone()),
             _ => pairs.push(format!("{name}={value}")),
         }
     }
@@ -377,7 +484,30 @@ pub fn usage(argv: &[String]) -> i32 {
             return 2;
         }
     };
-    deliver(prog, &link, &["usage".to_string(), n], &pairs.join(" "))
+    let key = match raw_key.as_deref() {
+        Some(raw) => match format_usage_key(&link.unit, &n, raw) {
+            Ok(key) => Some(key),
+            Err(why) => {
+                eprintln!("{prog}: {why}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let body = pairs.join(" ");
+    match send_single_usage(&link, &n, key.as_deref(), &body) {
+        None => {
+            eprintln!("{prog}: 没有连上 hub,未送达;原样重跑本命令即可(不会重复记录)");
+            EX_TEMPFAIL
+        }
+        Some(reply) => {
+            print!("{}", String::from_utf8_lossy(&reply.stdout));
+            if !reply.stderr.is_empty() {
+                eprintln!("{}", reply.stderr);
+            }
+            reply.code
+        }
+    }
 }
 
 const QUESTION_USAGE: &str = "用法: octoscode olp remote question ask <提问id> <问题…> | answer <提问id> | timeout <提问id>\n      (内环用 ask_outer 提问时由提问服务自动上报,一般不用手工发)";
@@ -539,16 +669,7 @@ pub fn mirror(argv: &[String]) -> i32 {
 }
 
 fn replace(path: &Path, content: &str) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(content.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    super::proc::write_atomic(path, content.as_bytes())
 }
 
 /// What the watcher remembers between rounds and across restarts.
@@ -593,20 +714,21 @@ enum Prompted {
 /// `agent_blocked` — before typing anything — when the agent is blocked.
 fn prompt(pane: &str, sentence: &str) -> Prompted {
     let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
-    let out = Command::new(exe.as_deref().unwrap_or("herdr"))
-        .args(["agent", "prompt", pane, sentence])
+    let mut cmd = Command::new(exe.as_deref().unwrap_or("herdr"));
+    cmd.args(["agent", "prompt", pane, sentence])
         .args(["--wait", "--until", "working", "--until", "blocked"])
-        .args(["--timeout", "10000"])
-        .stdin(Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return Prompted::Refused;
+        .args(["--timeout", "10000"]);
+    let limit = super::proc::cmd_limit(Duration::from_secs(25));
+    let ran = match super::proc::run(cmd, None, limit) {
+        Ok(ran) => ran,
+        Err(super::proc::RunError::Spawn(_)) => return Prompted::Refused,
+        Err(super::proc::RunError::Timeout) => return Prompted::Stalled,
     };
-    if out.status.success() {
+    if ran.code == Some(0) {
         return Prompted::Started;
     }
     // herdr writes its error object to stderr.
-    let code = [&out.stderr, &out.stdout]
+    let code = [&ran.stderr, &ran.stdout]
         .into_iter()
         .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
         .find_map(|v| v["error"]["code"].as_str().map(str::to_string))
@@ -624,15 +746,11 @@ fn prompt(pane: &str, sentence: &str) -> Prompted {
 /// What the pane shows now, as plain text.
 fn screen(pane: &str) -> Option<String> {
     let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
-    let out = Command::new(exe.as_deref().unwrap_or("herdr"))
-        .args(["pane", "read", pane])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut cmd = Command::new(exe.as_deref().unwrap_or("herdr"));
+    cmd.args(["pane", "read", pane]);
+    let limit = super::proc::cmd_limit(Duration::from_secs(15));
+    let ran = super::proc::run(cmd, None, limit).ok()?;
+    (ran.code == Some(0)).then(|| ran.stdout_text())
 }
 
 /// Types a sentence into a pane whose agent herdr cannot follow (Kimi Code
@@ -700,13 +818,12 @@ fn say(pane: &str, sentence: &str, typed: bool, ready: bool) -> Option<Prompted>
 /// `unknown` when herdr cannot say (no agent there, no server).
 fn agent_status(pane: &str) -> String {
     let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
-    Command::new(exe.as_deref().unwrap_or("herdr"))
-        .args(["agent", "get", pane])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    let mut cmd = Command::new(exe.as_deref().unwrap_or("herdr"));
+    cmd.args(["agent", "get", pane]);
+    let limit = super::proc::cmd_limit(Duration::from_secs(15));
+    super::proc::run(cmd, None, limit)
         .ok()
-        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .and_then(|ran| serde_json::from_slice::<serde_json::Value>(&ran.stdout).ok())
         .and_then(|v| {
             v["result"]["agent"]["agent_status"]
                 .as_str()
@@ -940,13 +1057,10 @@ fn notify(command: &str, unit: &str, kind: &str, cards: &[String], sentence: &st
 
 fn herdr(args: &[&str]) -> bool {
     let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
-    Command::new(exe.as_deref().unwrap_or("herdr"))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let mut cmd = Command::new(exe.as_deref().unwrap_or("herdr"));
+    cmd.args(args);
+    super::proc::run(cmd, None, super::outer::herdr_deadline(args))
+        .is_ok_and(|ran| ran.code == Some(0))
 }
 
 fn now() -> u64 {

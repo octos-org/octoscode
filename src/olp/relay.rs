@@ -383,7 +383,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         }
     }
     if let Some(by) = &args.by {
-        if by.trim().is_empty() || by.contains(['\n', '\r', '(', ')', '(', ')']) {
+        if by.trim().is_empty() || by.contains(['\n', '\r']) || super::card::has_parens(by) {
             return Err("--by 必须是非空的单行,不含括号".to_string());
         }
     }
@@ -684,29 +684,38 @@ fn deliver(args: &Args) -> i32 {
     }
     let line = evidence(&parent, pushed.then_some((branch.as_str(), head.as_str())));
     if args.ack {
-        // Each local report goes up as it is; the upper metrics add them up.
+        // Each local report goes up as it is in one batch; deterministic keys
+        // keep identical reports from different local cards distinct and make
+        // retries idempotent.
         let since = parent.delivered.as_ref().map_or(0, |d| d.seq);
         let numbers: BTreeSet<u64> = live.iter().map(|l| l.number).collect();
+        let mut batch: Vec<(String, String)> = Vec::new();
         for event in events.iter().filter(|e| {
             e.kind == "usage" && e.seq > since && e.card.is_some_and(|c| numbers.contains(&c))
         }) {
-            let mut words = vec!["remote".to_string(), "usage".to_string(), card.to_string()];
-            for (field, flag) in [
-                ("input_tokens", "--in"),
-                ("output_tokens", "--out"),
-                ("cost_usd", "--cost"),
-                ("seconds", "--seconds"),
-                ("model", "--model"),
+            let Some(local_card) = event.card else {
+                continue;
+            };
+            let mut pairs = Vec::new();
+            for (field, name) in [
+                ("input_tokens", "in"),
+                ("output_tokens", "out"),
+                ("cost_usd", "cost"),
+                ("seconds", "seconds"),
+                ("model", "model"),
             ] {
                 match event.data.get(field) {
-                    Some(serde_json::Value::String(s)) => {
-                        words.extend([flag.to_string(), s.clone()])
-                    }
-                    Some(v) if v.is_number() => words.extend([flag.to_string(), v.to_string()]),
+                    Some(serde_json::Value::String(s)) => pairs.push(format!("{name}={s}")),
+                    Some(v) if v.is_number() => pairs.push(format!("{name}={v}")),
                     _ => {}
                 }
             }
-            if let Err((_, why)) = again(&repo, &words) {
+            if !pairs.is_empty() {
+                batch.push((format!("relay:{local_card}:{}", event.seq), pairs.join(" ")));
+            }
+        }
+        if !batch.is_empty() {
+            if let Err((_, why)) = super::client::send_usage_batch(card, &batch) {
                 return fail(
                     5,
                     &format!("本地卡的用量没有转报上去:{why}。原样重跑本命令即可"),
@@ -906,7 +915,9 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
         // when it comes back.
         said.retain(|key| due.contains(key));
         if let Ok(text) = serde_json::to_string(&said) {
-            let _ = std::fs::write(&state_path, text);
+            if let Err(e) = super::proc::write_atomic(&state_path, text.as_bytes()) {
+                eprintln!("{prog}: 记不下已通知的卡 {}: {e}", state_path.display());
+            }
         }
         if args.once {
             return 0;
@@ -1044,6 +1055,20 @@ pub fn run(argv: &[String]) -> i32 {
         other => {
             eprintln!("olp relay: 没有这个动作: {other}\n{USAGE}");
             2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_rejects_fullwidth_parentheses_in_by() {
+        for bad in ["hub（测试）", "a（b", "a）b", "a(b)"] {
+            let argv = ["--log", "/tmp/log", "--by", bad].map(str::to_string);
+            let err = parse(&argv).err().expect("should reject parens in --by");
+            assert!(err.contains("不含括号"), "{bad:?}: {err}");
         }
     }
 }

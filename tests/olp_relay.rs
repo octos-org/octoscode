@@ -590,3 +590,95 @@ fn the_relay_watcher_tells_the_host_once() {
         assert_eq!(site.lower(&args, "x\n").status.code(), Some(2), "{args:?}");
     }
 }
+
+#[test]
+fn relay_deliver_batches_identical_usage_and_retries_without_duplicating() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let site = Site::new();
+    let low_log = site.text("low-log");
+    let ssh_log = site.path("ssh.log");
+    let fail_ack = site.path("fail-ack");
+
+    // Route city-b -> upper hub through a fake ssh so we can count exact
+    // requests and inject a one-time transient ack failure to test retry.
+    let fake_ssh = site.path("fake-ssh");
+    let script = format!(
+        "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nshift\necho \"$*\" >> '{0}'\ncase \"$*\" in *' ack '*|ack\\ *) if [ -e '{1}' ]; then exit 255; fi ;; esac\nSSH_ORIGINAL_COMMAND=\"$*\" exec '{BIN}' olp remote serve-log --unit city-b --log '{2}'\n",
+        ssh_log.display(),
+        fail_ack.display(),
+        site.text("up-log")
+    );
+    std::fs::write(&fake_ssh, script).unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        site.path("city-b.conf"),
+        "hub = upper-hub\nunit = city-b\nstore = log\ncluster = city-b\n",
+    )
+    .unwrap();
+
+    site.ok(site.open("2", "相同用量甲"));
+    site.ok(site.open("2", "相同用量乙"));
+    // Both local cards report IDENTICAL usage values (100 input tokens, kimi-k3).
+    site.b1_does("1", "a.txt", "100");
+    site.b1_does("2", "b.txt", "100");
+    site.verdict("accept", "1", "甲通过");
+    site.verdict("accept", "2", "乙通过");
+
+    let run_deliver = || {
+        let mut cmd = site.cmd(BIN, &site.path("host"));
+        cmd.args(["olp", "relay", "deliver", "2", "--log", &low_log, "--ack"])
+            .env("OLP_UNIT_CONF", site.path("city-b.conf"))
+            .env("OLP_SSH", &fake_ssh)
+            .env("OLP_ACTOR_KIND", "human");
+        site.run(cmd, "")
+    };
+
+    // First attempt: ack fails transiently (exit 5), usage batch already landed.
+    std::fs::write(&fail_ack, "1").unwrap();
+    let first = run_deliver();
+    assert_eq!(first.status.code(), Some(5), "{}", stderr(&first));
+
+    let calls = std::fs::read_to_string(&ssh_log).unwrap();
+    let batch_calls = calls
+        .lines()
+        .filter(|l| l.contains("usage-batch 2"))
+        .count();
+    let single_calls = calls.lines().filter(|l| l.contains(" usage 2")).count();
+    assert_eq!(batch_calls, 1, "expected 1 usage-batch call:\n{calls}");
+    assert_eq!(
+        single_calls, 0,
+        "expected 0 per-event usage calls:\n{calls}"
+    );
+
+    let upper_usage = || -> Vec<serde_json::Value> {
+        site.events("up-log")
+            .into_iter()
+            .filter(|e| e["kind"] == "usage" && e["card"] == 2)
+            .collect()
+    };
+    let u1 = upper_usage();
+    assert_eq!(
+        u1.len(),
+        2,
+        "both identical local reports must be recorded: {u1:?}"
+    );
+    let total: u64 = u1
+        .iter()
+        .map(|e| e["data"]["input_tokens"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 200);
+    assert_ne!(u1[0]["key"], u1[1]["key"]);
+
+    // Retry deliver after ack recovers: succeeds and does NOT duplicate usage.
+    std::fs::remove_file(&fail_ack).unwrap();
+    let second = run_deliver();
+    assert!(
+        second.status.success(),
+        "{}\n{}",
+        stderr(&second),
+        stdout(&second)
+    );
+    let u2 = upper_usage();
+    assert_eq!(u2.len(), 2, "retry must not duplicate usage events: {u2:?}");
+}

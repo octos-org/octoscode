@@ -227,7 +227,8 @@ fn record(path: &std::path::Path, sample: &Sample) -> Result<(), String> {
         lines.drain(..lines.len() - MAX_SAMPLES / 2);
     }
     lines.push(&line);
-    std::fs::write(path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+    let body = lines.join("\n") + "\n";
+    super::proc::write_atomic(path, body.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// How two decisions on the same facts differ, one line per difference.
@@ -673,7 +674,7 @@ pub fn run(argv: &[String]) -> i32 {
     // A look that reports to nobody spends nothing.
     if !peek {
         if let Ok(text) = serde_json::to_string(&st) {
-            if let Err(e) = std::fs::write(&state_file, text) {
+            if let Err(e) = super::proc::write_atomic(&state_file, text.as_bytes()) {
                 eprintln!("{prog}: 记不下已报告的卡 {}: {e}", state_file.display());
             }
         }

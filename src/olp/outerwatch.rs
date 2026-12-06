@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -160,13 +160,15 @@ fn for_outer(event: &Event) -> bool {
     }
 }
 
-fn herdr(args: &[&str], session: Option<&str>) -> Option<std::process::Output> {
+fn herdr(args: &[&str], session: Option<&str>) -> bool {
     let exe = std::env::var("OLP_HERDR").ok().filter(|v| !v.is_empty());
     let mut cmd = Command::new(exe.as_deref().unwrap_or("herdr"));
     if let Some(session) = session {
         cmd.args(["--session", session]);
     }
-    cmd.args(args).stdin(Stdio::null()).output().ok()
+    cmd.args(args);
+    super::proc::run(cmd, None, super::outer::herdr_deadline(args))
+        .is_ok_and(|ran| ran.code == Some(0))
 }
 
 /// The stalls `olp board stall` would report now, as (card, its last
@@ -281,17 +283,8 @@ pub fn run(argv: &[String]) -> i32 {
             .unwrap_or_default()
     };
     let write_cursor = |cursor: &Cursor| {
-        let written = state_path
-            .parent()
-            .map(std::fs::create_dir_all)
-            .unwrap_or(Ok(()))
-            .and_then(|()| {
-                std::fs::write(
-                    &state_path,
-                    serde_json::to_string(cursor).unwrap_or_default(),
-                )
-            });
-        if let Err(e) = written {
+        let text = serde_json::to_string(cursor).unwrap_or_default();
+        if let Err(e) = super::proc::write_atomic(&state_path, text.as_bytes()) {
             eprintln!("{prog}: 记不下读到哪条 {}: {e}", state_path.display());
         }
     };
@@ -396,8 +389,7 @@ pub fn run(argv: &[String]) -> i32 {
                     &timeout,
                 ],
                 session,
-            )
-            .is_some_and(|out| out.status.success());
+            );
             let taken = idle
                 && herdr(
                     &[
@@ -414,8 +406,7 @@ pub fn run(argv: &[String]) -> i32 {
                         "10000",
                     ],
                     session,
-                )
-                .is_some_and(|out| out.status.success());
+                );
             if taken {
                 // Everything up to the log's head has been pointed to.
                 cursor.seen = head;

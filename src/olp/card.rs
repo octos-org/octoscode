@@ -117,10 +117,15 @@ fn single_line(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains(['\n', '\r'])
 }
 
+/// True if `s` contains ASCII or fullwidth Chinese parentheses.
+pub(super) fn has_parens(s: &str) -> bool {
+    s.contains(['(', ')', '（', '）'])
+}
+
 /// A signature goes inside `外环(…)` / `内环(…)`: one line, no brackets.
 fn signature(role: &str, by: Option<&str>, default: &str) -> Result<String, String> {
     let by = by.unwrap_or(default).trim();
-    if !single_line(by) || by.contains(['(', ')', '(', ')']) {
+    if !single_line(by) || has_parens(by) {
         return Err("--by 必须是非空的单行,不含括号".to_string());
     }
     Ok(format!("{role}({by})"))
@@ -421,4 +426,23 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
         println!("{number}");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_rejects_ascii_and_fullwidth_parentheses() {
+        assert_eq!(
+            signature("外环", Some("hub-1"), "hub").unwrap(),
+            "外环(hub-1)"
+        );
+        for bad in ["a(b)", "a)b", "a（b", "a）b", "hub（测试）"] {
+            assert!(
+                signature("外环", Some(bad), "hub").is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
 }

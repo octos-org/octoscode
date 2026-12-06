@@ -541,3 +541,110 @@ fn a_connection_that_stalls_ends_at_the_deadline() {
     );
     assert_eq!(site.events().len(), 2, "nothing was recorded");
 }
+
+#[test]
+fn usage_with_distinct_keys_records_identical_values_and_retries_idempotently() {
+    let site = Site::new(LOCAL);
+    let before = site.events().len();
+    let out1 = site.unit(&[
+        "usage", "1", "--key", "k1", "--in", "500", "--out", "100", "--cost", "0.02",
+    ]);
+    assert!(out1.status.success(), "{}", stderr(&out1));
+    // Repeating --key k1 is idempotent: still 1 event.
+    let out1_again = site.unit(&[
+        "usage", "1", "--key", "k1", "--in", "500", "--out", "100", "--cost", "0.02",
+    ]);
+    assert!(out1_again.status.success(), "{}", stderr(&out1_again));
+    assert_eq!(site.events().len(), before + 1);
+    // Identical values under a different key k2 record a second separate event.
+    let out2 = site.unit(&[
+        "usage", "1", "--key", "k2", "--in", "500", "--out", "100", "--cost", "0.02",
+    ]);
+    assert!(out2.status.success(), "{}", stderr(&out2));
+    assert_eq!(site.events().len(), before + 2);
+    // Already-prefixed key passes through unchanged.
+    let out3 = site.unit(&["usage", "1", "--key", "m07:custom:k3", "--in", "500"]);
+    assert!(out3.status.success(), "{}", stderr(&out3));
+    let events = site.events();
+    assert_eq!(events.len(), before + 3);
+    assert_eq!(events[before]["key"], "m07:usage:1:k1");
+    assert_eq!(events[before + 1]["key"], "m07:usage:1:k2");
+    assert_eq!(events[before + 2]["key"], "m07:custom:k3");
+    // Bad key characters are rejected cleanly.
+    assert_eq!(
+        site.unit(&["usage", "1", "--key", "bad!key", "--in", "1"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn usage_with_key_falls_back_against_older_hub() {
+    let site = Site::new(OVER_SSH);
+    let old_ssh = site.dir.path().join("old-usage-ssh");
+    let script = format!(
+        "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nshift\ncase \"$*\" in *'usage 1 m07:'*) echo \"$*\" >> '{0}/refused-usage'; echo 'olp-hub: 拒收:这个密钥只能用于 ack、progress、usage、question、alert、events 与 inbox' >&2; exit 3;; esac\nSSH_ORIGINAL_COMMAND=\"$*\" exec '{BIN}' olp remote serve-log --unit m07 --log '{1}'\n",
+        site.dir.path().display(),
+        site.log()
+    );
+    std::fs::write(&old_ssh, script).unwrap();
+    std::fs::set_permissions(&old_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before = site.events().len();
+    let out = site.unit_env(
+        &["usage", "1", "--key", "k1", "--in", "42"],
+        &[("OLP_SSH", old_ssh.to_str().unwrap())],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        std::fs::read_to_string(site.dir.path().join("refused-usage"))
+            .unwrap()
+            .contains("m07:usage:1:k1")
+    );
+    let events = site.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events[before]["data"]["input_tokens"], 42);
+}
+
+#[test]
+fn hanging_herdr_does_not_hang_remote_watch() {
+    let site = Site::new(LOCAL);
+    // Dispatch a card assigned to pane w1:p1 so `watch` actually calls herdr.
+    let out = site.hub(
+        &[
+            "card",
+            "open",
+            "--log",
+            &site.log(),
+            "--title",
+            "卡住的 herdr 测试",
+            "--unit",
+            "m07",
+            "--pane",
+            "w1:p1",
+        ],
+        "正文\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stuck = site.dir.path().join("stuck-herdr");
+    std::fs::write(&stuck, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let out = site.unit_env(
+        &["watch", "w1:p1", "--once", "--idle-wait", "1"],
+        &[
+            ("OLP_HERDR", stuck.to_str().unwrap()),
+            ("OLP_CMD_TIMEOUT_MS", "200"),
+            (
+                "OLP_WATCH_STATE",
+                site.dir.path().join("watch.json").to_str().unwrap(),
+            ),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "remote watch hung for {:?}",
+        started.elapsed()
+    );
+}

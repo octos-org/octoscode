@@ -80,27 +80,45 @@ pub(super) fn herdr_bin() -> String {
         .unwrap_or_else(|| "herdr".to_string())
 }
 
+/// Outer deadline for a `herdr` invocation: 15 s for quick commands, or
+/// herdr's own `--timeout <ms>` plus 15 s when waiting.
+pub(super) fn herdr_deadline(args: &[&str]) -> Duration {
+    let extra_ms = args
+        .windows(2)
+        .find_map(|pair| {
+            (pair[0] == "--timeout")
+                .then(|| pair[1].parse::<u64>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let secs = extra_ms.div_ceil(1000).saturating_add(15);
+    super::proc::cmd_limit(Duration::from_secs(secs))
+}
+
 /// Run herdr and return its `result`.
 pub(super) fn herdr(args: &[&str], session: Option<&str>) -> Result<Value, Fail> {
     let mut cmd = Command::new(herdr_bin());
     if let Some(session) = session {
         cmd.args(["--session", session]);
     }
-    let out = cmd
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| Fail(1, format!("herdr 不可用: {e}")))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    cmd.args(args);
+    let ran = super::proc::run(cmd, None, herdr_deadline(args)).map_err(|e| match e {
+        super::proc::RunError::Timeout => {
+            let what: Vec<&str> = args.iter().take(2).copied().collect();
+            Fail(1, format!("herdr {} 超时", what.join(" ")))
+        }
+        super::proc::RunError::Spawn(e) => Fail(1, format!("herdr 不可用: {e}")),
+    })?;
+    let text = ran.stdout_text();
     let data: Value = serde_json::from_str(text.trim()).unwrap_or_else(|_| json!({}));
-    if !out.status.success() || data.get("error").is_some() {
+    if ran.code != Some(0) || data.get("error").is_some() {
         let said = data
             .pointer("/error/message")
             .and_then(Value::as_str)
             .map(str::to_string)
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err = ran.stderr_text().trim().to_string();
                 // herdr also reports a failure as JSON on stderr.
                 let message = serde_json::from_str::<Value>(&err).ok().and_then(|doc| {
                     doc.pointer("/error/message")
@@ -160,14 +178,7 @@ fn load_state(project: &str) -> Value {
 
 fn save_state(project: &str, data: &Value) {
     let path = state_path(project);
-    let tmp = path.with_extension("json.tmp");
-    let written = path
-        .parent()
-        .map(std::fs::create_dir_all)
-        .unwrap_or(Ok(()))
-        .and_then(|()| std::fs::write(&tmp, data.to_string()))
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    if let Err(e) = written {
+    if let Err(e) = super::proc::write_atomic(&path, data.to_string().as_bytes()) {
         eprintln!("{PROG}: 记不下重启记录 {}: {e}", path.display());
     }
 }
