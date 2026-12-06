@@ -32893,6 +32893,7 @@ fn bare_research_add_gates_sets_intent_and_prefetches_conditionally() {
     assert!(!store.active_menu_id_is(crate::menu::registry::MENU_ONBOARD));
 }
 
+#[test]
 fn interrupt_ack_settles_the_turn_and_drains_the_staged_prompt() {
     let mut store = store_with_two_sessions("local:test", "local:other");
     let session_id = SessionKey("local:test".into());
