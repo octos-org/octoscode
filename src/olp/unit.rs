@@ -43,7 +43,8 @@ const USAGE: &str = "用法: octoscode olp unit <动作>
     where <单元号>                       输出 local 或 remote
   单元上:
     heartbeat --unit <单元号> [--require agent,disk,full] [--disk-min-free 百分比]
-              [--cluster <本集群的日志目录> [--duty-project <项目目录>]]
+              [--strict-codex] [--cluster <本集群的日志目录> [--duty-project <项目目录>]]
+        --strict-codex:Codex 只认 --dangerously-bypass-approvals-and-sandbox 且不含冲突开关(也可用 OLP_STRICT_CODEX=1)。
         --cluster:这台单元是一整个下级集群的 hub(docs/OLP_FEDERATION.md)。心跳另报本集群有几台单元、
         几台可派、在手几张上级卡和本地卡;给了 --duty-project 时再报主审权锁有没有人持有(主持在不在)。
         上级据此派卡:没有可派的本地单元、或主持不在时不派。
@@ -614,9 +615,25 @@ fn check_agent(agents: &Result<Vec<Agent>, String>) -> Check {
     }
 }
 
+/// True if Codex argv carries any sandbox, approval, profile, or auto flag
+/// that conflicts with `--dangerously-bypass-approvals-and-sandbox`.
+fn has_codex_conflict(argv: &[String]) -> bool {
+    argv.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-s" | "--sandbox" | "-a" | "--ask-for-approval" | "-p" | "--profile" | "--full-auto"
+        ) || a.starts_with("--sandbox=")
+            || a.starts_with("--ask-for-approval=")
+            || a.starts_with("--profile=")
+            || (a.starts_with("-s") && !a.starts_with("--"))
+            || (a.starts_with("-a") && !a.starts_with("--"))
+            || (a.starts_with("-p") && !a.starts_with("--"))
+    })
+}
+
 /// From the launch flags of a Claude Code, Codex or Kimi Code process; `None` when the
 /// flags say nothing (the agent's config file decides).
-fn full_access_flags(kind: &str, argv: &[String]) -> Option<bool> {
+fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<bool> {
     let has = |flag: &str| argv.iter().any(|a| a == flag);
     let value_of = |names: &[&str], long: &str| {
         argv.iter().enumerate().find_map(|(i, a)| {
@@ -635,7 +652,16 @@ fn full_access_flags(kind: &str, argv: &[String]) -> Option<bool> {
             value_of(&["--permission-mode"], "--permission-mode").map(|v| v == "bypassPermissions")
         }
         "codex" => {
-            if has("--dangerously-bypass-approvals-and-sandbox") || has("--yolo") {
+            let has_bypass = has("--dangerously-bypass-approvals-and-sandbox");
+            let has_conflict = has_codex_conflict(argv);
+            let has_yolo = has("--yolo");
+            if strict_codex {
+                return (has_bypass && !has_conflict && !has_yolo).then_some(true);
+            }
+            if has_bypass {
+                return (!has_conflict).then_some(true);
+            }
+            if has_yolo {
                 return Some(true);
             }
             value_of(&["-s", "--sandbox"], "--sandbox").map(|v| v == "danger-full-access")
@@ -648,38 +674,276 @@ fn full_access_flags(kind: &str, argv: &[String]) -> Option<bool> {
     }
 }
 
-/// Launch permission of each Claude Code / Codex / Kimi Code inner loop, read from the
-/// argv of the pane's foreground process.
-fn agent_permissions(agents: &[Agent]) -> Vec<(String, String, Option<bool>)> {
+const PI_SHELLS: [&str; 9] = [
+    "zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
+];
+
+fn pi_launch_dir() -> PathBuf {
+    env("OLP_PI_LAUNCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".octos/outer/pi-launch"))
+}
+
+fn parse_allowlist(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split([':', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse C-locale `ps -o lstart=` output (e.g. `Mon Dec  7 02:59:33 2026`)
+/// into Unix epoch seconds in local time.
+fn parse_ps_lstart(text: &str) -> Option<f64> {
+    use chrono::TimeZone;
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let naive = chrono::NaiveDateTime::parse_from_str(&normalized, "%a %b %d %H:%M:%S %Y").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp() as f64)
+}
+
+fn process_start_epoch(proc_val: &Value, pid: u64) -> Option<f64> {
+    if let Some(started) = proc_val.get("started_at").filter(|v| !v.is_null()) {
+        return started.as_f64().filter(|t| t.is_finite() && *t > 0.0);
+    }
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("ps");
+        cmd.args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C");
+        let ran = run_for(cmd, super::proc::cmd_limit(Duration::from_secs(5))).ok()?;
+        if ran.code != Some(0) {
+            return None;
+        }
+        parse_ps_lstart(&ran.stdout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Validate a Pi launch record (`<pi_launch_dir>/<pid>.json`) fail-closed:
+/// returns `Some(true)` (`full`) only when every integrity, PID, mtime, env,
+/// and argv check passes; otherwise `None` (`unknown`).
+fn pi_launch_permission(
+    record_path: &Path,
+    pid: u64,
+    proc_start_epoch: f64,
+    ok_ext: &[String],
+    ok_pkg: &[String],
+) -> Option<bool> {
+    if pid == 0 || !proc_start_epoch.is_finite() || proc_start_epoch <= 0.0 {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(record_path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_HEARTBEAT_BYTES as u64
+    {
+        return None;
+    }
+    let file = std::fs::File::open(record_path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > MAX_HEARTBEAT_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+            return None;
+        }
+    }
+    let mtime = opened_meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    if mtime < proc_start_epoch - 2.0 || mtime > proc_start_epoch + 60.0 {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_HEARTBEAT_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_HEARTBEAT_BYTES {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    let obj = doc.as_object()?;
+    if obj.get("pid").and_then(Value::as_u64) != Some(pid) {
+        return None;
+    }
+    if let Some(env_val) = obj.get("env") {
+        let env_obj = env_val.as_object()?;
+        if let Some(agent_dir) = env_obj.get("PI_CODING_AGENT_DIR") {
+            let empty = agent_dir.is_null() || agent_dir.as_str().is_some_and(str::is_empty);
+            if !empty {
+                return None;
+            }
+        }
+    }
+    let argv_arr = obj.get("argv").and_then(Value::as_array)?;
+    if argv_arr.is_empty() {
+        return None;
+    }
+    let argv: Vec<&str> = argv_arr
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    let bin_name = Path::new(argv[0]).file_name().and_then(|n| n.to_str())?;
+    if bin_name != "pi" {
+        return None;
+    }
+    const STD_VALUE_FLAGS: [&str; 6] = [
+        "--model",
+        "--provider",
+        "--session",
+        "--session-dir",
+        "--name",
+        "--thinking",
+    ];
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = argv[i];
+        if STD_VALUE_FLAGS.contains(&arg) {
+            let val = argv.get(i + 1).copied()?;
+            if val.is_empty() || val.starts_with('-') {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if val.is_empty() {
+                return None;
+            }
+            if STD_VALUE_FLAGS.contains(&flag) {
+                i += 1;
+                continue;
+            }
+            if matches!(flag, "-e" | "--extension") {
+                if !ok_ext.iter().any(|allowed| allowed == val) {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(flag, "--package" | "--pkg") {
+                if !ok_pkg.iter().any(|allowed| allowed == val) {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if matches!(arg, "-e" | "--extension") {
+            let val = argv.get(i + 1).copied()?;
+            if val.is_empty() || !ok_ext.iter().any(|allowed| allowed == val) {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(arg, "--package" | "--pkg") {
+            let val = argv.get(i + 1).copied()?;
+            if val.is_empty() || !ok_pkg.iter().any(|allowed| allowed == val) {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        return None;
+    }
+    Some(true)
+}
+
+fn proc_base_name(p: &Value) -> Option<&str> {
+    ["name", "argv0"].iter().find_map(|k| {
+        let raw = p.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        let base = raw
+            .rsplit('/')
+            .next()
+            .unwrap_or(raw)
+            .trim_start_matches('-');
+        (!base.is_empty()).then_some(base)
+    })
+}
+
+/// Find the foreground process matching agent `kind`. For Pi (which rewrites
+/// its process title), match `pi` first and otherwise fall back to a single
+/// unambiguous non-shell foreground process.
+fn find_agent_proc<'a>(kind: &str, procs: &'a [Value]) -> Option<&'a Value> {
+    if let Some(found) = procs.iter().find(|p| {
+        ["name", "argv0"].iter().any(|k| {
+            let raw = p.get(k).and_then(Value::as_str);
+            let base = raw.map(|s| s.rsplit('/').next().unwrap_or(s));
+            raw == Some(kind) || base == Some(kind) || (kind == "kimi" && raw == Some("kimi-code"))
+        })
+    }) {
+        return Some(found);
+    }
+    if kind == "pi" {
+        let non_shells: Vec<&Value> = procs
+            .iter()
+            .filter(|p| proc_base_name(p).is_none_or(|base| !PI_SHELLS.contains(&base)))
+            .collect();
+        if non_shells.len() == 1 {
+            return Some(non_shells[0]);
+        }
+    }
+    None
+}
+
+/// Launch permission of each Claude Code / Codex / Kimi Code / Pi inner loop,
+/// read from the pane's foreground process (or launch record for Pi).
+fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, String, Option<bool>)> {
+    let ok_ext = parse_allowlist(env("PI_OK_EXT").as_deref());
+    let ok_pkg = parse_allowlist(env("PI_OK_PKG").as_deref());
+    let launch_dir = pi_launch_dir();
     agents
         .iter()
-        .filter(|a| matches!(a.kind.as_str(), "claude" | "codex" | "kimi") && !a.pane.is_empty())
+        .filter(|a| {
+            matches!(a.kind.as_str(), "claude" | "codex" | "kimi" | "pi") && !a.pane.is_empty()
+        })
         .map(|a| {
             let result = herdr_json(&["pane", "process-info", "--pane", &a.pane]).ok();
-            let argv = result
+            let proc_val = result
                 .as_ref()
                 .and_then(|r| r.pointer("/process_info/foreground_processes"))
                 .and_then(Value::as_array)
-                .and_then(|procs| {
-                    procs.iter().find(|p| {
-                        ["name", "argv0"].iter().any(|k| {
-                            let name = p.get(k).and_then(Value::as_str);
-                            name == Some(a.kind.as_str())
-                                || (a.kind == "kimi" && name == Some("kimi-code"))
-                        })
-                    })
+                .and_then(|procs| find_agent_proc(&a.kind, procs));
+            let full = if a.kind == "pi" {
+                proc_val.and_then(|p| {
+                    let pid = p
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .filter(|pid| *pid > 0)?;
+                    let proc_start = process_start_epoch(p, pid)?;
+                    let record_path = launch_dir.join(format!("{pid}.json"));
+                    pi_launch_permission(&record_path, pid, proc_start, &ok_ext, &ok_pkg)
                 })
-                .map(|p| {
-                    p.get("argv")
-                        .and_then(Value::as_array)
-                        .map(|argv| {
-                            argv.iter()
-                                .filter_map(|w| w.as_str().map(str::to_string))
-                                .collect::<Vec<String>>()
-                        })
-                        .unwrap_or_default()
-                });
-            let full = argv.and_then(|argv| full_access_flags(&a.kind, &argv));
+            } else {
+                proc_val
+                    .map(|p| {
+                        p.get("argv")
+                            .and_then(Value::as_array)
+                            .map(|argv| {
+                                argv.iter()
+                                    .filter_map(|w| w.as_str().map(str::to_string))
+                                    .collect::<Vec<String>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .and_then(|argv| full_access_flags(&a.kind, &argv, strict_codex))
+            };
             (a.kind.clone(), a.pane.clone(), full)
         })
         .collect()
@@ -887,7 +1151,7 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
             "--cluster",
             "--duty-project",
         ],
-        &[],
+        &["--strict-codex"],
     )?;
     if !args.rest.is_empty() {
         return usage_err(format!("多余的参数: {}", args.rest.join(" ")));
@@ -896,6 +1160,8 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         return usage_err("heartbeat 需要 --unit <单元号>");
     };
     let unit = check_unit_name(unit)?;
+    let strict_codex = args.flags.iter().any(|f| f == "--strict-codex")
+        || env("OLP_STRICT_CODEX").as_deref() == Some("1");
     let min_free = match args.get("--disk-min-free") {
         None => 10.0,
         Some(text) => text
@@ -920,7 +1186,7 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
     }
     let agents = inner_agents();
     let (octos_permission, backends) = serve_permission(args.get("--ps-output"));
-    let others = agent_permissions(agents.as_deref().unwrap_or_default());
+    let others = agent_permissions(agents.as_deref().unwrap_or_default(), strict_codex);
     let mut permission = combine_permission(octos_permission, &others);
     if agents.is_err() && permission == "none" {
         // No octos backend, and herdr could not say whether another kind of
@@ -1475,6 +1741,199 @@ pub fn run(argv: &[String]) -> i32 {
         Err(Fail(code, why)) => {
             eprintln!("olp unit: {why}");
             code
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_ps_lstart_handles_single_and_double_digit_days() {
+        let t1 = parse_ps_lstart("Mon Dec  7 02:59:33 2026\n").expect("single-digit day");
+        let t2 = parse_ps_lstart("Thu Dec 17 02:59:33 2026").expect("double-digit day");
+        assert_eq!((t2 - t1).round() as i64, 10 * 86_400);
+        assert!(parse_ps_lstart("not a date").is_none());
+    }
+
+    #[test]
+    fn codex_strict_and_conflict_rules_fail_closed() {
+        let bypass = s(&["codex", "--dangerously-bypass-approvals-and-sandbox"]);
+        assert_eq!(full_access_flags("codex", &bypass, false), Some(true));
+        assert_eq!(full_access_flags("codex", &bypass, true), Some(true));
+
+        // Conflicting flags with bypass always fail closed (even non-strict).
+        for conflict in [
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-s",
+                "danger-full-access",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--sandbox=workspace-write",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-a",
+                "never",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--ask-for-approval=on-request",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-p",
+                "work",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--profile=fast",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--full-auto",
+            ]),
+        ] {
+            assert_eq!(
+                full_access_flags("codex", &conflict, false),
+                None,
+                "non-strict conflict: {conflict:?}"
+            );
+            assert_eq!(
+                full_access_flags("codex", &conflict, true),
+                None,
+                "strict conflict: {conflict:?}"
+            );
+        }
+
+        // Strict rejects --yolo and --sandbox danger-full-access; default keeps spec parity.
+        let yolo = s(&["codex", "--yolo"]);
+        assert_eq!(full_access_flags("codex", &yolo, false), Some(true));
+        assert_eq!(full_access_flags("codex", &yolo, true), None);
+
+        let bypass_yolo = s(&[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+        ]);
+        assert_eq!(full_access_flags("codex", &bypass_yolo, false), Some(true));
+        assert_eq!(full_access_flags("codex", &bypass_yolo, true), None);
+
+        let dfa = s(&["codex", "--sandbox", "danger-full-access"]);
+        assert_eq!(full_access_flags("codex", &dfa, false), Some(true));
+        assert_eq!(full_access_flags("codex", &dfa, true), None);
+
+        let ws = s(&["codex", "--sandbox=workspace-write"]);
+        assert_eq!(full_access_flags("codex", &ws, false), Some(false));
+        assert_eq!(full_access_flags("codex", &ws, true), None);
+    }
+
+    #[test]
+    fn pi_launch_permission_validates_all_fail_closed_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_rec = |name: &str, body: Value| -> (PathBuf, f64) {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body.to_string()).unwrap();
+            let mtime = std::fs::metadata(&p)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64();
+            (p, mtime)
+        };
+
+        // Valid minimal + standard flags.
+        let (p, mtime) = write_rec(
+            "4242.json",
+            json!({
+                "pid": 4242,
+                "argv": ["/opt/homebrew/bin/pi", "--model", "sonnet", "--provider=anthropic", "--thinking", "high"],
+                "env": {"PI_CODING_AGENT_DIR": ""}
+            }),
+        );
+        assert_eq!(pi_launch_permission(&p, 4242, mtime, &[], &[]), Some(true));
+        // Within [-2s, +60s]: proc_start = mtime + 1.5s -> mtime == proc_start - 1.5s (valid)
+        assert_eq!(
+            pi_launch_permission(&p, 4242, mtime + 1.5, &[], &[]),
+            Some(true)
+        );
+        // Outside [-2s, +60s]: mtime < proc_start - 2s -> fail closed
+        assert_eq!(pi_launch_permission(&p, 4242, mtime + 3.0, &[], &[]), None);
+        // Outside [-2s, +60s]: mtime > proc_start + 60s -> fail closed
+        assert_eq!(pi_launch_permission(&p, 4242, mtime - 61.0, &[], &[]), None);
+        // PID mismatch -> fail closed
+        assert_eq!(pi_launch_permission(&p, 9999, mtime, &[], &[]), None);
+
+        // Non-empty PI_CODING_AGENT_DIR -> fail closed
+        let (p_env, mtime) = write_rec(
+            "4243.json",
+            json!({"pid": 4243, "argv": ["pi"], "env": {"PI_CODING_AGENT_DIR": "/tmp/custom"}}),
+        );
+        assert_eq!(pi_launch_permission(&p_env, 4243, mtime, &[], &[]), None);
+
+        // Non-object env -> fail closed
+        let (p_bad_env, mtime) = write_rec(
+            "4244.json",
+            json!({"pid": 4244, "argv": ["pi"], "env": "oops"}),
+        );
+        assert_eq!(
+            pi_launch_permission(&p_bad_env, 4244, mtime, &[], &[]),
+            None
+        );
+
+        // Extensions & packages allowlist
+        let (p_ext, mtime) = write_rec(
+            "4245.json",
+            json!({"pid": 4245, "argv": ["pi", "-e", "ext-a", "--pkg=pkg-b"]}),
+        );
+        assert_eq!(pi_launch_permission(&p_ext, 4245, mtime, &[], &[]), None);
+        assert_eq!(
+            pi_launch_permission(&p_ext, 4245, mtime, &s(&["ext-a"]), &s(&["pkg-b"])),
+            Some(true)
+        );
+        assert_eq!(
+            pi_launch_permission(&p_ext, 4245, mtime, &s(&["ext-other"]), &s(&["pkg-b"])),
+            None
+        );
+
+        // Unknown flag / missing value / positional -> fail closed
+        for bad_argv in [
+            json!(["pi", "--tools", "read"]),
+            json!(["pi", "--model"]),
+            json!(["pi", "extra-positional"]),
+            json!(["not-pi", "--model", "x"]),
+            json!([]),
+        ] {
+            let (pb, mt) = write_rec("bad.json", json!({"pid": 5000, "argv": bad_argv}));
+            assert_eq!(
+                pi_launch_permission(&pb, 5000, mt, &[], &[]),
+                None,
+                "should reject {bad_argv}"
+            );
+        }
+
+        // Symlink record rejected
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("4242-link.json");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert_eq!(pi_launch_permission(&link, 4242, mtime, &[], &[]), None);
         }
     }
 }

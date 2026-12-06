@@ -1087,3 +1087,345 @@ fn a_lower_cluster_reports_itself_and_is_judged_as_a_whole() {
     let bare = low.run(&["heartbeat", "--unit", "city-b", "--duty-project", "x"]);
     assert_eq!(bare.status.code(), Some(2), "{}", stderr(&bare));
 }
+
+/// Scenario: Pi 执行器按启动记录 fail-closed 判定完全访问权限
+#[test]
+fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
+    let hub = Hub::new();
+    let ps = hub.dir.path().join("ps.txt");
+    std::fs::write(&ps, "").unwrap();
+    let launch_dir = hub.dir.path().join("pi-launch");
+    std::fs::create_dir_all(&launch_dir).unwrap();
+
+    let set_pi_pane = |procs: serde_json::Value| {
+        std::fs::write(
+            hub.herdr_dir().join("agents.json"),
+            serde_json::json!({
+                "result": {
+                    "agents": [{"name": "pi-1", "agent": "pi", "agent_status": "idle", "pane_id": "w1:p1"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            hub.herdr_dir().join("proc-w1_p1.json"),
+            serde_json::json!({"result": {"process_info": {"foreground_processes": procs}}})
+                .to_string(),
+        )
+        .unwrap();
+    };
+
+    let write_record = |pid: u64, doc: serde_json::Value| -> (PathBuf, f64) {
+        let path = launch_dir.join(format!("{pid}.json"));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let mtime = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        (path, mtime)
+    };
+
+    let run_beat = |extra_env: &[(&str, &str)]| -> serde_json::Value {
+        let mut cmd = hub.cmd();
+        cmd.args([
+            "heartbeat",
+            "--unit",
+            "m01",
+            "--require",
+            "agent,full",
+            "--disk-min-free",
+            "0",
+            "--ps-output",
+            ps.to_str().unwrap(),
+        ])
+        .env("OLP_PI_LAUNCH_DIR", &launch_dir)
+        .env_remove("PI_OK_EXT")
+        .env_remove("PI_OK_PKG");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_str(&stdout(&out)).unwrap()
+    };
+
+    // 1. Valid Pi launch record with standard flags -> full.
+    let (_, mtime) = write_record(
+        4242,
+        serde_json::json!({
+            "pid": 4242,
+            "argv": [
+                "/opt/homebrew/bin/pi",
+                "--model", "claude-sonnet-4",
+                "--provider=anthropic",
+                "--session", "s1",
+                "--session-dir=/tmp/pi-sess",
+                "--name", "worker-1",
+                "--thinking=high"
+            ],
+            "env": {}
+        }),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4242, "started_at": mtime}
+    ]));
+    let b = run_beat(&[]);
+    assert_eq!(b["permission"], "full", "{b}");
+    assert_eq!(
+        b["agent_permissions"],
+        serde_json::json!([{"kind": "pi", "pane": "w1:p1", "full_access": true}])
+    );
+
+    // 2. Rewritten process title (Pi changes argv0/name) still matches single non-shell proc.
+    set_pi_pane(serde_json::json!([
+        {"name": "zsh", "argv0": "-zsh", "pid": 100},
+        {"name": "pi-session-title", "argv0": "pi-session-title", "pid": 4242, "started_at": mtime}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "full");
+
+    // 3. Real `ps -o lstart=` fallback when `started_at` is absent: use our own live PID.
+    let self_pid = std::process::id() as u64;
+    let _ = write_record(
+        self_pid,
+        serde_json::json!({"pid": self_pid, "argv": ["pi"]}),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": self_pid}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "full");
+
+    // 4. PID mismatch inside record -> unknown.
+    let (_, mtime) = write_record(4243, serde_json::json!({"pid": 9999, "argv": ["pi"]}));
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4243, "started_at": mtime}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+
+    // 5. mtime outside [proc_start - 2s, proc_start + 60s] -> unknown.
+    let (_, mtime) = write_record(4244, serde_json::json!({"pid": 4244, "argv": ["pi"]}));
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4244, "started_at": mtime + 5.0}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4244, "started_at": mtime - 65.0}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+
+    // 6. Symlink launch record refused -> unknown.
+    let real_target = hub.dir.path().join("real-4245.json");
+    std::fs::write(
+        &real_target,
+        serde_json::json!({"pid": 4245, "argv": ["pi"]}).to_string(),
+    )
+    .unwrap();
+    let link_path = launch_dir.join("4245.json");
+    std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+    let link_mtime = std::fs::metadata(&real_target)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4245, "started_at": link_mtime}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+
+    // 7. Non-empty PI_CODING_AGENT_DIR -> unknown.
+    let (_, mtime) = write_record(
+        4246,
+        serde_json::json!({
+            "pid": 4246,
+            "argv": ["pi"],
+            "env": {"PI_CODING_AGENT_DIR": "/tmp/custom-agent-dir"}
+        }),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4246, "started_at": mtime}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+
+    // 8. Unknown flag -> unknown.
+    let (_, mtime) = write_record(
+        4247,
+        serde_json::json!({"pid": 4247, "argv": ["pi", "--tools", "read"]}),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4247, "started_at": mtime}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+
+    // 9. PI_OK_EXT & PI_OK_PKG allow & deny.
+    let (_, mtime) = write_record(
+        4248,
+        serde_json::json!({"pid": 4248, "argv": ["pi", "-e", "ext-a", "--package", "pkg-b"]}),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4248, "started_at": mtime}
+    ]));
+    // Unset allowlists -> denied (unknown).
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+    // Matching allowlists (: and , delimiters) -> full.
+    assert_eq!(
+        run_beat(&[("PI_OK_EXT", "ext-z,ext-a"), ("PI_OK_PKG", "pkg-b:pkg-c")])["permission"],
+        "full"
+    );
+    // Non-matching extension -> unknown.
+    assert_eq!(
+        run_beat(&[("PI_OK_EXT", "ext-other"), ("PI_OK_PKG", "pkg-b")])["permission"],
+        "unknown"
+    );
+    // Non-matching package -> unknown.
+    assert_eq!(
+        run_beat(&[("PI_OK_EXT", "ext-a"), ("PI_OK_PKG", "pkg-other")])["permission"],
+        "unknown"
+    );
+}
+
+/// Scenario: Codex 冲突参数一律 fail-closed,--strict-codex/OLP_STRICT_CODEX 仅认纯净 bypass 开关
+#[test]
+fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
+    let hub = Hub::new();
+    let ps = hub.dir.path().join("ps.txt");
+    std::fs::write(&ps, "").unwrap();
+
+    let beat = |argv: &[&str], extra_args: &[&str], extra_env: &[(&str, &str)]| -> String {
+        hub.set_agents(&[("cx", "codex", "idle", "w2:p1")], &[("w2:p1", argv)]);
+        let mut cmd = hub.cmd();
+        cmd.args([
+            "heartbeat",
+            "--unit",
+            "m01",
+            "--require",
+            "agent,full",
+            "--disk-min-free",
+            "0",
+            "--ps-output",
+            ps.to_str().unwrap(),
+        ])
+        .args(extra_args)
+        .env_remove("OLP_STRICT_CODEX");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        doc["permission"].as_str().unwrap().to_string()
+    };
+
+    // Pure bypass passes in both default and strict modes.
+    let pure_bypass = &[
+        "codex",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--model",
+        "gpt-5",
+    ];
+    assert_eq!(beat(pure_bypass, &[], &[]), "full");
+    assert_eq!(beat(pure_bypass, &["--strict-codex"], &[]), "full");
+    assert_eq!(beat(pure_bypass, &[], &[("OLP_STRICT_CODEX", "1")]), "full");
+
+    // Conflicting flags with bypass always fail closed (even in default mode).
+    for conflicting in [
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-s",
+            "danger-full-access",
+        ][..],
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--sandbox=workspace-write",
+        ][..],
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-a",
+            "on-request",
+        ][..],
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--ask-for-approval=never",
+        ][..],
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-p",
+            "work",
+        ][..],
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--profile=fast",
+        ][..],
+        &[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--full-auto",
+        ][..],
+    ] {
+        assert_eq!(beat(conflicting, &[], &[]), "unknown", "{conflicting:?}");
+        assert_eq!(
+            beat(conflicting, &["--strict-codex"], &[]),
+            "unknown",
+            "strict {conflicting:?}"
+        );
+    }
+
+    // Default keeps compatibility with --yolo and --sandbox danger-full-access,
+    // while strict mode rejects them (and rejects bypass + --yolo).
+    assert_eq!(beat(&["codex", "--yolo"], &[], &[]), "full");
+    assert_eq!(
+        beat(&["codex", "--yolo"], &["--strict-codex"], &[]),
+        "unknown"
+    );
+    assert_eq!(
+        beat(&["codex", "--yolo"], &[], &[("OLP_STRICT_CODEX", "1")]),
+        "unknown"
+    );
+    assert_eq!(
+        beat(
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo"
+            ],
+            &["--strict-codex"],
+            &[],
+        ),
+        "unknown"
+    );
+    assert_eq!(
+        beat(&["codex", "--sandbox", "danger-full-access"], &[], &[]),
+        "full"
+    );
+    assert_eq!(
+        beat(
+            &["codex", "--sandbox", "danger-full-access"],
+            &["--strict-codex"],
+            &[],
+        ),
+        "unknown"
+    );
+    assert_eq!(
+        beat(&["codex", "--sandbox=workspace-write"], &[], &[]),
+        "sandboxed"
+    );
+    assert_eq!(
+        beat(
+            &["codex", "--sandbox=workspace-write"],
+            &["--strict-codex"],
+            &[],
+        ),
+        "unknown"
+    );
+}

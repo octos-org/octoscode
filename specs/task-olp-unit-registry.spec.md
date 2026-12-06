@@ -45,10 +45,10 @@ estimate: 1d
   命令行的其余部分不进心跳。只有带 `--solo` 的后端参与权限判定:不带 `--solo` 的 serve
   拿不到权限档,是机器上别的常驻服务,照样列进 `backends`,但不算内环。Claude Code 与 Codex 内环的启动参数取自 `herdr pane
   process-info`(窗格前台进程的 argv):Claude Code 的 `--dangerously-skip-permissions`、
-  `--permission-mode bypassPermissions`,Codex 的
-  `--dangerously-bypass-approvals-and-sandbox`、`--yolo`、`--sandbox danger-full-access`,
+  `--permission-mode bypassPermissions`,Codex 默认的
+  `--dangerously-bypass-approvals-and-sandbox`(若同时带冲突的 `-s`/`--sandbox`/`-a`/`--ask-for-approval`/`-p`/`--profile`/`--full-auto` 一律判为 `unknown`)、`--yolo`、`--sandbox danger-full-access`(带 `--strict-codex` 或 `OLP_STRICT_CODEX=1` 时只认单独的 `--dangerously-bypass-approvals-and-sandbox` 且不含任何冲突或 `--yolo` 开关,其余一律 `unknown`),
   Kimi Code 的 `-y`、`--yolo`、`--auto`(它没有沙箱,只有审批档;进程常被它自己改名为
-  `kimi-code` 且不带参数,那时读不到,按看不出来算)
+  `kimi-code` 且不带参数,那时读不到,按看不出来算),以及 Pi 执行器(`kind: "pi"`,因 Pi 会改写进程标题,改为读取 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json` 启动记录并 fail-closed 校验:拒绝符号链接/非常规文件、校验 `record.pid` 与前台进程 `pid` 一致、校验记录 `mtime` 落在 `[proc_start - 2s, proc_start + 60s]` 窗口内防 PID 复用、`record.env` 若存在须为对象且 `PI_CODING_AGENT_DIR` 不得非空、`record.argv` 须以 `pi` 开头且只含白名单标准参数以及经 `PI_OK_EXT` / `PI_OK_PKG` 放行的扩展/包,全部通过才判 `full`,否则 `unknown`)
   算完全访问;明确给了别的模式算沙箱;什么都没给算看不出来(权限可能在它们的配置文件里,
   本工具不读),整机记为 `unknown`。`permission` 为 `full`(全带完全访问)、`sandboxed`
   (都不带)、`mixed`、`none`(没有内环)、`unknown`(读不到进程表或 herdr,或有看不出来
@@ -161,3 +161,15 @@ Scenario: 心跳经 herdr 认出任何一种内环(critical)
   Given 一个替身 herdr,依次报告:没有内环;一个 Claude Code 和一个 Codex 内环;带各种启动参数的单个内环;读不到
   When 运行心跳,并把一条 Claude Code 单元的心跳交给 hub
   Then 没有内环时 agent 检查不过、权限为无内环;两种内环都让 agent 检查通过并列出 kind 与状态,没带完全访问参数时权限为未知;九组启动参数分别判为完全访问或沙箱(含 Kimi Code 的两组),被改名成 `kimi-code`、不带参数的 Kimi Code 权限为未知,与 octos 后端混合时为混合;读不到 herdr 时检查不过并说明原因、权限为未知;hub 按默认检查把 Claude Code 单元判为正常,status 显示内环一列;伪造的 agents 项被丢弃,多余字段不落盘
+
+Scenario: Pi 执行器按启动记录 fail-closed 判定完全访问权限
+  Test: unit_heartbeat_validates_pi_launch_record_fail_closed
+  Given 替身 herdr 报告 `pi` 内环(含改写进程名场景)与 `OLP_PI_LAUNCH_DIR` 下的 `<pid>.json` 启动记录
+  When 分别以合法记录、ps 启动时间回退、PID 不符、mtime 超出 [-2s, +60s]、符号链接记录、非空 `PI_CODING_AGENT_DIR`、未知参数,以及 `PI_OK_EXT`/`PI_OK_PKG` 放行与拒绝运行心跳
+  Then 仅合法且通过全部白名单与时间窗校验时判为 `full`,其余任意一项不满足均 fail-closed 为 `unknown`
+
+Scenario: Codex 冲突参数一律 fail-closed,--strict-codex/OLP_STRICT_CODEX 仅认纯净 bypass 开关
+  Test: unit_heartbeat_enforces_codex_conflicts_and_strict_mode
+  Given 替身 herdr 报告携带不同参数组合的 Codex 内环
+  When 分别以默认模式、`--strict-codex` 与 `OLP_STRICT_CODEX=1` 运行心跳
+  Then `--dangerously-bypass-approvals-and-sandbox` 与任意冲突参数混用一律为 `unknown`;默认模式仍兼容 `--yolo` 与 `--sandbox danger-full-access`;严格模式只认纯净 `--dangerously-bypass-approvals-and-sandbox`,其余均为 `unknown`
