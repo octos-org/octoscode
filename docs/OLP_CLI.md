@@ -163,11 +163,17 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 | 新命令 | 现在的入口 | 在哪运行 |
 |---|---|---|
 | `olp card dispatch <单元> --board <板> --title … [--impl A] [--review B,C] [--wake 窗格] …` | Rust(`src/olp/dispatch.rs`),原 `olp-dispatch.py` | hub |
-| `olp card dispatch <单元> --log <目录> --title … [--impl A] [--review B,C] [--avoid 文本]… [--verify-of M] [--wake 窗格] …` | Rust(`src/olp/dispatch.rs`) | hub |
+| `olp card dispatch <单元\|auto> --log <目录> --title … [--impl A] [--review B,C] [--avoid 文本]… [--verify-of M] [--policy 命令 \| --policy-crate 目录] [--samples 文件] [--wake 窗格] …` | Rust(`src/olp/dispatch.rs`) | hub |
+| `olp card dispatch --replay <样本文件> [--policy 命令 \| --policy-crate 目录]` | Rust(`src/olp/dispatch.rs`):在历史样本上离线对比选单元策略 | hub |
 
 事件日志上的派卡(`specs/task-olp-dispatch-log.spec.md`)在日志锁内依次查:单元健康、卡上的复验方
 这台单元跑不跑得了(按心跳里的复验 CLI 与在跑的内环;`--allow-reviewers` 放行)、回测卡不派给
 原作者、单元是否还占着卡,然后写入。`--avoid` 写明这张卡不许碰什么,单元在收件箱里看得到。
+在 `--log` 模式下,目标单元可写 `auto` 由系统自动挑选可派单元(按内置规则取首个符合条件的单元,
+也可用 `--policy` / `OLP_DISPATCH_POLICY` 或带 `relax` feature 时的 `--policy-crate` 交给外部策略,
+失败或选中不合条件单元时自动回退到内置规则并在日志锁内复核全部约束;`--board` 模式拒绝 `auto`)。
+`--samples` / `OLP_DISPATCH_SAMPLES` 记录每次 `auto` 选单元的事实与判定(上限 2000 行 JSONL),
+`--replay <样本文件>` 在离线样本上对比策略或内置规则的变动(见 `docs/OLP_POLICY.md`)。
 
 ### 2.4 单元(unit)——登记、心跳、健康
 
