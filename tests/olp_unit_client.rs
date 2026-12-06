@@ -597,6 +597,11 @@ fn usage_with_key_falls_back_against_older_hub() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
+        stderr(&out).contains("不支持 --key"),
+        "expected fallback warning on stderr: {}",
+        stderr(&out)
+    );
+    assert!(
         std::fs::read_to_string(site.dir.path().join("refused-usage"))
             .unwrap()
             .contains("m07:usage:1:k1")
@@ -604,6 +609,23 @@ fn usage_with_key_falls_back_against_older_hub() {
     let events = site.events();
     assert_eq!(events.len(), before + 1);
     assert_eq!(events[before]["data"]["input_tokens"], 42);
+}
+
+#[test]
+fn protocol_reply_exceeding_cap_fails_loudly_instead_of_truncating() {
+    let site = Site::new(LOCAL);
+    // 64 bytes is smaller than the JSONL `events` reply for card #1.
+    let out = site.unit_env(&["mirror"], &[("OLP_PROTOCOL_MAX_BYTES", "64")]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("超过上限"),
+        "expected truncation error on stderr: {}",
+        stderr(&out)
+    );
+    assert!(
+        !site.mirror().exists(),
+        "mirror must not be written from a truncated reply"
+    );
 }
 
 #[test]
@@ -626,8 +648,16 @@ fn hanging_herdr_does_not_hang_remote_watch() {
         "正文\n",
     );
     assert!(out.status.success(), "{}", stderr(&out));
+    let called = site.dir.path().join("herdr-called");
     let stuck = site.dir.path().join("stuck-herdr");
-    std::fs::write(&stuck, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::write(
+        &stuck,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 30\n",
+            called.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
     let started = std::time::Instant::now();
     let out = site.unit_env(
@@ -642,6 +672,10 @@ fn hanging_herdr_does_not_hang_remote_watch() {
         ],
     );
     assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        called.exists(),
+        "fake herdr must have been invoked before timing out"
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "remote watch hung for {:?}",

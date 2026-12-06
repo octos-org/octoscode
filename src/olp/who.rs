@@ -156,7 +156,14 @@ fn agent_above() -> Option<String> {
     let mut cmd = std::process::Command::new("ps");
     cmd.args(["-axo", "pid=,ppid=,args="]);
     let limit = super::proc::cmd_limit(std::time::Duration::from_secs(5));
-    let ran = super::proc::run(cmd, None, limit).ok()?;
+    let opts = super::proc::Options {
+        max_output: Some(16 * 1024 * 1024),
+        isolate_group: true,
+    };
+    let ran = super::proc::run_with(cmd, None, limit, opts).ok()?;
+    if ran.truncated {
+        return None;
+    }
     let text = String::from_utf8_lossy(&ran.stdout);
     let table: std::collections::HashMap<u32, (u32, &str)> = text
         .lines()

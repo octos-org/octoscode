@@ -100,7 +100,12 @@ enum RunError {
 }
 
 fn run(cmd: Command, limit: Duration) -> Result<Ran, RunError> {
-    match super::proc::run(cmd, None, limit) {
+    // Evidence contracts require the full cargo output (tail summary + sha).
+    let opts = super::proc::Options {
+        max_output: None,
+        isolate_group: true,
+    };
+    match super::proc::run_with(cmd, None, limit, opts) {
         Ok(ran) => Ok(Ran {
             code: ran.code,
             stdout: ran.stdout_text(),

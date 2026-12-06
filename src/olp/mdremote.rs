@@ -134,12 +134,21 @@ fn hub_run(hub: &Hub, request: &[&str], stdin: &[u8]) -> Ran {
         cmd
     };
     // The whole request has a deadline, not only the connection.
-    match super::proc::run(cmd, Some(stdin), super::proc::ssh_limit()) {
+    let opts = super::proc::Options {
+        max_output: Some(128 * 1024 * 1024),
+        isolate_group: true,
+    };
+    match super::proc::run_with(cmd, Some(stdin), super::proc::ssh_limit(), opts) {
         Err(super::proc::RunError::Spawn(e)) => unreachable(format!("无法运行 ssh: {e}")),
         Err(super::proc::RunError::Timeout) => unreachable(format!(
             "{} 秒内没有答复",
             super::proc::ssh_limit().as_secs()
         )),
+        Ok(out) if out.truncated => Ran {
+            code: 4,
+            stderr: "hub 返回的数据超过上限,已中止读取".to_string(),
+            stdout: Vec::new(),
+        },
         Ok(out) => Ran {
             code: out.code.unwrap_or(UNREACHABLE),
             stderr: out.stderr_text(),

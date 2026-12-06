@@ -37,9 +37,12 @@ estimate: 2d
     本地卡跳过。
   - 有合入或上级已有该分支时,经 `olp repo push <上级卡号> --verified-by <署名,默认 relay>
     --remote <--to>` 推上去;否则不推,回执里写明没有代码交付。
-  - 带 `--ack`:上次交付之后本地卡的每条 `usage` 事件原样转报到上级的卡上(operator 2026-12-04:
-    用量按本地卡分别上报),然后回执 `done`。证据一行:几张本地卡、每张的卡号、单元、回执者
-    (事件的 `who`)与回执说明(截短),以及分支与提交。不带 `--ack` 只推分支,把回执命令打印出来。
+  - 带 `--ack`:上次交付之后本地卡的 `usage` 事件通过单次 `usage-batch` 请求(超过单批上限时
+    自动分批;旧版 hub 不支持时自动降级为逐条 `usage` 并在 stderr 提醒)转报到上级的卡上,每条带
+    确定性幂等键 `{unit}:usage:<上级卡号>:relay:<本地卡号>:<本地事件序号>`(两张本地卡用量数值
+    相同时仍分别计入,重试不重复),然后回执 `done`。证据一行:几张本地卡、每张的卡号、单元、
+    回执者(事件的 `who`)与回执说明(截短),以及分支与提交。不带 `--ack` 只推分支,把回执命令
+    打印出来。
   - 分支已推而回执或用量没送出时退出码 5,不记 `relayed`;原样重跑补完(推送与回执都幂等)。
   - 成功后在下级日志记 `relayed`(键 `relay:<上级卡号>:<本地卡的最后事件序号>`)。写日志前过主审权关口。
 - `octoscode olp relay watch --log <目录> [--notify <命令>] [--auto-ack] [--once] [--interval 秒]
@@ -53,7 +56,8 @@ estimate: 2d
   [--ssh-command <命令>]`:先做 `olp repo init`,再加远程 `up`,只取 `refs/heads/<base>`,不取标签,
   HEAD 指向 `<base>`。下级的仓库因此不带上级的 `task/*`,本地卡号从 1 开始不会撞名。
 - 压缩日志(`olp log compact`):属于某张上级卡、且该上级卡在它最后一条事件之后没有交付过的本地卡
-  不归档;`relayed` 事件不随时间归档。
+  不归档;超过保留窗口的旧 `relayed` 事件每张上级卡只留最新一条在基线里(更早的交付记录归档
+  保留在 `Log::history` 中)。
 - 集群级心跳:`olp unit heartbeat … --cluster <本集群的日志目录> [--duty-project <项目>]` 在心跳里加
   `cluster: {units, dispatchable, upper_cards, local_cards[, host]}`——本机登记表里的单元数与可派数、
   在手的上级卡数(有本地卡没采认、或可以交付而没交付的)、未了结的本地卡数;给了 `--duty-project`
@@ -122,3 +126,15 @@ Scenario: 请求里的词能还原,不合法的当没说
   Given 单元请求的第一个词
   When 解析带集群的词(中间两项为空)、多于四项的词
   Then 人加集群能还原出 kind 与 cluster;多于四项不认
+
+Scenario: 两张本地卡用量数值相同时经单次 usage-batch 全部转报,重试不重复
+  Test: relay_deliver_batches_identical_usage_and_retries_without_duplicating
+  Given 上级卡 #2 下的两张已采认本地卡,各自上报完全相同的用量(100 token)
+  When 首次 relay deliver --ack 在 ack 阶段临时失败(退出码 5),随后重试一次
+  Then 仅发起一次 usage-batch 请求,上级日志记下两条独立用量(合计 200 token,键不同);重试成功且不产生重复用量
+
+Scenario: 上级 hub 版本较旧不支持 usage-batch 时,relay deliver 自动降级逐条上报且只探测一次 --key
+  Test: relay_deliver_usage_batch_falls_back_cleanly_on_older_hub
+  Given 一个拒收 usage-batch 与带键 usage 的旧版上级 hub
+  When 下级对两张已采认本地卡执行 relay deliver --ack
+  Then 尝试一次 usage-batch、只探测一次带键 usage 后退回无键逐条上报,stderr 给出降级提醒,两条用量均送达

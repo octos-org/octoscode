@@ -39,8 +39,9 @@ estimate: 2d
   记的单元判断"不能派给原单元"。与卡无关的旧事件移走后,它们的幂等键不再记得:14 天后的
   重发不算重试。
 - 先核对再替换(`same_reading`):用留下的事件重算,与完整日志逐项比较——每张留下的卡的
-  分区与原因、未答的提问、每个单元的待办与在办、最大卡号;要归档的卡必须都已了结。有一项
-  不同就不写(退出码 5)。
+  分区与原因、未答的提问、每个单元的待办与在办、最大卡号、所有通用与按单元旋钮的值及
+  未结束试行、每台单元最新的 `unit_state` 与每张上级卡最新的 `relayed`;要归档的卡必须
+  都已了结。有一项不同就不写(退出码 5)。
 - `octoscode olp log compact <日志目录> [--keep-days N] [--keep N] [--if-over MiB] [--dry-run]
   [--json]`:`--if-over` 是给定时任务的——在用的日志不到这么多、或不到上次压缩留下的两倍时
   什么都不做(Redis 重写 AOF 的触发规则)。不需要主审权租约:压缩不改变任何结论。
@@ -49,8 +50,11 @@ estimate: 2d
   要再长四分之一才再试,不会每轮重读。
 - `board import` 对压缩过的日志同样拒绝(归档里有事件)。
 - 外环值守自动压缩时保留的天数与张数可用 `OLP_LOG_COMPACT_KEEP_DAYS`(默认 14)、
-  `OLP_LOG_COMPACT_KEEP`(默认 10)改。`tuned` 事件(旋钮的值,`task-olp-log-evolve`)不随
-  旧事件移走。
+  `OLP_LOG_COMPACT_KEEP`(默认 10)改。`tuned`(旋钮的值,`task-olp-log-evolve`)、`unit_state`
+  (`task-olp-log-usage`)与 `relayed`(`task-olp-relay`)事件按有界策略保留:超过保留窗口
+  的旧事件中,每个 `(name, unit)` 旋钮(及未结束的试行)、每台单元的 `unit_state`、每张上级卡
+  的 `relayed` 只留最新一条在基线里,已被覆盖的更早记录移入归档(完整历史仍在 `Log::history`
+  中,供 `olp log metrics` / `olp log history` 使用)。
 
 ## Boundaries
 
@@ -157,3 +161,15 @@ Scenario: 写入、读取与压缩并发,序号不丢不重(critical)
   Given 4 个写入者各写 40 条,同时一个线程反复压缩、一个线程反复读
   When 全部结束
   Then 每次读到的序号都递增;完整历史是 1 到 160;最后一次压缩之后写入的事件全部读得到
+
+Scenario: 超过保留窗口的旧 unit_state、tuned、relayed 只留最新一条在基线里,完整历史留在归档
+  Test: old_superseded_unit_state_tuned_and_relayed_are_compacted_and_preserved_in_history
+  Given 多条超过保留窗口的 unit_state、通用及按单元 tuned(含未结束试行)与 relayed 事件
+  When 执行压缩
+  Then 已被覆盖的旧事件从在用基线移入归档,每个单元/旋钮/上级卡的最新一条及未结束试行留在基线,Log::history 仍保留完整序列
+
+Scenario: same_reading 能拦截丢掉按单元旋钮、试行、最新 unit_state 或最新 relayed 的压缩方案
+  Test: same_reading_catches_missing_unit_knob_trial_unit_state_or_relayed
+  Given 含按单元旋钮、试行、unit_state 与 relayed 事件的日志
+  When 构造分别缺失上述任一项的压缩方案并调用 same_reading
+  Then 均返回 Err 拒绝写入基线

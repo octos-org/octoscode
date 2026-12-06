@@ -56,11 +56,11 @@
 `snooze`(外环判词),都带 `--log <目录>`;`board render <目录>` 把日志输出成只读的 Markdown。
 单元经 ssh 强制命令 `remote serve-log --unit <单元号> --log <目录>` 访问日志
 (`specs/task-olp-unit-serve.spec.md`):只能对派给自己的卡回执(`ack`)、报进度节点
-(`progress`),只能读到自己的卡的事件(`events`)。单元上的命令(`specs/task-olp-unit-client.spec.md`):
+(`progress`)、单条或批量报用量(`usage` / `usage-batch`),只能读到自己的卡的事件(`events`)。单元上的命令(`specs/task-olp-unit-client.spec.md`):
 `unit.conf` 里写了 `store = log` 时,`remote ack`、`remote mirror` 走这条通道,另有
 `remote progress <N> claimed | review <轮次> | rework <轮次>`;没写时一切照旧。
-办卡的一方还可以用 `remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>]`
-自报这张卡的用量(`specs/task-olp-log-usage.spec.md`):知道才报,不要估;同一张卡可报多次,指标相加。
+办卡的一方还可以用 `remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>] [--key <键>]`
+自报这张卡的用量(`specs/task-olp-log-usage.spec.md`):知道才报,不要估;同一张卡可报多次,指标相加;带 `--key` 时相同数值在不同键下分别记录、同键重发幂等。
 回执的键在一轮之内去重:外环打回之后,同样的结果、同样的说明是新的一次回执,不当成重发。
 一个键只代表一件事:已用于别的卡或别的种类的键被拒收,不会悄悄当成"已记录"。
 到 hub 的每个 ssh 请求有总时限(`OLP_SSH_TIMEOUT` 秒,默认 60):连上以后卡住的,到时限算没有连上,
@@ -111,7 +111,7 @@ stdin 给它(`OLP_NOTIFY_KIND` 是 `new`/`returned`/`quiet`,`OLP_NOTIFY_CARDS` �
 | `olp board stall <日志目录> [--quiet 秒] [--policy 命令 \| --policy-crate 目录] [--json]` | Rust(`src/olp/stall.rs`) | hub |
 | `olp log compact <日志目录> [--keep-days 14] [--keep 10] [--if-over MiB] [--dry-run] [--json]` | Rust(`src/olp/compact.rs`) | hub |
 | `olp log history <日志目录> [--card N] [--json]` | Rust(`src/olp/compact.rs`) | hub |
-| `olp remote usage <N> [--in N] [--out N] [--cost 美元] [--seconds 秒] [--model M]` | Rust(`src/olp/client.rs`) | 单元 |
+| `olp remote usage <N> [--in N] [--out N] [--cost 美元] [--seconds 秒] [--model M] [--key K]` | Rust(`src/olp/client.rs`) | 单元 |
 | `olp log metrics <日志目录> [--since 日期] [--until 日期] [--by unit\|impl\|week\|cluster] [--cards] [--json]` | Rust(`src/olp/metrics.rs`) | hub |
 | `olp log symptoms <日志目录> [--window 7] [--min-cards 5] [--now 时刻] [--record] [--json]` | Rust(`src/olp/symptom.rs`) | hub |
 | `olp tune list\|set\|revert\|replay\|auto <日志目录> … [--unit 单元]` | Rust(`src/olp/tune.rs`) | hub |

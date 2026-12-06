@@ -682,3 +682,89 @@ fn relay_deliver_batches_identical_usage_and_retries_without_duplicating() {
     let u2 = upper_usage();
     assert_eq!(u2.len(), 2, "retry must not duplicate usage events: {u2:?}");
 }
+
+#[test]
+fn relay_deliver_usage_batch_falls_back_cleanly_on_older_hub() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let site = Site::new();
+    let low_log = site.text("low-log");
+    let ssh_log = site.path("old-ssh.log");
+
+    // Simulate an older hub that knows neither `usage-batch` nor keyed `usage`.
+    let old_ssh = site.path("old-hub-ssh");
+    let script = format!(
+        "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nshift\necho \"$*\" >> '{0}'\ncase \"$*\" in *'usage-batch '*|*'usage 2 city-b:'*) echo 'olp-hub: 拒收:这个密钥只能用于 ack、progress、usage、question、alert、events 与 inbox' >&2; exit 3;; esac\nSSH_ORIGINAL_COMMAND=\"$*\" exec '{BIN}' olp remote serve-log --unit city-b --log '{1}'\n",
+        ssh_log.display(),
+        site.text("up-log")
+    );
+    std::fs::write(&old_ssh, script).unwrap();
+    std::fs::set_permissions(&old_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        site.path("city-b.conf"),
+        "hub = upper-hub\nunit = city-b\nstore = log\ncluster = city-b\n",
+    )
+    .unwrap();
+
+    site.ok(site.open("2", "旧上级甲"));
+    site.ok(site.open("2", "旧上级乙"));
+    site.b1_does("1", "a.txt", "100");
+    site.b1_does("2", "b.txt", "250");
+    site.verdict("accept", "1", "甲通过");
+    site.verdict("accept", "2", "乙通过");
+
+    let mut cmd = site.cmd(BIN, &site.path("host"));
+    cmd.args(["olp", "relay", "deliver", "2", "--log", &low_log, "--ack"])
+        .env("OLP_UNIT_CONF", site.path("city-b.conf"))
+        .env("OLP_SSH", &old_ssh)
+        .env("OLP_ACTOR_KIND", "human");
+    let out = site.run(cmd, "");
+    assert!(out.status.success(), "{}\n{}", stderr(&out), stdout(&out));
+    assert!(
+        stderr(&out).contains("不支持批量或 --key"),
+        "expected older-hub fallback note on stderr: {}",
+        stderr(&out)
+    );
+
+    let calls = std::fs::read_to_string(&ssh_log).unwrap();
+    // `send()` retries once without `who=` on a code-3 refusal, so a single
+    // refused `send()` produces up to 2 wire attempts. Verify `usage-batch`
+    // and keyed `usage` are only probed once (never for the second entry).
+    let batch_tries = calls
+        .lines()
+        .filter(|l| l.contains("usage-batch 2"))
+        .count();
+    let keyed_entry1 = calls
+        .lines()
+        .filter(|l| l.contains("usage 2 city-b:usage:2:relay:1:"))
+        .count();
+    let keyed_entry2 = calls
+        .lines()
+        .filter(|l| l.contains("usage 2 city-b:usage:2:relay:2:"))
+        .count();
+    let plain_calls = calls.lines().filter(|l| l.ends_with("usage 2")).count();
+    assert!(
+        (1..=2).contains(&batch_tries),
+        "should try usage-batch once (plus who= retry):\n{calls}"
+    );
+    assert!(
+        (1..=2).contains(&keyed_entry1),
+        "should probe keyed usage on first entry:\n{calls}"
+    );
+    assert_eq!(
+        keyed_entry2, 0,
+        "must not probe keyed usage again on second entry:\n{calls}"
+    );
+    assert_eq!(
+        plain_calls, 2,
+        "should send both entries via plain usage:\n{calls}"
+    );
+
+    let tokens: Vec<u64> = site
+        .events("up-log")
+        .into_iter()
+        .filter(|e| e["kind"] == "usage" && e["card"] == 2)
+        .map(|e| e["data"]["input_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(tokens, [100, 250]);
+}

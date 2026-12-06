@@ -14,18 +14,23 @@ estimate: 1d
 ## Decisions
 
 - **用量自报**:单元一侧 `olp remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>]
-  [--seconds <秒>] [--model <模型>]`,至少一个数。hub 的强制命令多一个请求 `usage <N>`,stdin 是一行
-  `in=… out=… cost=… seconds=… model=…`;只收本单元自己的、没有归档的卡,写成事件 `usage`
-  (`data`:`input_tokens`、`output_tokens`、`cost_usd`、`seconds`、`model`,没给的不写)。
+  [--seconds <秒>] [--model <模型>] [--key <键>]`,至少一个数。hub 的强制命令支持单条
+  `usage <N> [<键>]`(stdin 是一行 `in=… out=… cost=… seconds=… model=…`)与批量
+  `usage-batch <N>`(stdin 每行 `<键>\t<用量字段>` 或 `<键> <用量字段>`,一次加锁与落盘,
+  任一行不合法或卡不属于本单元/已作废/已归档则整批拒收);只收本单元自己的、没有归档的卡,
+  写成事件 `usage`(`data`:`input_tokens`、`output_tokens`、`cost_usd`、`seconds`、`model`,没给的不写)。
   - 是自报,hub 不核对;同一张卡可以报多次,指标把它们加起来。
-  - 一模一样的报告再发一次算重试,只记一次(键由单元、卡号与内容算出)。
-  - 数值不合法、只给了模型、不是本单元的卡:拒收(退出码 3),不写入;没给任何数是用法错误(2)。
+  - 省略 `--key` 时一模一样的报告再发一次算重试,只记一次(键由单元、卡号与内容算出:`{unit}:usage:{N}:{mark}`);
+    给了 `--key <K>` 时键为 `{unit}:usage:{N}:{K}`(已带 `{unit}:` 前缀的透传),允许相同数值在不同键下分别记录,
+    同一键重发仍然幂等。面对不支持 `--key` 或 `usage-batch` 的旧版 hub 时,客户端在 stderr 给出提醒并自动退回旧请求。
+  - 数值不合法、只给了模型、键不合法、不是本单元的卡:拒收(退出码 3),不写入;没给任何数或 `--key` 非法字符是用法错误(2)。
   - 单元的收件箱在每张卡的 `next` 里多一条 `usage`,写明是可选的、知道才报、不要估。
   - 旧版本的 hub 不认识 `usage`,会拒收;卡的领取与回执不受影响。
 - **单元状态变化**:外环值守(`olp outer watch`)每轮读单元登记与心跳(与派卡用同一个判定,心跳超过
   180 秒算失联),某台单元的状态和日志里它最近一条 `unit_state` 不同时,写一条 `unit_state`
   (`unit`、`data.state`:healthy / degraded / stale / offline,`data.previous`,`data.reasons`),
-  标为工具写的。没有登记任何单元时不写。日志压缩时 `unit_state` 和阈值一样留在在用部分。
+  标为工具写的。没有登记任何单元时不写。日志压缩时对超过保留窗口的旧 `unit_state` 每台单元
+  只留最新一条在基线里,更早的变化归档保留在 `Log::history` 中(供 `olp log metrics` 计算可派时间)。
 - **指标**(`olp log metrics`):
   - 每张卡与汇总多一项 `usage`(报告数、输入与输出 token、费用、耗时)和 `usage_cards`(报过的卡数);
     有卡报过时多一行"用量(单元自报,几张卡报了)"。
@@ -77,3 +82,21 @@ Scenario: 单元的健康状态变了,值守在日志里记一条,不重复记
   Given 一份日志;先没有登记单元,再登记一台没有心跳的单元
   When 值守各跑一轮;同一状态下再跑一轮;把单元标为离线后再跑一轮
   Then 没登记时不写;登记后写一条 stale 且标为工具写的;状态不变不再写;离线后写第二条并带上之前的状态;指标里有这台单元的一行
+
+Scenario: 带 --key 上报用量时,不同键记录相同的数值,同一键重发幂等
+  Test: usage_with_distinct_keys_records_identical_values_and_retries_idempotently
+  Given 一张派给本单元的卡
+  When 用 --key k1 上报两次相同用量;用 --key k2 上报同样数值;用已带单元前缀的键上报;用非法字符键上报
+  Then k1 只记一次;k2 记为第二条独立用量;带前缀键原样保留;非法键退出码 2
+
+Scenario: 旧版 hub 不支持 --key 时,在 stderr 提醒并自动退回按内容上报
+  Test: usage_with_key_falls_back_against_older_hub
+  Given 一个拒收三参数 usage 请求的旧版 hub
+  When 单元带 --key 上报用量
+  Then stderr 输出降级提醒并退回无键 usage 请求写入成功
+
+Scenario: usage-batch 原子校验整批用量并按每条键幂等写入
+  Test: usage_batch_writes_atomically_and_idempotently
+  Given hub 的 serve-log 收到 usage-batch 请求
+  When 批内含非法单元键或非本单元卡;随后发送两条同值异键的有效用量并重放同一批
+  Then 含错批次整批拒收(退出码 3)且不写入;有效批次一次写入两条;重放不重复写入

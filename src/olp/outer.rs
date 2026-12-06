@@ -1146,3 +1146,33 @@ pub fn run(argv: &[String]) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn herdr_deadline_adds_headroom_over_herdr_timeout() {
+        assert_eq!(herdr_deadline(&["pane", "list"]), Duration::from_secs(15));
+        assert_eq!(
+            herdr_deadline(&[
+                "agent",
+                "wait",
+                "w1:p1",
+                "--until",
+                "idle",
+                "--timeout",
+                "10000"
+            ]),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            herdr_deadline(&["agent", "wait", "w1:p1", "--timeout", "1500"]),
+            Duration::from_secs(17)
+        );
+        assert_eq!(
+            herdr_deadline(&["agent", "wait", "w1:p1", "--timeout", "bad"]),
+            Duration::from_secs(15)
+        );
+    }
+}

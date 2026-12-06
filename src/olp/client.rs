@@ -119,6 +119,16 @@ fn send(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     send_words(link, request, stdin)
 }
 
+/// Maximum bytes retained for a protocol reply from `serve-log` (`events`,
+/// `inbox`, etc.). Overridable via `OLP_PROTOCOL_MAX_BYTES` for tests.
+fn protocol_max_bytes() -> usize {
+    std::env::var("OLP_PROTOCOL_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(128 * 1024 * 1024)
+}
+
 fn send_words(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     let words: Vec<&str> = request.iter().map(String::as_str).collect();
     let line = shlex::try_join(words).ok()?;
@@ -151,11 +161,24 @@ fn send_words(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     };
     // The whole request has a deadline: an ssh that connected and then
     // stalls counts as a hub that was not reached.
-    let out = super::proc::run(cmd, Some(stdin.as_bytes()), super::proc::ssh_limit()).ok()?;
+    let opts = super::proc::Options {
+        max_output: Some(protocol_max_bytes()),
+        isolate_group: true,
+    };
+    let out =
+        super::proc::run_with(cmd, Some(stdin.as_bytes()), super::proc::ssh_limit(), opts).ok()?;
     let code = out.code?;
     // ssh's own failures (no route, refused, bad key) are 255.
     if link.hub != LOCAL && code == 255 {
         return None;
+    }
+    if out.truncated {
+        return Some(Reply {
+            code: 4,
+            stdout: Vec::new(),
+            stderr: "olp: hub 返回的数据超过上限,已中止读取(请先在 hub 上执行 olp log compact)"
+                .to_string(),
+        });
     }
     Some(Reply {
         code,
@@ -356,9 +379,41 @@ fn send_single_usage(link: &Link, card: &str, key: Option<&str>, body: &str) -> 
         if !(reply.code == 3 && reply.stderr.contains("这个密钥只能用于")) {
             return Some(reply);
         }
+        eprintln!(
+            "olp remote usage: 提醒:hub 版本较旧,不支持 --key,已退回按内容去重(相同数值会被合并)"
+        );
     }
     let req = ["usage", card].map(str::to_string);
     send(link, &req, body)
+}
+
+/// Partition `(key, usage_line)` entries into `(payload, range)` chunks each
+/// fitting within `chunk_limit` bytes (at least one entry per chunk).
+fn chunk_usage_entries(
+    entries: &[(String, &str)],
+    chunk_limit: usize,
+) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < entries.len() {
+        let mut payload = String::new();
+        let mut end = start;
+        while end < entries.len() {
+            let (ref key, usage_line) = entries[end];
+            let line_len = key.len() + 1 + usage_line.len() + 1;
+            if !payload.is_empty() && payload.len() + line_len > chunk_limit {
+                break;
+            }
+            payload.push_str(key);
+            payload.push('\t');
+            payload.push_str(usage_line);
+            payload.push('\n');
+            end += 1;
+        }
+        chunks.push((payload, start..end));
+        start = end;
+    }
+    chunks
 }
 
 /// Send multiple `(key, usage_fields)` reports for `card` in one `usage-batch`
@@ -387,51 +442,58 @@ pub(super) fn send_usage_batch(
 
     // Keep each batch stdin comfortably below serve-log's 64 KiB TEXT_LIMIT.
     const CHUNK_LIMIT: usize = 60 * 1024;
-    let mut start = 0;
-    while start < normalized.len() {
-        let mut payload = String::new();
-        let mut end = start;
-        while end < normalized.len() {
-            let (ref key, usage_line) = normalized[end];
-            let line_len = key.len() + 1 + usage_line.len() + 1;
-            if !payload.is_empty() && payload.len() + line_len > CHUNK_LIMIT {
-                break;
+    let mut batch_supported = true;
+    let mut keyed_supported = true;
+    for (payload, range) in chunk_usage_entries(&normalized, CHUNK_LIMIT) {
+        if batch_supported {
+            let req = ["usage-batch".to_string(), card_str.clone()];
+            let reply =
+                send(&link, &req, &payload).ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?;
+            if reply.code == 0 {
+                continue;
             }
-            payload.push_str(key);
-            payload.push('\t');
-            payload.push_str(usage_line);
-            payload.push('\n');
-            end += 1;
+            if reply.code == 3 && reply.stderr.contains("这个密钥只能用于") {
+                batch_supported = false;
+            } else {
+                let why = if reply.stderr.is_empty() {
+                    String::from_utf8_lossy(&reply.stdout).trim().to_string()
+                } else {
+                    reply.stderr
+                };
+                return Err((reply.code, why));
+            }
         }
-        let req = ["usage-batch".to_string(), card_str.clone()];
-        let reply = send(&link, &req, &payload).ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?;
-        if reply.code == 0 {
-            start = end;
-            continue;
-        }
-        if reply.code == 3 && reply.stderr.contains("这个密钥只能用于") {
-            // Older hub without `usage-batch`: fall back to individual `usage`.
-            for (key, usage_line) in &normalized[start..end] {
-                let one = send_single_usage(&link, &card_str, Some(key), usage_line)
+        // Older hub without `usage-batch`: fall back to individual `usage`,
+        // probing keyed `usage` at most once to avoid 2x round trips per entry.
+        for (key, usage_line) in &normalized[range] {
+            let one = if keyed_supported {
+                let req = ["usage", &card_str, key].map(str::to_string);
+                let reply = send(&link, &req, usage_line)
                     .ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?;
-                if one.code != 0 {
-                    let why = if one.stderr.is_empty() {
-                        String::from_utf8_lossy(&one.stdout).trim().to_string()
-                    } else {
-                        one.stderr
-                    };
-                    return Err((one.code, why));
+                if reply.code == 3 && reply.stderr.contains("这个密钥只能用于") {
+                    keyed_supported = false;
+                    eprintln!(
+                        "olp remote usage: 提醒:hub 版本较旧,不支持批量或 --key,已退回按内容逐条上报(相同数值会被合并)"
+                    );
+                    let plain = ["usage", &card_str].map(str::to_string);
+                    send(&link, &plain, usage_line)
+                        .ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?
+                } else {
+                    reply
                 }
+            } else {
+                let plain = ["usage", &card_str].map(str::to_string);
+                send(&link, &plain, usage_line).ok_or((EX_TEMPFAIL, "没有连上 hub".to_string()))?
+            };
+            if one.code != 0 {
+                let why = if one.stderr.is_empty() {
+                    String::from_utf8_lossy(&one.stdout).trim().to_string()
+                } else {
+                    one.stderr
+                };
+                return Err((one.code, why));
             }
-            start = end;
-            continue;
         }
-        let why = if reply.stderr.is_empty() {
-            String::from_utf8_lossy(&reply.stdout).trim().to_string()
-        } else {
-            reply.stderr
-        };
-        return Err((reply.code, why));
     }
     Ok(())
 }
@@ -1502,5 +1564,47 @@ pub fn watch(argv: &[String]) -> i32 {
             return 0;
         }
         std::thread::sleep(std::time::Duration::from_secs(interval.max(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_usage_entries_splits_under_limit_and_preserves_every_line() {
+        // Build > 60 KiB of entries (2000 entries x ~40 bytes = ~80 KiB).
+        let owned: Vec<(String, String)> = (0..2000)
+            .map(|i| {
+                (
+                    format!("m07:usage:2:relay:1:{i}"),
+                    "in=100 model=k3".to_string(),
+                )
+            })
+            .collect();
+        let refs: Vec<(String, &str)> =
+            owned.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
+        let chunks = chunk_usage_entries(&refs, 60 * 1024);
+        assert!(
+            chunks.len() >= 2,
+            "expected multiple chunks, got {}",
+            chunks.len()
+        );
+        let mut total_lines = 0usize;
+        let mut expected_start = 0usize;
+        for (payload, range) in &chunks {
+            assert!(
+                payload.len() <= 60 * 1024,
+                "chunk exceeded 60 KiB: {}",
+                payload.len()
+            );
+            assert_eq!(range.start, expected_start);
+            expected_start = range.end;
+            let count = payload.lines().count();
+            assert_eq!(count, range.len());
+            total_lines += count;
+        }
+        assert_eq!(total_lines, 2000);
+        assert_eq!(expected_start, 2000);
     }
 }

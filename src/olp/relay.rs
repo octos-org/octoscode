@@ -477,7 +477,14 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 fn again(repo: &Path, words: &[String]) -> Result<String, (i32, String)> {
     let mut cmd = Command::new(super::repo::self_exe());
     cmd.arg("olp").args(words).current_dir(repo);
-    match super::proc::run(cmd, Some(b""), Duration::from_secs(180)) {
+    // Keep foreground process group so Ctrl+C and interactive git/ssh prompts
+    // still reach child commands like `olp repo push`.
+    let opts = super::proc::Options {
+        max_output: Some(64 * 1024 * 1024),
+        isolate_group: false,
+    };
+    match super::proc::run_with(cmd, Some(b""), Duration::from_secs(180), opts) {
+        Ok(ran) if ran.truncated => Err((1, "子命令输出超过上限".to_string())),
         Ok(ran) if ran.code == Some(0) => Ok(ran.stdout_text().trim().to_string()),
         Ok(ran) => Err((
             ran.code.unwrap_or(1),
