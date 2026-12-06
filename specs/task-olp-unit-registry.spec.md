@@ -69,8 +69,8 @@ estimate: 1d
 - 派卡前检查:`check <U>` 仅在 `healthy` 时退出 0;否则退出 1 并在 stderr 给出原因。它是
   一个独立命令,不嵌进写板脚本——是否派卡仍由大外环决定。
 - 窗格巡检:`panes [--json] [--strict-codex]`(单元侧)严格只读,绝不杀死或修改任何窗格。通过
-  `herdr agent list` 与 `agent_permissions` 列出每个内环窗格的 `pane`、`kind`、`status`、
-  `permission`(`full` / `sandboxed` / `unknown`)与 `attention`(`status` 为 `idle`、`done` 或
+  `herdr agent list`、`agent_permissions` 与(针对 `octoscode` 窗格的)`serve_permission` 列出每个内环窗格的 `pane`、`kind`、`status`、
+  `permission`(`full` / `sandboxed` / `mixed` / `none` / `unknown`)与 `attention`(`status` 为 `idle`、`done` 或
   `blocked` 时为 `true`),并汇总 `total`、`working`、`idle`、`done`、`blocked`、`other` 计数
   (文本模式输出汇总与制表符分列表,`--json` 输出 `{"summary": {...}, "panes": [...]}`)。0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
 - 退出码:0 成功;1 `check` 未通过或 `panes` 读不到 herdr;2 用法或输入错误;3 心跳被拒收。

@@ -20,13 +20,13 @@ agent 阅读。Markdown 黑板上这些动作靠手工或脚本追加定式行;�
   - `card ack <N> done|wontdo|blocked <说明…> [--by 署名] [--key K] [--fail-on-blocked]`——署名为
     `内环(<署名>)`,默认 `内环(本机)`。默认写完即退出 0;传入 `--fail-on-blocked` 或设置
     `OLP_FAIL_ON_BLOCKED=1` 时,仅当结果为 `blocked` 且写入成功,在 stderr 提示
-    `已记录 blocked 回执(退出码 4)` 并返回退出码 4(`done`/`wontdo` 仍为 0,规则拒收/用法错误仍为 1/2)。
+    `已记录 blocked 回执(退出码 10)` 并返回退出码 10(`done`/`wontdo` 仍为 0,规则拒收/用法/日志读写失败仍为 1/2/4)。
   - `card accept|return <N> <说明…>`、`card void <N> [说明…]`、
     `card snooze <N> --until YYYY-MM-DD <等什么…>`——署名为 `外环(<署名>)`,默认 `外环(hub)`。
 - 规则在锁内对着当时的日志判断,不合规则当场拒绝(退出码 1,不写入):没有这张卡;卡已被
   改判作废。带 `--key` 的写入同一个键只写一次;`card open` 同键而单元或内容不同是错误。
 - 外环的写入(open、accept、return、void、snooze)先查主审权租约(退出码 6);内环回执不查。
-- 退出码:0 写入(或同键已写过);1 被规则拒绝;2 用法错误;4 日志读写失败(或 `card ack` 启用 `--fail-on-blocked`/`OLP_FAIL_ON_BLOCKED=1` 且成功记录了 `blocked`);6 租约无效。
+- 退出码:0 写入(或同键已写过);1 被规则拒绝;2 用法错误;4 日志读写失败;6 租约无效;10 `card ack` 启用 `--fail-on-blocked`/`OLP_FAIL_ON_BLOCKED=1` 且成功记录了 `blocked`。
 - 本任务的 `card open` 只立卡:不查单元健康与占用、不投递、不唤醒——那是派卡(`card dispatch`)
   迁移时的事。谁可以代表哪台单元写(单元身份由 hub 的 ssh 强制命令决定)在远程写入迁移时
   接上;现在 `--by` 是调用方给的署名。
@@ -94,8 +94,8 @@ Scenario: 渲染出的 Markdown 被收件箱读成与日志相同的结论(criti
   When 渲染成 Markdown,再分别对日志和这份 Markdown 执行收件箱
   Then 两边的报告相同;视图标明只读,含各卡的 unit/impl/review 行与署名行
 
-Scenario: `card ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,blocked 写完后返回退出码 4
-  Test: card_ack_fail_on_blocked_exits_four_after_recording
+Scenario: `card ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,blocked 写完后返回退出码 10
+  Test: card_ack_fail_on_blocked_exits_ten_after_recording
   Given 一张已立的卡 #1
   When 先默认执行 `blocked` 回执,再分别通过 `--fail-on-blocked` 与 `OLP_FAIL_ON_BLOCKED=1` 执行 `blocked`、`done`、`wontdo` 回执,以及对不存在卡与非 `ack` 动作传 `--fail-on-blocked`
-  Then 默认退出 0;启用后 `blocked` 仍写入事件并在 stderr 提示后退出 4;`done`/`wontdo` 退出 0;不存在卡仍退出 1,非 `ack` 动作退出 2
+  Then 默认退出 0;启用后 `blocked` 仍写入事件并在 stderr 提示后退出 10;`done`/`wontdo` 退出 0;不存在卡仍退出 1,非 `ack` 动作退出 2

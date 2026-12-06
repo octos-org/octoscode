@@ -736,3 +736,51 @@ print(json.dumps({"unit": eligible[0] if eligible else None}))
         assert!(stderr(&out).contains("Relax"), "{}", stderr(&out));
     }
 }
+
+/// Scenario: 原样重跑同一条 auto 派卡命令幂等复用原卡,不向第二台单元重复派卡;auto 与 --pane/--wake 互斥
+#[test]
+fn auto_dispatch_retry_is_idempotent_and_rejects_pane_or_wake() {
+    let hub = Hub::new();
+    hub.unit("m08", true, &[("codex", true, true)], &["octoscode"]);
+    hub.unit("m09", true, &[("codex", true, true)], &["octoscode"]);
+
+    // Pairing `auto` with `--pane` or `--wake` is refused with exit 2 and writes nothing.
+    for flag in ["--pane", "--wake"] {
+        let out = hub.dispatch("auto", "带窗格的自动卡", &[flag, "w1:p1"]);
+        assert_eq!(out.status.code(), Some(2), "{flag}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("--pane") || stderr(&out).contains("--wake"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(hub.events().is_empty());
+
+    // First auto dispatch picks m08 and writes #1 under a unit-independent key `dispatch:auto:...`.
+    let extra = ["--impl", "octoscode", "--review", "codex", "--json"];
+    let first = hub.dispatch("auto", "可重试的自动卡", &extra);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first_doc: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(first_doc["number"], 1);
+    assert_eq!(first_doc["unit"], "m08");
+    assert_eq!(first_doc["created"], true);
+    assert!(
+        first_doc["key"]
+            .as_str()
+            .unwrap()
+            .starts_with("dispatch:auto:"),
+        "{first_doc}"
+    );
+    assert_eq!(hub.events().len(), 1);
+
+    // Retrying the exact same command (even though m08 is now busy and m09 is free)
+    // must return card #1 on m08 with `created: false` and NOT dispatch a duplicate to m09.
+    let retry = hub.dispatch("auto", "可重试的自动卡", &extra);
+    assert_eq!(retry.status.code(), Some(0), "{}", stderr(&retry));
+    let retry_doc: serde_json::Value = serde_json::from_str(&stdout(&retry)).unwrap();
+    assert_eq!(retry_doc["number"], 1);
+    assert_eq!(retry_doc["unit"], "m08");
+    assert_eq!(retry_doc["created"], false);
+    assert_eq!(retry_doc["key"], first_doc["key"]);
+    assert_eq!(hub.events().len(), 1);
+}

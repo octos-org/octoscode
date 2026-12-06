@@ -61,8 +61,8 @@
 `remote progress <N> claimed | review <轮次> | rework <轮次>`;没写时一切照旧。
 `card ack` 与(事件日志通道下的)`remote ack` 支持可选的 `--fail-on-blocked`(或环境变量
 `OLP_FAIL_ON_BLOCKED=1`):默认行为不变(成功写完退出 0);启用后仅当回执结果为 `blocked` 且已成功
-写入时,在 stderr 提示 `已记录 blocked 回执(退出码 4)` 并返回退出码 4(`done`/`wontdo` 仍为 0,
-其余失败退出码不变)。
+写入时,在 stderr 提示 `已记录 blocked 回执(退出码 10)` 并返回退出码 10(`done`/`wontdo` 仍为 0,
+其余失败退出码 1/2/3/4/75 不变)。
 办卡的一方还可以用 `remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>] [--key <键>]`
 自报这张卡的用量(`specs/task-olp-log-usage.spec.md`):知道才报,不要估;同一张卡可报多次,指标相加;带 `--key` 时相同数值在不同键下分别记录、同键重发幂等。
 回执的键在一轮之内去重:外环打回之后,同样的结果、同样的说明是新的一次回执,不当成重发。
@@ -171,7 +171,8 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 原作者、单元是否还占着卡,然后写入。`--avoid` 写明这张卡不许碰什么,单元在收件箱里看得到。
 在 `--log` 模式下,目标单元可写 `auto` 由系统自动挑选可派单元(按内置规则取首个符合条件的单元,
 也可用 `--policy` / `OLP_DISPATCH_POLICY` 或带 `relax` feature 时的 `--policy-crate` 交给外部策略,
-失败或选中不合条件单元时自动回退到内置规则并在日志锁内复核全部约束;`--board` 模式拒绝 `auto`)。
+失败或选中不合条件单元时自动回退到内置规则并在日志锁内复核全部约束;未给 `--key` 时以不含单元号的
+`dispatch:auto:<摘要>` 保证重跑幂等;`--board` 模式以及 `--pane`/`--wake` 均拒绝 `auto`)。
 `--samples` / `OLP_DISPATCH_SAMPLES` 记录每次 `auto` 选单元的事实与判定(上限 2000 行 JSONL),
 `--replay <样本文件>` 在离线样本上对比策略或内置规则的变动(见 `docs/OLP_POLICY.md`)。
 

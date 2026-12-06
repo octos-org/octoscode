@@ -5,9 +5,9 @@
 //! refused there and then.
 //!
 //! Exit codes: 0 written (or already there, same key); 1 refused by a rule;
-//! 2 usage; 4 the log could not be read or written (or `ack` recorded
-//! `blocked` with `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1`); 6 the
-//! outer-duty lease is no longer valid (the outer loop's writes only).
+//! 2 usage; 4 the log could not be read or written; 6 the outer-duty lease
+//! is no longer valid (the outer loop's writes only); 10 `ack` recorded
+//! `blocked` with `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1`.
 
 use std::io::Read;
 
@@ -306,8 +306,8 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
                 println!("#{n}:已记录 {kind}");
             }
             if is_blocked_ack && fail_on_blocked {
-                eprintln!("{prog}: 已记录 blocked 回执(退出码 4)");
-                4
+                eprintln!("{prog}: 已记录 blocked 回执(退出码 10)");
+                10
             } else {
                 0
             }

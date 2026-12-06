@@ -25,12 +25,12 @@ hub 一侧(task-olp-unit-serve)规定了单元能做什么;本任务是单元上
   `<单元>:ack:<N>:<卡号、结果、说明的摘要>`,所以回执丢失后原样重跑只记一次(hub 一侧的 `ack`
   接受可选的第四个词作键,必须以 `<单元>:` 开头)。默认送达成功退出 0;传入 `--fail-on-blocked`
   或设置 `OLP_FAIL_ON_BLOCKED=1` 时,仅当结果为 `blocked` 且已成功送达记录,在 stderr 提示
-  `已记录 blocked 回执(退出码 4)` 并退出 4(`done`/`wontdo` 仍退出 0,拒收/用法/断连仍返回 3/2/75)。
+  `已记录 blocked 回执(退出码 10)` 并退出 10(`done`/`wontdo` 仍退出 0,拒收/用法/日志失败/断连仍返回 3/2/4/75)。
 - `remote progress <N> claimed | review <轮次> | rework <轮次> [说明…]`。
 - `remote mirror [--to <文件>]`(`OLP_MIRROR` / `mirror=`):向 hub 要上次之后的事件,追加到
   `<文件>.events.jsonl`,再把全部事件渲染成 `<文件>`(只读的 Markdown,只含本单元的卡)。两个
   文件都是整体替换。新的镜像路径从头取。
-- 退出码:0 完成;2 用法或配置;3 hub 拒收;4 hub 的日志读写失败、返回无法解析,或 `remote ack` 启用 `--fail-on-blocked`/`OLP_FAIL_ON_BLOCKED=1` 且成功记录了 `blocked`;75 没连上
+- 退出码:0 完成;2 用法或配置;3 hub 拒收;4 hub 的日志读写失败或返回无法解析;10 `remote ack` 启用 `--fail-on-blocked`/`OLP_FAIL_ON_BLOCKED=1` 且成功记录了 `blocked`;75 没连上
   hub(ssh 退出码 255)——未送达,原样重跑即可。本任务没有离线排队:回执与进度都带键,重跑安全。
 
 ## Boundaries
@@ -101,8 +101,8 @@ Scenario: 旧版本的 hub 不认识这个词时,单元照旧写入
   When 单元执行 `remote progress 1 claimed`
   Then 单元不带这个词重发,进度记入日志,退出码 0
 
-Scenario: `remote ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,blocked 写完后返回退出码 4
-  Test: remote_ack_fail_on_blocked_exits_four_after_recording
+Scenario: `remote ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,blocked 写完后返回退出码 10
+  Test: remote_ack_fail_on_blocked_exits_ten_after_recording
   Given hub 日志里 #1 派给 m07、#2 派给 m08;单元配置 store = log、hub = local
   When 默认执行 `blocked` 回执,再分别用 `--fail-on-blocked` 与 `OLP_FAIL_ON_BLOCKED=1` 执行 `blocked`、`done`、`wontdo` 回执,以及对 #2 传 `--fail-on-blocked` 与对 `progress` 传 `--fail-on-blocked`
-  Then 默认退出 0;启用后 `blocked` 仍写入 hub 日志并在 stderr 提示后退出 4;`done`/`wontdo` 退出 0;#2 仍由 hub 拒收退出 3 且不写入;`progress` 退出 2
+  Then 默认退出 0;启用后 `blocked` 仍写入 hub 日志并在 stderr 提示后退出 10;`done`/`wontdo` 退出 0;#2 仍由 hub 拒收退出 3 且不写入;`progress` 退出 2

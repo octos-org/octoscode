@@ -521,6 +521,9 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     if args.board.is_some() && args.unit == "auto" {
         return Err("auto 只用于事件日志(--log),Markdown 板请直接指定单元号".to_string());
     }
+    if args.unit == "auto" && args.pane.is_some() {
+        return Err("auto 不能与 --pane / --wake 同用:窗格属于某台指定单元的 herdr".to_string());
+    }
     let single = |s: &str| !s.trim().is_empty() && !s.contains(['\n', '\r']);
     if !single(&args.title) {
         return Err("--title 必须是非空的单行".to_string());
@@ -816,6 +819,29 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
     0
 }
 
+fn default_dispatch_key(scope: &str, args: &Args, body: &str) -> String {
+    // What is dispatched: the unit (or "auto"), the card, and who does what.
+    // The same card with other reviewers is a different dispatch.
+    let mut said = format!("{scope}\n{}\n{body}", args.title);
+    if args.implementer.is_some() || !args.review.is_empty() {
+        said.push_str(&format!(
+            "\nimpl={}\nreview={}",
+            args.implementer.as_deref().unwrap_or(""),
+            args.review.join(",")
+        ));
+    }
+    for avoid in &args.avoid {
+        said.push_str(&format!("\navoid={avoid}"));
+    }
+    // The same text under another upper card is another card.
+    if let Some(parent) = args.parent {
+        said.push_str(&format!("\nparent={parent}"));
+    }
+    let digest = Sha256::digest(said.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("dispatch:{scope}:{hex}")
+}
+
 /// `argv` is what follows `olp card dispatch`.
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp card dispatch";
@@ -848,7 +874,14 @@ pub fn run(argv: &[String]) -> i32 {
     let log = Log::at(&args.log);
     let today = chrono::Local::now().date_naive();
     let mut policy_reason: Option<String> = None;
-    let target = if args.unit == "auto" {
+    let (target, key) = if args.unit == "auto" {
+        // Compute the effective key WITHOUT the chosen unit so retrying the
+        // same `auto` command reuses the original card instead of picking
+        // another unit and creating a duplicate.
+        let key = args
+            .key
+            .clone()
+            .unwrap_or_else(|| default_dispatch_key("auto", &args, &body));
         let events = match log.read() {
             Ok(events) => events,
             Err(e) => {
@@ -863,21 +896,17 @@ pub fn run(argv: &[String]) -> i32 {
                 return 4;
             }
         };
-        // If an explicit `--key` already dispatched a card, reuse its unit so
-        // idempotency / voided-card checks run identically without re-selecting.
-        let existing_unit = args.key.as_deref().and_then(|key| {
-            events
-                .iter()
-                .find(|e| e.key.as_deref() == Some(key) && e.kind == "dispatched")
-                .and_then(|e| e.unit.clone())
-                .or_else(|| {
-                    floor
-                        .card_of_key(key)
-                        .and_then(|n| floor.gone.get(&n))
-                        .and_then(|g| g.unit.clone())
-                })
-        });
-        if let Some(unit) = existing_unit {
+        let existing_unit = events
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()) && e.kind == "dispatched")
+            .and_then(|e| e.unit.clone())
+            .or_else(|| {
+                floor
+                    .card_of_key(&key)
+                    .and_then(|n| floor.gone.get(&n))
+                    .and_then(|g| g.unit.clone())
+            });
+        let unit = if let Some(unit) = existing_unit {
             unit
         } else {
             let facts = match gather_facts(&args, &events, &floor, today) {
@@ -925,33 +954,17 @@ pub fn run(argv: &[String]) -> i32 {
             };
             policy_reason = decision.reason.filter(|r| !r.is_empty());
             chosen
-        }
+        };
+        (unit, key)
     } else {
-        args.unit.clone()
+        let target = args.unit.clone();
+        let key = args
+            .key
+            .clone()
+            .unwrap_or_else(|| default_dispatch_key(&target, &args, &body));
+        (target, key)
     };
     let target = &target;
-    let key = args.key.clone().unwrap_or_else(|| {
-        // What is dispatched: the unit, the card, and who does what. The
-        // same card with other reviewers is a different dispatch.
-        let mut said = format!("{target}\n{}\n{body}", args.title);
-        if args.implementer.is_some() || !args.review.is_empty() {
-            said.push_str(&format!(
-                "\nimpl={}\nreview={}",
-                args.implementer.as_deref().unwrap_or(""),
-                args.review.join(",")
-            ));
-        }
-        for avoid in &args.avoid {
-            said.push_str(&format!("\navoid={avoid}"));
-        }
-        // The same text under another upper card is another card.
-        if let Some(parent) = args.parent {
-            said.push_str(&format!("\nparent={parent}"));
-        }
-        let digest = Sha256::digest(said.as_bytes());
-        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        format!("dispatch:{target}:{hex}")
-    });
     let mut data = json!({
         "title": args.title,
         "body": body,
@@ -1174,6 +1187,15 @@ mod tests {
         let log_argv = ["auto", "--log", "/tmp/log", "--title", "t"].map(str::to_string);
         let parsed = parse(&log_argv).unwrap().expect("auto accepted on --log");
         assert_eq!(parsed.unit, "auto");
+
+        for flag in ["--pane", "--wake"] {
+            let pane_argv =
+                ["auto", "--log", "/tmp/log", "--title", "t", flag, "w1:p1"].map(str::to_string);
+            let err = parse(&pane_argv)
+                .err()
+                .expect("auto with --pane/--wake must fail");
+            assert!(err.contains("--pane") || err.contains("--wake"), "{err}");
+        }
     }
 
     #[test]

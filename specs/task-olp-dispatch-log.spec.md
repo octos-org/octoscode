@@ -43,7 +43,8 @@ estimate: 1d
   "去看收件箱",收件箱原先只说"领取、办理、回执",被唤醒的 agent 会把带分工的卡自己做掉。
 - 送达:`--wake <窗格>` 把窗格记进卡里(同 `card open --pane`),卡进单元的收件箱,由单元值守
   唤醒;hub 不往窗格打字。
-- 自动选单元与外部策略(`auto`,仅限 `--log` 模式;`--board` 拒绝 `auto`,退出码 2):
+- 自动选单元与外部策略(`auto`,仅限 `--log` 模式;`--board` 及 `--pane`/`--wake` 均拒绝 `auto`,退出码 2):
+  - 未给 `--key` 时默认幂等键为 `dispatch:auto:<摘要>`(不含选中单元号);先按有效键查日志与归档,命中则直接复用原卡与原单元、跳过选单元,保证重跑不重复派卡。
   - 收集所有已登记单元的候选事实(`title`、`impl_by`、`review`、`candidates[]`),其中
     `eligible = dispatchable && missing_reviewers.is_empty() && open_cards == 0`(加
     `--allow-busy` 时不限 `open_cards`)。
@@ -135,3 +136,9 @@ Scenario: 外部派卡策略覆盖选卡、越界回退、样本记录与离线�
   Given 三台单元:m07 正常(sandboxed)、m08 正常(full)、m09 降级
   When 带 --policy(偏爱 full 权限)与 --samples 自动派卡;再用返回不合格单元的策略派卡;再对样本执行 --replay(带与不带 --policy);最后在无 relax 构建上试 --policy-crate
   Then 第一次选中 m08 并记下样本;第二次在 stderr 说明越界并退回内置规则派给 m07;不带策略重放因样本含策略覆盖返回退出码 1,带与内置一致的策略重放返回退出码 0;无 relax 时 --policy-crate 退出码 2
+
+Scenario: 原样重跑同一条 auto 派卡命令幂等复用原卡,不向第二台单元重复派卡;auto 与 --pane/--wake 互斥
+  Test: auto_dispatch_retry_is_idempotent_and_rejects_pane_or_wake
+  Given 两台正常的空闲单元 m08、m09
+  When 先带 --pane 与 --wake 执行 auto 派卡;再原样连续执行两次相同的 auto 派卡命令
+  Then 带 --pane/--wake 退出码 2 且不写入;第一次写入 #1 给 m08(`dispatch:auto:...` 键),第二次在 m08 正忙、m09 空闲的情况下仍返回 #1、unit 为 m08、created 为 false,日志仅有一条 dispatched 事件

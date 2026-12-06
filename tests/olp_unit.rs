@@ -1581,6 +1581,14 @@ fn unit_panes_inspects_hygiene_read_only() {
     );
 
     // 2. Multiple panes spanning working/idle/done/blocked/other and full/sandboxed/unknown.
+    let ps_full = hub.dir.path().join("ps-full.txt");
+    std::fs::write(
+        &ps_full,
+        "101 /usr/local/bin/octos serve --solo --danger-full-access\n",
+    )
+    .unwrap();
+    let ps_sandboxed = hub.dir.path().join("ps-sandboxed.txt");
+    std::fs::write(&ps_sandboxed, "102 /usr/local/bin/octos serve --solo\n").unwrap();
     hub.set_agents(
         &[
             ("a1", "claude", "working", "w1:p1"),
@@ -1597,7 +1605,7 @@ fn unit_panes_inspects_hygiene_read_only() {
         ],
     );
 
-    let out = run_panes(&["--json"]);
+    let out = run_panes(&["--json", "--ps-output", ps_full.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(
@@ -1611,12 +1619,18 @@ fn unit_panes_inspects_hygiene_read_only() {
             {"pane": "w1:p2", "kind": "codex", "status": "idle", "permission": "sandboxed", "attention": true},
             {"pane": "w1:p3", "kind": "agy", "status": "done", "permission": "full", "attention": true},
             {"pane": "w1:p4", "kind": "claude", "status": "blocked", "permission": "unknown", "attention": true},
-            {"pane": "w1:p5", "kind": "octoscode", "status": "starting", "permission": "unknown", "attention": false},
+            {"pane": "w1:p5", "kind": "octoscode", "status": "starting", "permission": "full", "attention": false},
         ])
     );
 
+    // octoscode pane permission derives from `serve_permission`.
+    let out_sb = run_panes(&["--json", "--ps-output", ps_sandboxed.to_str().unwrap()]);
+    assert_eq!(out_sb.status.code(), Some(0), "{}", stderr(&out_sb));
+    let doc_sb: serde_json::Value = serde_json::from_str(&stdout(&out_sb)).unwrap();
+    assert_eq!(doc_sb["panes"][4]["permission"], "sandboxed");
+
     // Text mode includes summary counts and every pane row.
-    let out = run_panes(&[]);
+    let out = run_panes(&["--ps-output", ps_full.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let txt = stdout(&out);
     assert!(
@@ -1638,10 +1652,7 @@ fn unit_panes_inspects_hygiene_read_only() {
         txt.contains("w1:p4\tclaude\tblocked\tunknown\tattention"),
         "{txt}"
     );
-    assert!(
-        txt.contains("w1:p5\toctoscode\tstarting\tunknown\t-"),
-        "{txt}"
-    );
+    assert!(txt.contains("w1:p5\toctoscode\tstarting\tfull\t-"), "{txt}");
 
     // Strictly read-only: herdr was only queried via `agent list` and `pane process-info`.
     let calls = std::fs::read_to_string(&log_file).unwrap();

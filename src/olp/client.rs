@@ -11,8 +11,8 @@
 //! `OLP_MIRROR` / `mirror=` (the Markdown file agents read).
 //!
 //! Exit codes: 0 done; 2 usage or configuration; 3 refused by the hub;
-//! 4 the hub could not read or write its log (or `ack` recorded `blocked`
-//! with `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1`); 75 the hub was not
+//! 4 the hub could not read or write its log; 10 `ack` recorded `blocked`
+//! with `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1`; 75 the hub was not
 //! reached (the same command again is safe: ACKs and progress carry a key).
 
 use std::collections::BTreeMap;
@@ -314,8 +314,8 @@ pub fn ack(argv: &[String]) -> i32 {
     );
     let fail_on_blocked = w.fail_on_blocked || super::card::fail_on_blocked_env();
     if code == 0 && result == "blocked" && fail_on_blocked {
-        eprintln!("{prog}: 已记录 blocked 回执(退出码 4)");
-        return 4;
+        eprintln!("{prog}: 已记录 blocked 回执(退出码 10)");
+        return 10;
     }
     code
 }

@@ -1766,6 +1766,7 @@ struct PaneSummary {
 fn summarize_panes(
     agents: &[Agent],
     perms: &[(String, String, Option<bool>)],
+    octos_permission: &'static str,
 ) -> (PaneSummary, Vec<PaneRow>) {
     let perm_map: BTreeMap<(&str, &str), Option<bool>> = perms
         .iter()
@@ -1788,14 +1789,18 @@ fn summarize_panes(
             "blocked" => summary.blocked += 1,
             _ => summary.other += 1,
         }
-        let permission = match perm_map
-            .get(&(a.kind.as_str(), a.pane.as_str()))
-            .copied()
-            .flatten()
-        {
-            Some(true) => "full",
-            Some(false) => "sandboxed",
-            None => "unknown",
+        let permission = if a.kind == "octoscode" {
+            octos_permission
+        } else {
+            match perm_map
+                .get(&(a.kind.as_str(), a.pane.as_str()))
+                .copied()
+                .flatten()
+            {
+                Some(true) => "full",
+                Some(false) => "sandboxed",
+                None => "unknown",
+            }
         };
         let attention = matches!(a.status.as_str(), "idle" | "done" | "blocked");
         rows.push(PaneRow {
@@ -1811,7 +1816,7 @@ fn summarize_panes(
 
 /// Strictly read-only hygiene listing of local herdr agent panes.
 fn panes(argv: &[String]) -> Result<i32, Fail> {
-    let args = parse(argv, &[], &["--json", "--strict-codex"])?;
+    let args = parse(argv, &["--ps-output"], &["--json", "--strict-codex"])?;
     if !args.rest.is_empty() {
         return usage_err(format!("多余的参数: {}", args.rest.join(" ")));
     }
@@ -1819,7 +1824,12 @@ fn panes(argv: &[String]) -> Result<i32, Fail> {
         || env("OLP_STRICT_CODEX").as_deref() == Some("1");
     let agents = inner_agents().map_err(|why| Fail(1, format!("读不到 herdr 里的内环:{why}")))?;
     let perms = agent_permissions(&agents, strict_codex);
-    let (summary, rows) = summarize_panes(&agents, &perms);
+    let octos_permission = if agents.iter().any(|a| a.kind == "octoscode") {
+        serve_permission(args.get("--ps-output")).0
+    } else {
+        "none"
+    };
+    let (summary, rows) = summarize_panes(&agents, &perms, octos_permission);
     if args.flags.iter().any(|f| f == "--json") {
         let panes_json: Vec<Value> = rows
             .iter()
@@ -2234,7 +2244,7 @@ mod tests {
             ("agy".into(), "w1:p3".into(), Some(true)),
             ("pi".into(), "w1:p4".into(), None),
         ];
-        let (summary, rows) = summarize_panes(&agents, &perms);
+        let (summary, rows) = summarize_panes(&agents, &perms, "full");
         assert_eq!(summary.total, 5);
         assert_eq!(summary.working, 1);
         assert_eq!(summary.idle, 1);
@@ -2251,7 +2261,7 @@ mod tests {
         assert!(rows[2].attention);
         assert_eq!(rows[3].permission, "unknown");
         assert!(rows[3].attention);
-        assert_eq!(rows[4].permission, "unknown");
+        assert_eq!(rows[4].permission, "full");
         assert!(!rows[4].attention);
     }
 }
