@@ -176,8 +176,9 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 
 登记文件与心跳文件的格式不变,hub 换二进制不用重新登记。`OCTOSCODE_OLP_LEGACY=1` 改跑原脚本。
 心跳的 `full` 权限检查同时支持 Pi 执行器(从 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json`
-读取启动记录,配合 `PI_OK_EXT` / `PI_OK_PKG` 白名单 fail-closed 校验)与 Codex 严格模式
-(`--strict-codex` 或 `OLP_STRICT_CODEX=1`,仅认不含冲突参数的 `--dangerously-bypass-approvals-and-sandbox`)。
+读取启动记录,配合 `PI_OK_EXT` / `PI_OK_PKG` 白名单 fail-closed 校验)、Antigravity(`agy` / `antigravity` / `antigravity-cli`
+的 `--dangerously-skip-permissions`、`--sandbox` 与 `--mode plan` 校验)与 Codex 严格模式
+(`--strict-codex` 或 `OLP_STRICT_CODEX=1`,仅认不含冲突或 `-c`/`--config` 参数的 `--dangerously-bypass-approvals-and-sandbox`)。
 还没迁移的脚本(派卡、汇总、提问、体检、保活)仍直接调用 `olp-unit.py`,所以脚本暂时保留。
 
 ### 2.4b 下级集群(relay)——把上级的一张卡拆成本地卡再交回

@@ -1188,16 +1188,26 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
     ]));
     assert_eq!(run_beat(&[])["permission"], "full");
 
-    // 3. Real `ps -o lstart=` fallback when `started_at` is absent: use our own live PID.
-    let self_pid = std::process::id() as u64;
+    // 3. Real `ps -o lstart=` fallback when `started_at` is absent: spawn a
+    // fresh child process so slow CI runs (>60s test binary age) never flake.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = KillOnDrop(Command::new("sleep").arg("30").spawn().unwrap());
+    let child_pid = child.0.id() as u64;
     let _ = write_record(
-        self_pid,
-        serde_json::json!({"pid": self_pid, "argv": ["pi"]}),
+        child_pid,
+        serde_json::json!({"pid": child_pid, "argv": ["pi"]}),
     );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": self_pid}
+        {"name": "pi", "argv0": "pi", "pid": child_pid}
     ]));
     assert_eq!(run_beat(&[])["permission"], "full");
+    drop(child);
 
     // 4. PID mismatch inside record -> unknown.
     let (_, mtime) = write_record(4243, serde_json::json!({"pid": 9999, "argv": ["pi"]}));
@@ -1382,8 +1392,13 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
     }
 
     // Default keeps compatibility with --yolo and --sandbox danger-full-access,
-    // while strict mode rejects them (and rejects bypass + --yolo).
+    // while --yolo with conflicts fails closed and strict mode rejects them
+    // (as well as bypass + --yolo and bypass + -c/--config).
     assert_eq!(beat(&["codex", "--yolo"], &[], &[]), "full");
+    assert_eq!(
+        beat(&["codex", "--yolo", "-s", "read-only"], &[], &[]),
+        "unknown"
+    );
     assert_eq!(
         beat(&["codex", "--yolo"], &["--strict-codex"], &[]),
         "unknown"
@@ -1398,6 +1413,31 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--yolo"
+            ],
+            &["--strict-codex"],
+            &[],
+        ),
+        "unknown"
+    );
+    assert_eq!(
+        beat(
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "sandbox_mode=read-only"
+            ],
+            &["--strict-codex"],
+            &[],
+        ),
+        "unknown"
+    );
+    assert_eq!(
+        beat(
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--config=approval_policy=on-request"
             ],
             &["--strict-codex"],
             &[],
@@ -1428,4 +1468,72 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
         ),
         "unknown"
     );
+}
+
+/// Scenario: Antigravity (`agy`) 内环按启动参数判定完全访问、沙箱与冲突未知
+#[test]
+fn unit_heartbeat_inspects_agy_launch_permission() {
+    let hub = Hub::new();
+    let ps = hub.dir.path().join("ps.txt");
+    std::fs::write(&ps, "").unwrap();
+
+    let beat = |argv: &[&str]| -> String {
+        hub.set_agents(&[("ag", "agy", "idle", "w3:p1")], &[("w3:p1", argv)]);
+        let out = hub.run(&[
+            "heartbeat",
+            "--unit",
+            "m01",
+            "--require",
+            "agent,full",
+            "--disk-min-free",
+            "0",
+            "--ps-output",
+            ps.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        doc["permission"].as_str().unwrap().to_string()
+    };
+
+    assert_eq!(beat(&["agy", "--dangerously-skip-permissions"]), "full");
+    assert_eq!(
+        beat(&[
+            "/usr/local/bin/antigravity",
+            "--dangerously-skip-permissions",
+            "--sandbox=false",
+            "--mode",
+            "auto"
+        ]),
+        "full"
+    );
+    assert_eq!(
+        beat(&["antigravity-cli", "--dangerously-skip-permissions"]),
+        "full"
+    );
+    // Conflicting bypass + sandbox/plan -> unknown.
+    assert_eq!(
+        beat(&["agy", "--dangerously-skip-permissions", "--sandbox"]),
+        "unknown"
+    );
+    assert_eq!(
+        beat(&["agy", "--dangerously-skip-permissions", "--sandbox=true"]),
+        "unknown"
+    );
+    assert_eq!(
+        beat(&["agy", "--dangerously-skip-permissions", "--mode", "plan"]),
+        "unknown"
+    );
+    assert_eq!(
+        beat(&["agy", "--dangerously-skip-permissions", "--mode=plan"]),
+        "unknown"
+    );
+    // Explicitly sandboxed / plan mode -> sandboxed.
+    assert_eq!(beat(&["agy", "--sandbox"]), "sandboxed");
+    assert_eq!(beat(&["agy", "--sandbox=true"]), "sandboxed");
+    assert_eq!(beat(&["agy", "--mode", "plan"]), "sandboxed");
+    assert_eq!(beat(&["agy", "--mode=plan"]), "sandboxed");
+    // Unspecified / non-bypass modes -> unknown (settings.json decides).
+    assert_eq!(beat(&["agy"]), "unknown");
+    assert_eq!(beat(&["agy", "--sandbox=false"]), "unknown");
+    assert_eq!(beat(&["agy", "--mode=auto"]), "unknown");
 }

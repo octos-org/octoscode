@@ -631,8 +631,18 @@ fn has_codex_conflict(argv: &[String]) -> bool {
     })
 }
 
-/// From the launch flags of a Claude Code, Codex or Kimi Code process; `None` when the
-/// flags say nothing (the agent's config file decides).
+/// True if Codex argv carries `-c` / `--config` overrides (which can override
+/// sandbox or approval policy under strict mode).
+fn has_codex_config_flag(argv: &[String]) -> bool {
+    argv.iter().any(|a| {
+        matches!(a.as_str(), "-c" | "--config")
+            || a.starts_with("--config=")
+            || (a.starts_with("-c") && !a.starts_with("--"))
+    })
+}
+
+/// From the launch flags of a Claude Code, Codex, Kimi Code or Antigravity (`agy`)
+/// process; `None` when the flags say nothing or conflict (config file decides).
 fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<bool> {
     let has = |flag: &str| argv.iter().any(|a| a == flag);
     let value_of = |names: &[&str], long: &str| {
@@ -656,13 +666,11 @@ fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<
             let has_conflict = has_codex_conflict(argv);
             let has_yolo = has("--yolo");
             if strict_codex {
-                return (has_bypass && !has_conflict && !has_yolo).then_some(true);
+                let has_config = has_codex_config_flag(argv);
+                return (has_bypass && !has_conflict && !has_yolo && !has_config).then_some(true);
             }
-            if has_bypass {
+            if has_bypass || has_yolo {
                 return (!has_conflict).then_some(true);
-            }
-            if has_yolo {
-                return Some(true);
             }
             value_of(&["-s", "--sandbox"], "--sandbox").map(|v| v == "danger-full-access")
         }
@@ -670,6 +678,23 @@ fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<
         // process (`kimi-code`, no arguments) where the platform lets it, so
         // the flags are often not there to read.
         "kimi" => (has("-y") || has("--yolo") || has("--auto")).then_some(true),
+        "agy" => {
+            let bypass = has("--dangerously-skip-permissions");
+            let sandboxed_flag = argv
+                .iter()
+                .any(|a| a == "--sandbox" || a == "--sandbox=true")
+                || argv.windows(2).any(|w| w[0] == "--mode" && w[1] == "plan")
+                || argv.iter().any(|a| a == "--mode=plan");
+            if bypass && sandboxed_flag {
+                None
+            } else if bypass {
+                Some(true)
+            } else if sandboxed_flag {
+                Some(false)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -877,15 +902,27 @@ fn proc_base_name(p: &Value) -> Option<&str> {
     })
 }
 
+fn matches_proc_name(kind: &str, name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if name == kind || base == kind {
+        return true;
+    }
+    match kind {
+        "kimi" => name == "kimi-code" || base == "kimi-code",
+        "agy" => matches!(base, "agy" | "antigravity" | "antigravity-cli"),
+        _ => false,
+    }
+}
+
 /// Find the foreground process matching agent `kind`. For Pi (which rewrites
 /// its process title), match `pi` first and otherwise fall back to a single
 /// unambiguous non-shell foreground process.
 fn find_agent_proc<'a>(kind: &str, procs: &'a [Value]) -> Option<&'a Value> {
     if let Some(found) = procs.iter().find(|p| {
         ["name", "argv0"].iter().any(|k| {
-            let raw = p.get(k).and_then(Value::as_str);
-            let base = raw.map(|s| s.rsplit('/').next().unwrap_or(s));
-            raw == Some(kind) || base == Some(kind) || (kind == "kimi" && raw == Some("kimi-code"))
+            p.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|raw| matches_proc_name(kind, raw))
         })
     }) {
         return Some(found);
@@ -902,8 +939,9 @@ fn find_agent_proc<'a>(kind: &str, procs: &'a [Value]) -> Option<&'a Value> {
     None
 }
 
-/// Launch permission of each Claude Code / Codex / Kimi Code / Pi inner loop,
-/// read from the pane's foreground process (or launch record for Pi).
+/// Launch permission of each Claude Code / Codex / Kimi Code / Pi / Antigravity
+/// (`agy`) inner loop, read from the pane's foreground process (or launch record
+/// for Pi).
 fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, String, Option<bool>)> {
     let ok_ext = parse_allowlist(env("PI_OK_EXT").as_deref());
     let ok_pkg = parse_allowlist(env("PI_OK_PKG").as_deref());
@@ -911,7 +949,8 @@ fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, Strin
     agents
         .iter()
         .filter(|a| {
-            matches!(a.kind.as_str(), "claude" | "codex" | "kimi" | "pi") && !a.pane.is_empty()
+            matches!(a.kind.as_str(), "claude" | "codex" | "kimi" | "pi" | "agy")
+                && !a.pane.is_empty()
         })
         .map(|a| {
             let result = herdr_json(&["pane", "process-info", "--pane", &a.pane]).ok();
@@ -1825,6 +1864,42 @@ mod tests {
         assert_eq!(full_access_flags("codex", &yolo, false), Some(true));
         assert_eq!(full_access_flags("codex", &yolo, true), None);
 
+        // --yolo combined with conflicting flags fails closed in default mode too.
+        let yolo_conflict = s(&["codex", "--yolo", "-s", "read-only"]);
+        assert_eq!(full_access_flags("codex", &yolo_conflict, false), None);
+        assert_eq!(full_access_flags("codex", &yolo_conflict, true), None);
+
+        // Strict mode also rejects -c / --config overrides alongside bypass.
+        for with_cfg in [
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "sandbox_mode=read-only",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--config=approval_policy=on-request",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-csandbox_mode=read-only",
+            ]),
+        ] {
+            assert_eq!(
+                full_access_flags("codex", &with_cfg, true),
+                None,
+                "strict config override: {with_cfg:?}"
+            );
+            assert_eq!(
+                full_access_flags("codex", &with_cfg, false),
+                Some(true),
+                "non-strict config: {with_cfg:?}"
+            );
+        }
+
         let bypass_yolo = s(&[
             "codex",
             "--dangerously-bypass-approvals-and-sandbox",
@@ -1840,6 +1915,64 @@ mod tests {
         let ws = s(&["codex", "--sandbox=workspace-write"]);
         assert_eq!(full_access_flags("codex", &ws, false), Some(false));
         assert_eq!(full_access_flags("codex", &ws, true), None);
+    }
+
+    #[test]
+    fn agy_launch_flags_handle_bypass_sandbox_plan_and_conflicts() {
+        assert_eq!(
+            full_access_flags("agy", &s(&["agy", "--dangerously-skip-permissions"]), false),
+            Some(true)
+        );
+        assert_eq!(
+            full_access_flags(
+                "agy",
+                &s(&[
+                    "antigravity",
+                    "--dangerously-skip-permissions",
+                    "--sandbox=false",
+                    "--mode",
+                    "auto"
+                ]),
+                false
+            ),
+            Some(true)
+        );
+        for conflict in [
+            s(&["agy", "--dangerously-skip-permissions", "--sandbox"]),
+            s(&["agy", "--dangerously-skip-permissions", "--sandbox=true"]),
+            s(&["agy", "--dangerously-skip-permissions", "--mode", "plan"]),
+            s(&["agy", "--dangerously-skip-permissions", "--mode=plan"]),
+        ] {
+            assert_eq!(
+                full_access_flags("agy", &conflict, false),
+                None,
+                "conflict: {conflict:?}"
+            );
+        }
+        for sandboxed in [
+            s(&["agy", "--sandbox"]),
+            s(&["agy", "--sandbox=true"]),
+            s(&["agy", "--mode", "plan"]),
+            s(&["agy", "--mode=plan"]),
+        ] {
+            assert_eq!(
+                full_access_flags("agy", &sandboxed, false),
+                Some(false),
+                "sandboxed: {sandboxed:?}"
+            );
+        }
+        for unknown in [
+            s(&["agy"]),
+            s(&["agy", "--sandbox=false"]),
+            s(&["agy", "--mode=auto"]),
+            s(&["antigravity-cli", "--mode", "accept-edits"]),
+        ] {
+            assert_eq!(
+                full_access_flags("agy", &unknown, false),
+                None,
+                "unknown: {unknown:?}"
+            );
+        }
     }
 
     #[test]

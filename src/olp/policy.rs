@@ -14,11 +14,10 @@
 //! a matter of seconds. Relax is an external program found at run time,
 //! never a dependency of this crate.
 
-use std::io::{Read, Write};
 #[cfg(feature = "relax")]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// How long a policy given as a command may take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -27,6 +26,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAX_TIMEOUT: Duration = Duration::from_secs(180);
 /// More output than this is not a decision.
 const MAX_OUTPUT: u64 = 1 << 20;
+/// Maximum diagnostic stderr characters included in an error message.
+const STDERR_TAIL_CHARS: usize = 400;
 
 pub enum Source {
     /// A command line, split the way a shell would; no shell runs it.
@@ -109,53 +110,121 @@ fn invocation(source: &Source) -> Result<(Command, Duration), String> {
     }
 }
 
+/// Last `STDERR_TAIL_CHARS` characters of `stderr`, normalized to a single
+/// trimmed line. Returns `None` when empty.
+fn stderr_tail(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return None;
+    }
+    let count = single.chars().count();
+    if count <= STDERR_TAIL_CHARS {
+        Some(single)
+    } else {
+        let tail: String = single.chars().skip(count - STDERR_TAIL_CHARS).collect();
+        Some(format!("…{tail}"))
+    }
+}
+
 /// Runs the policy on `input` and returns the JSON object it printed (the
 /// last line of stdout that opens one). `Err` says why there is none.
 pub fn ask(source: &Source, input: Vec<u8>) -> Result<String, String> {
-    let (mut command, timeout) = invocation(source)?;
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("起不来: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A policy that never reads must not block us.
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
-    }
-    let stdout = child.stdout.take().ok_or("没有 stdout")?;
-    // The answer comes back over a channel: a grandchild that keeps the
-    // pipe open after the policy has ended must not hold us.
-    let (said, heard) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.take(MAX_OUTPUT).read_to_string(&mut text);
-        let _ = said.send(text);
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("超过 {} 秒没有结束", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(e.to_string()),
+    ask_with_timeout(source, input, None)
+}
+
+fn ask_with_timeout(
+    source: &Source,
+    input: Vec<u8>,
+    timeout_override: Option<Duration>,
+) -> Result<String, String> {
+    let (command, default_timeout) = invocation(source)?;
+    let timeout = timeout_override.unwrap_or(default_timeout);
+    let opts = super::proc::Options {
+        max_output: Some(MAX_OUTPUT as usize),
+        isolate_group: true,
+    };
+    let ran = match super::proc::run_with_detailed(command, Some(&input), timeout, opts) {
+        Ok(ran) => ran,
+        Err(super::proc::DetailedRunError::Spawn(e)) => return Err(format!("起不来: {e}")),
+        Err(super::proc::DetailedRunError::Timeout { stderr }) => {
+            return Err(match stderr_tail(&stderr) {
+                Some(tail) => format!("超过 {} 秒没有结束: {tail}", timeout.as_secs()),
+                None => format!("超过 {} 秒没有结束", timeout.as_secs()),
+            });
         }
     };
-    if !status.success() {
-        return Err(format!("退出码 {}", status.code().unwrap_or(-1)));
+    if ran.code != Some(0) {
+        let code = ran.code.unwrap_or(-1);
+        return Err(match stderr_tail(&ran.stderr) {
+            Some(tail) => format!("退出码 {code}: {tail}"),
+            None => format!("退出码 {code}"),
+        });
     }
-    let text = heard
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(|_| "读不到输出(它结束后输出管道仍被占着)")?;
+    let text = ran.stdout_text();
     text.lines()
         .rev()
         .find(|line| line.trim_start().starts_with('{'))
         .map(str::to_string)
         .ok_or_else(|| "输出里没有 JSON".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_zero_policy_exit_surfaces_bounded_single_line_stderr_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fail-policy.sh");
+        let long_prefix = "x".repeat(600);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s\\nfinal-cause-marker\\n' '{long_prefix}' >&2\nexit 2\n"),
+        )
+        .unwrap();
+        let source = Source::Command(format!("sh {}", script.display()));
+        let err = ask(&source, b"{}".to_vec()).unwrap_err();
+        assert!(err.starts_with("退出码 2: …"), "{err}");
+        assert!(err.contains("final-cause-marker"), "{err}");
+        assert!(!err.contains('\n'), "stderr must be single-line: {err}");
+        assert!(err.chars().count() <= STDERR_TAIL_CHARS + 32, "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_policy_process_group_and_reports_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = dir.path().join("slow-policy.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho 'policy-hung-hint' >&2\nsleep 30 & echo $! > '{}'; wait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let source = Source::Command(format!("sh {}", script.display()));
+        let err = ask_with_timeout(&source, b"{}".to_vec(), Some(Duration::from_millis(400)))
+            .unwrap_err();
+        assert!(err.contains("超过"), "{err}");
+        assert!(err.contains("policy-hung-hint"), "{err}");
+        let pid_text = std::fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+        let gpid: i32 = pid_text.trim().parse().expect("valid pid");
+        let pid = rustix::process::Pid::from_raw(gpid).expect("positive pid");
+        let mut gone = false;
+        for _ in 0..40 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            gone,
+            "policy grandchild pid {gpid} is still alive after timeout"
+        );
+    }
 }

@@ -72,6 +72,12 @@ pub enum RunError {
     Timeout,
 }
 
+#[derive(Debug)]
+pub(super) enum DetailedRunError {
+    Spawn(std::io::Error),
+    Timeout { stderr: Vec<u8> },
+}
+
 /// The time one ssh request may take in all (`OLP_SSH_TIMEOUT` seconds,
 /// default 60).
 pub fn ssh_limit() -> Duration {
@@ -248,11 +254,24 @@ pub fn run_with_cap(
 
 /// Run `cmd` with explicit output-cap and process-group [`Options`].
 pub fn run_with(
-    mut cmd: Command,
+    cmd: Command,
     stdin: Option<&[u8]>,
     limit: Duration,
     opts: Options,
 ) -> Result<Ran, RunError> {
+    run_with_detailed(cmd, stdin, limit, opts).map_err(|e| match e {
+        DetailedRunError::Spawn(err) => RunError::Spawn(err),
+        DetailedRunError::Timeout { .. } => RunError::Timeout,
+    })
+}
+
+/// Like [`run_with`], also returning any captured `stderr` bytes on timeout.
+pub(super) fn run_with_detailed(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    limit: Duration,
+    opts: Options,
+) -> Result<Ran, DetailedRunError> {
     #[cfg(unix)]
     if opts.isolate_group {
         use std::os::unix::process::CommandExt;
@@ -268,7 +287,7 @@ pub fn run_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(RunError::Spawn)?;
+        .map_err(DetailedRunError::Spawn)?;
     if let (Some(mut pipe), Some(input)) = (child.stdin.take(), stdin) {
         let input = input.to_vec();
         // A request refused before stdin is read closes the pipe first.
@@ -288,7 +307,8 @@ pub fn run_with(
             _ => {
                 kill_tree(&mut child, opts.isolate_group);
                 let _ = child.wait();
-                return Err(RunError::Timeout);
+                let (stderr, _) = err.take(Instant::now() + Duration::from_millis(200));
+                return Err(DetailedRunError::Timeout { stderr });
             }
         }
     };
