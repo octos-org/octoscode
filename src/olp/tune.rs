@@ -139,7 +139,7 @@ pub fn value_for(events: &[Event], name: &str, unit: &str) -> u64 {
 }
 
 /// The units that have their own value of a knob now.
-fn units_with_own<'a>(events: &'a [Event], name: &str) -> BTreeMap<String, &'a Event> {
+pub(super) fn units_with_own<'a>(events: &'a [Event], name: &str) -> BTreeMap<String, &'a Event> {
     let mut last: BTreeMap<String, &Event> = BTreeMap::new();
     for e in events
         .iter()
@@ -349,7 +349,7 @@ fn next_value(rule: &Rule, events: &[Event], since: &str) -> Option<u64> {
 /// The automatic change still on trial: a `tuned` event marked `trial`
 /// that no later event judges and no later change of the same knob
 /// replaces.
-fn open_trial(events: &[Event]) -> Option<&Event> {
+pub(super) fn open_trial(events: &[Event]) -> Option<&Event> {
     // One unit's own value is not the knob's: it neither is nor ends a trial.
     let tuned: Vec<&Event> = events
         .iter()

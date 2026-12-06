@@ -232,7 +232,8 @@ pub const NOT_BUNDLED: &[&str] = &["olp-cross-check-diagnostic.sh", "olp-mcp-ser
 
 /// What a command runs.
 enum Target {
-    /// The script for this platform's service manager.
+    /// Runs `crate::olp::keepalive::run` in Rust; falls back to this platform's
+    /// service-manager script only when `OCTOSCODE_OLP_LEGACY=1`.
     Keepalive,
     /// A command that is already Rust: re-enter the dispatcher.
     Native(&'static str, &'static [&'static str]),

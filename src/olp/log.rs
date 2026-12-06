@@ -17,7 +17,7 @@
 //! are together the whole history, numbered from 1 without a gap.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,11 @@ pub enum LogError {
     },
     /// Another writer held the lock for the whole wait.
     Busy,
+    /// `Log::append` was given a key that belongs to an archived card.
+    ArchivedKey {
+        key: String,
+        card: u64,
+    },
 }
 
 impl std::fmt::Display for LogError {
@@ -89,6 +94,9 @@ impl std::fmt::Display for LogError {
                 write!(f, "事件日志损坏: {} 第 {line} 行: {why}", file.display())
             }
             LogError::Busy => write!(f, "事件日志正被另一个写入者占用,等待超时"),
+            LogError::ArchivedKey { key, card } => {
+                write!(f, "键 {key} 属于已归档的卡 #{card},不能再经 append 写入")
+            }
         }
     }
 }
@@ -116,6 +124,8 @@ pub enum AppendError<E> {
 struct Mark {
     /// The base the events were read on top of (`None`: there is none).
     base: Option<String>,
+    /// The floor loaded from that base (default when there is no base).
+    floor: Floor,
     /// The first segment that is not in the archive.
     first_segment: u32,
     segment: u32,
@@ -240,23 +250,30 @@ fn read_segment(
     head: &mut u64,
     mut take: impl FnMut(Event),
 ) -> Result<(u64, usize), LogError> {
-    let mut text = String::new();
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
-    file.read_to_string(&mut text)?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
     let (mut bytes, mut lines) = (0u64, 0usize);
-    for raw in text.split_inclusive('\n') {
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            break;
+        }
         let corrupt = |why: String| LogError::Corrupt {
             file: path.to_path_buf(),
             line: lines_before + lines + 1,
             why,
         };
-        let Some(line) = raw.strip_suffix('\n') else {
+        let Some(raw_line) = buf.strip_suffix(b"\n") else {
             if active {
-                break; // the torn tail of the active segment
+                break; // the torn tail of the active segment (even if mid-UTF-8)
             }
             return Err(corrupt("封存的分段以不完整的行结尾".to_string()));
         };
+        let line =
+            std::str::from_utf8(raw_line).map_err(|e| corrupt(format!("不是合法的 UTF-8: {e}")))?;
         let event: Event = serde_json::from_str(line).map_err(|e| corrupt(e.to_string()))?;
         let expected = *head + 1;
         if event.seq != expected {
@@ -264,7 +281,7 @@ fn read_segment(
         }
         *head = event.seq;
         take(event);
-        bytes += raw.len() as u64;
+        bytes += buf.len() as u64;
         lines += 1;
     }
     Ok((bytes, lines))
@@ -299,21 +316,41 @@ impl Log {
     /// the events it kept. `None`: the log was never compacted.
     fn base(&self, mut events: Option<&mut Vec<Event>>) -> Result<Option<Floor>, LogError> {
         let path = self.dir.join(BASE_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+        let file = match File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
         let mut floor: Option<Floor> = None;
         let mut last = 0u64;
-        for (at, line) in text.lines().enumerate() {
+        let mut at = 0usize;
+        loop {
+            line.clear();
+            let read = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(LogError::Corrupt {
+                        file: path,
+                        line: at + 1,
+                        why: e.to_string(),
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if read == 0 {
+                break;
+            }
+            at += 1;
+            let trimmed = line.trim_end_matches(['\r', '\n']);
             let corrupt = |why: String| LogError::Corrupt {
                 file: path.clone(),
-                line: at + 1,
+                line: at,
                 why,
             };
             let parsed: BaseLine =
-                serde_json::from_str(line).map_err(|e| corrupt(e.to_string()))?;
+                serde_json::from_str(trimmed).map_err(|e| corrupt(e.to_string()))?;
             let Some(known) = floor.as_mut() else {
                 match parsed {
                     BaseLine::Floor(first) => floor = Some(first),
@@ -328,7 +365,7 @@ impl Log {
                 }
                 BaseLine::Event(event) => {
                     // The cards that are gone come first: a caller that
-                    // wants only those stops here.
+                    // wants only those stops reading here.
                     let Some(events) = events.as_mut() else { break };
                     if event.seq <= last || event.seq > known.upto {
                         return Err(corrupt(format!("序号 {} 不在应有的位置", event.seq)));
@@ -420,6 +457,7 @@ impl Log {
                 mark.base = Some(floor.id());
                 mark.first_segment = floor.segment;
                 mark.head = floor.upto;
+                mark.floor = floor;
             }
         }
         // Segments below the base's are in the archive, or on their way.
@@ -482,12 +520,13 @@ impl Log {
         }
     }
 
-    /// Under the lock: show `decide` the log and append what it returns.
-    /// The events it sees are exactly the ones its drafts follow.
+    /// Under the lock: show `decide` the log and the floor it stands on,
+    /// and append what it returns. The events and floor it sees are
+    /// exactly the ones its drafts follow, without re-reading `base.jsonl`.
     /// Slow work (ssh, notifications) belongs outside this call.
-    pub fn append_with<E>(
+    pub fn append_with_floor<E>(
         &self,
-        decide: impl FnOnce(&[Event]) -> Result<Vec<Draft>, E>,
+        decide: impl FnOnce(&[Event], &Floor) -> Result<Vec<Draft>, E>,
     ) -> Result<Vec<Event>, AppendError<E>> {
         // The log is read before the lock is taken; under the lock only
         // what was appended meanwhile is read. However long the log, the
@@ -501,32 +540,51 @@ impl Log {
         let lock = self.lock().map_err(AppendError::Log)?;
         self.read_on(&mut existing, &mut mark)
             .map_err(AppendError::Log)?;
-        let drafts = decide(&existing).map_err(AppendError::Refused)?;
+        let drafts = decide(&existing, &mark.floor).map_err(AppendError::Refused)?;
         let written = self.write(&mark, drafts).map_err(AppendError::Log)?;
         drop(lock);
         Ok(written)
     }
 
-    /// Append one event. With a key the log already holds, nothing is
-    /// written and the earlier event is returned (`false`).
+    /// Under the lock: show `decide` the log and append what it returns.
+    /// The events it sees are exactly the ones its drafts follow.
+    /// Slow work (ssh, notifications) belongs outside this call.
+    pub fn append_with<E>(
+        &self,
+        decide: impl FnOnce(&[Event]) -> Result<Vec<Draft>, E>,
+    ) -> Result<Vec<Event>, AppendError<E>> {
+        self.append_with_floor(|events, _| decide(events))
+    }
+
+    /// Append one non-card event. Checks active events only for key
+    /// idempotency: with a key already in the active log, nothing is written
+    /// and the earlier event is returned (`false`). If `draft.key` matches an
+    /// archived card key in [`Floor::gone`], this returns
+    /// [`LogError::ArchivedKey`] rather than silently writing a duplicate.
+    ///
+    /// Intended for non-card events; card writes that need archived-key and
+    /// card-number protection should use [`Log::append_with`] or
+    /// [`Log::append_with_floor`].
     pub fn append(&self, draft: Draft) -> Result<(Event, bool), LogError> {
         let mut earlier = None;
-        let result = self.append_with(|events| {
-            earlier = draft
-                .key
-                .as_ref()
-                .and_then(|key| events.iter().find(|e| e.key.as_ref() == Some(key)))
-                .cloned();
-            Ok::<_, std::convert::Infallible>(if earlier.is_some() {
-                Vec::new()
-            } else {
-                vec![draft]
-            })
+        let result = self.append_with_floor(|events, floor| {
+            if let Some(key) = draft.key.as_deref() {
+                if let Some(found) = events.iter().find(|e| e.key.as_deref() == Some(key)) {
+                    earlier = Some(found.clone());
+                    return Ok(Vec::new());
+                }
+                if let Some(card) = floor.card_of_key(key) {
+                    return Err(LogError::ArchivedKey {
+                        key: key.to_string(),
+                        card,
+                    });
+                }
+            }
+            Ok(vec![draft])
         });
         let mut written = match result {
             Ok(written) => written,
-            Err(AppendError::Log(e)) => return Err(e),
-            Err(AppendError::Refused(never)) => match never {},
+            Err(AppendError::Log(e)) | Err(AppendError::Refused(e)) => return Err(e),
         };
         match (earlier, written.pop()) {
             (Some(event), _) => Ok((event, false)),
@@ -619,7 +677,7 @@ impl Log {
         let mut mark = Mark::default();
         self.read_on(&mut events, &mut mark)
             .map_err(AppendError::Log)?;
-        let mut floor = self.floor().map_err(AppendError::Log)?;
+        let mut floor = mark.floor.clone();
         let plan = decide(&events, &floor).map_err(AppendError::Refused)?;
         let done = self
             .rebase_to(&events, &mark, &mut floor, plan)
@@ -1295,5 +1353,139 @@ mod tests {
         let since: Vec<u64> = read.iter().copied().filter(|seq| *seq > upto).collect();
         assert_eq!(since, (upto + 1..=160).collect::<Vec<_>>());
         assert!(read.iter().all(|seq| *seq > upto || seq % 2 == 1));
+    }
+
+    #[test]
+    fn a_torn_utf8_tail_is_ignored_in_active_segment_and_corrupt_in_closed_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::at(dir.path());
+        log.append(draft("first", None)).unwrap();
+        let seg1 = dir.path().join(segment_name(1));
+
+        // Append raw truncated multi-byte UTF-8 (first 2 bytes of '中', no '\n').
+        let mut file = OpenOptions::new().append(true).open(&seg1).unwrap();
+        file.write_all(b"{\"seq\":2,\"title\":\"\xe4\xb8").unwrap();
+        drop(file);
+
+        // Active segment: torn UTF-8 tail is ignored cleanly.
+        let events = log.read().unwrap();
+        assert_eq!(seqs(&events), [1]);
+
+        // Subsequent append cuts off the torn tail and writes seq 2 cleanly.
+        let (second, fresh) = log.append(draft("second", None)).unwrap();
+        assert!(fresh);
+        assert_eq!(second.seq, 2);
+        assert_eq!(seqs(&log.read().unwrap()), [1, 2]);
+        let raw = std::fs::read(&seg1).unwrap();
+        let text = std::str::from_utf8(&raw).expect("torn UTF-8 tail was truncated");
+        assert_eq!(text.lines().count(), 2);
+
+        // A complete '\n'-terminated line with invalid UTF-8 is always Corrupt.
+        let mut file = OpenOptions::new().append(true).open(&seg1).unwrap();
+        file.write_all(b"{\"seq\":3,\"title\":\"\xe4\xb8\"}\n")
+            .unwrap();
+        drop(file);
+        assert!(matches!(log.read(), Err(LogError::Corrupt { line: 3, .. })));
+
+        // Closed segment with truncated UTF-8 tail (no '\n') returns Corrupt.
+        let dir2 = tempfile::tempdir().unwrap();
+        let log2 = Log::at(dir2.path());
+        log2.append(draft("first", None)).unwrap();
+        let closed = dir2.path().join(segment_name(1));
+        let mut file = OpenOptions::new().append(true).open(&closed).unwrap();
+        file.write_all(b"{\"seq\":2,\"title\":\"\xe4\xb8").unwrap();
+        drop(file);
+        // Create segment 2 so segment 1 is treated as closed (`active == false`).
+        File::create(dir2.path().join(segment_name(2))).unwrap();
+        match log2.read() {
+            Err(LogError::Corrupt { line, why, .. }) => {
+                assert_eq!(line, 2);
+                assert!(why.contains("封存的分段以不完整的行结尾"), "{why}");
+            }
+            other => panic!("expected Corrupt for closed torn segment: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn append_refuses_archived_card_key_and_append_with_floor_exposes_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::at(dir.path());
+        log.append(Draft {
+            kind: "dispatched".to_string(),
+            card: Some(1),
+            key: Some("card:key:1".to_string()),
+            ..draft("", None)
+        })
+        .unwrap();
+        log.append(Draft {
+            kind: "dispatched".to_string(),
+            card: Some(2),
+            key: Some("card:key:2".to_string()),
+            ..draft("", None)
+        })
+        .unwrap();
+        log.rebase(|events, _| {
+            Ok::<_, std::convert::Infallible>(Rebase {
+                keep: vec![events[1].clone()],
+                gone: vec![Gone {
+                    card: 1,
+                    unit: Some("m07".to_string()),
+                    title: "已归档卡".to_string(),
+                    key: Some("card:key:1".to_string()),
+                    first: 1,
+                    last: 1,
+                    ended: events[0].ts.clone(),
+                }],
+            })
+        })
+        .unwrap();
+
+        // `append` refuses a key that belongs to an archived card rather than duplicating.
+        match log.append(draft("note", Some("card:key:1"))) {
+            Err(LogError::ArchivedKey { key, card }) => {
+                assert_eq!(key, "card:key:1");
+                assert_eq!(card, 1);
+            }
+            other => panic!("expected ArchivedKey, got {other:?}"),
+        }
+        assert_eq!(seqs(&log.read().unwrap()), [2]);
+
+        // Active key still returns the earlier event without writing.
+        let (existing, fresh) = log.append(draft("note", Some("card:key:2"))).unwrap();
+        assert_eq!((existing.seq, fresh), (2, false));
+
+        // `append_with_floor` provides the loaded floor without re-reading base.jsonl.
+        let written = log
+            .append_with_floor(|events, floor| {
+                assert_eq!(seqs(events), [2]);
+                assert_eq!(floor.max_card, 2);
+                assert_eq!(floor.card_of_key("card:key:1"), Some(1));
+                Ok::<_, String>(vec![draft("after", Some("fresh-key"))])
+            })
+            .unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].seq, 3);
+    }
+
+    #[test]
+    fn floor_stops_reading_base_once_events_begin() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::at(dir.path());
+        log.append(draft("a", None)).unwrap();
+        log.append(draft("b", None)).unwrap();
+        rebase_keeping(&log, &[2]).unwrap();
+
+        // Append trailing invalid UTF-8 after the first BaseLine::Event line.
+        let base_path = dir.path().join(BASE_FILE);
+        let mut file = OpenOptions::new().append(true).open(&base_path).unwrap();
+        file.write_all(b"\xff\xfe\xfd\n").unwrap();
+        drop(file);
+
+        // `floor()` and `bytes()` stop at the first BaseLine::Event without reading the rest.
+        let floor = log.floor().unwrap();
+        assert_eq!(floor.upto, 2);
+        assert!(log.bytes().unwrap().0 > 0);
+        // `read()` reads all events and catches the corrupted trailing line.
+        assert!(matches!(log.read(), Err(LogError::Corrupt { .. })));
     }
 }

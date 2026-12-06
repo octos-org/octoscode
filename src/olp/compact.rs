@@ -122,9 +122,51 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
         .into_iter()
         .map(|question| question.id)
         .collect();
+    // Bounded compaction for non-card state events: when an event is old,
+    // keep only the latest event per key (latest `unit_state` per unit,
+    // latest `relayed` per parent card, latest `tuned` per `(name, unit)`).
+    let mut latest_unit_state: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut latest_relayed: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut latest_tuned: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    for event in events {
+        if event.card.is_some() {
+            continue;
+        }
+        match event.kind.as_str() {
+            "unit_state" => {
+                if let Some(unit) = event.unit.as_deref() {
+                    latest_unit_state.insert(unit, event.seq);
+                }
+            }
+            "relayed" => {
+                if let Some(parent) = super::relay::parent_of(event) {
+                    latest_relayed.insert(parent, event.seq);
+                }
+            }
+            "tuned" => {
+                let name = event
+                    .data
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let unit = event
+                    .data
+                    .get("unit")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    latest_tuned.insert((name, unit), event.seq);
+                }
+            }
+            _ => {}
+        }
+    }
     let stays = |event: &Event| match event.card {
         Some(card) => !going.contains(&card),
         None => {
+            if !old(event) {
+                return true;
+            }
             let asks_open = event.kind == "asked"
                 && event
                     .data
@@ -132,10 +174,31 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
                     .and_then(|v| v.as_str())
                     .is_some_and(|id| open_questions.contains(id));
             // A knob's value is its last change, however old; so is a
-            // unit's state, and that an upper card was delivered.
-            asks_open
-                || matches!(event.kind.as_str(), "tuned" | "unit_state" | "relayed")
-                || !old(event)
+            // unit's state, and that an upper card was delivered. Earlier
+            // superseded ones move to the archive once old.
+            let latest_state = match event.kind.as_str() {
+                "unit_state" => event
+                    .unit
+                    .as_deref()
+                    .is_some_and(|unit| latest_unit_state.get(unit) == Some(&event.seq)),
+                "relayed" => super::relay::parent_of(event)
+                    .is_some_and(|parent| latest_relayed.get(&parent) == Some(&event.seq)),
+                "tuned" => {
+                    let name = event
+                        .data
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let unit = event
+                        .data
+                        .get("unit")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    latest_tuned.get(&(name, unit)) == Some(&event.seq)
+                }
+                _ => false,
+            };
+            asks_open || latest_state
         }
     };
     let gone = going
@@ -211,6 +274,62 @@ pub fn same_reading(events: &[Event], plan: &Plan, now: DateTime<Utc>) -> Result
     }
     if super::tune::values(events) != super::tune::values(&plan.keep) {
         return Err("旋钮的值不一致".to_string());
+    }
+    let unit_knobs = |events: &[Event]| -> BTreeMap<(&'static str, String), Option<u64>> {
+        super::tune::KNOBS
+            .iter()
+            .flat_map(|k| {
+                super::tune::units_with_own(events, k.name)
+                    .into_iter()
+                    .map(move |(unit, e)| {
+                        ((k.name, unit), e.data.get("value").and_then(|v| v.as_u64()))
+                    })
+            })
+            .collect()
+    };
+    if unit_knobs(events) != unit_knobs(&plan.keep) {
+        return Err("按单元设的旋钮值不一致".to_string());
+    }
+    if super::tune::open_trial(events).map(|e| e.seq)
+        != super::tune::open_trial(&plan.keep).map(|e| e.seq)
+    {
+        return Err("试行中的旋钮改动不一致".to_string());
+    }
+    let unit_states = |events: &[Event]| -> BTreeMap<String, Option<String>> {
+        let mut out = BTreeMap::new();
+        for e in events.iter().filter(|e| e.kind == "unit_state") {
+            if let Some(unit) = e.unit.as_deref() {
+                let state = e
+                    .data
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                out.insert(unit.to_string(), state);
+            }
+        }
+        out
+    };
+    if unit_states(events) != unit_states(&plan.keep) {
+        return Err("单元状态不一致".to_string());
+    }
+    let latest_relayed = |events: &[Event]| -> BTreeMap<u64, (u64, String, bool)> {
+        let mut out = BTreeMap::new();
+        for e in events.iter().filter(|e| e.kind == "relayed") {
+            if let Some(parent) = super::relay::parent_of(e) {
+                let sha = e
+                    .data
+                    .get("sha")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let acked = e.data.get("acked").and_then(|v| v.as_bool()) == Some(true);
+                out.insert(parent, (e.seq, sha, acked));
+            }
+        }
+        out
+    };
+    if latest_relayed(events) != latest_relayed(&plan.keep) {
+        return Err("上级交付记录不一致".to_string());
     }
     let ever = |events: &[Event]| {
         events
@@ -491,4 +610,254 @@ pub fn history(argv: &[String]) -> i32 {
         );
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_event(
+        seq: u64,
+        ts: DateTime<Utc>,
+        kind: &str,
+        unit: Option<&str>,
+        data: serde_json::Value,
+    ) -> Event {
+        Event {
+            seq,
+            ts: ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            kind: kind.to_string(),
+            card: None,
+            actor: "外环(hub)".to_string(),
+            unit: unit.map(str::to_string),
+            key: None,
+            data,
+            who: None,
+        }
+    }
+
+    #[test]
+    fn old_superseded_unit_state_tuned_and_relayed_are_compacted_and_preserved_in_history() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(30);
+        let recent = now - chrono::Duration::days(1);
+
+        let events = vec![
+            // unit_state for m07: all old -> keep only latest (seq 3).
+            make_event(
+                1,
+                old,
+                "unit_state",
+                Some("m07"),
+                json!({"state": "healthy"}),
+            ),
+            make_event(
+                2,
+                old,
+                "unit_state",
+                Some("m07"),
+                json!({"state": "degraded"}),
+            ),
+            make_event(
+                3,
+                old,
+                "unit_state",
+                Some("m07"),
+                json!({"state": "offline"}),
+            ),
+            // unit_state for m08: old (seq 4) superseded by recent (seq 5) -> drop 4, keep 5.
+            make_event(4, old, "unit_state", Some("m08"), json!({"state": "stale"})),
+            make_event(
+                5,
+                recent,
+                "unit_state",
+                Some("m08"),
+                json!({"state": "healthy"}),
+            ),
+            // General tuned follow_up_after: old 6, 7 (trial), 8 (judged) -> drop 6 & 7, keep 8.
+            make_event(
+                6,
+                old,
+                "tuned",
+                None,
+                json!({"name": "follow_up_after", "value": 600, "previous": 900}),
+            ),
+            make_event(
+                7,
+                old,
+                "tuned",
+                None,
+                json!({"name": "follow_up_after", "value": 480, "previous": 600, "trial": true}),
+            ),
+            make_event(
+                8,
+                old,
+                "tuned",
+                None,
+                json!({"name": "follow_up_after", "value": 480, "previous": 480, "judges": 7, "verdict": "kept"}),
+            ),
+            // General tuned review_backlog_max: open trial (seq 9) -> kept.
+            make_event(
+                9,
+                old,
+                "tuned",
+                None,
+                json!({"name": "review_backlog_max", "value": 4, "previous": 0, "trial": true}),
+            ),
+            // Per-unit tuned follow_up_after for m07: old 10 superseded by old 11 -> drop 10, keep 11.
+            make_event(
+                10,
+                old,
+                "tuned",
+                None,
+                json!({"name": "follow_up_after", "unit": "m07", "value": 1200, "previous": null}),
+            ),
+            make_event(
+                11,
+                old,
+                "tuned",
+                None,
+                json!({"name": "follow_up_after", "unit": "m07", "value": 1800, "previous": 1200}),
+            ),
+            // Per-unit tuned stall_quiet for m08: set then cleared -> drop 12, keep 13.
+            make_event(
+                12,
+                old,
+                "tuned",
+                None,
+                json!({"name": "stall_quiet", "unit": "m08", "value": 900, "previous": null}),
+            ),
+            make_event(
+                13,
+                old,
+                "tuned",
+                None,
+                json!({"name": "stall_quiet", "unit": "m08", "value": null, "previous": 900}),
+            ),
+            // relayed for parent 5: old 14 superseded by old 15 -> drop 14, keep 15.
+            make_event(
+                14,
+                old,
+                "relayed",
+                None,
+                json!({"parent": {"card": 5}, "sha": "aaa111", "acked": false}),
+            ),
+            make_event(
+                15,
+                old,
+                "relayed",
+                None,
+                json!({"parent": {"card": 5}, "sha": "bbb222", "acked": true}),
+            ),
+            // relayed for parent 6: old 16 superseded by recent 17 -> drop 16, keep 17.
+            make_event(
+                16,
+                old,
+                "relayed",
+                None,
+                json!({"parent": {"card": 6}, "sha": "ccc333", "acked": false}),
+            ),
+            make_event(
+                17,
+                recent,
+                "relayed",
+                None,
+                json!({"parent": {"card": 6}, "sha": "ddd444", "acked": true}),
+            ),
+        ];
+
+        let p = plan(&events, now, 14, 10);
+        let kept_seqs: Vec<u64> = p.keep.iter().map(|e| e.seq).collect();
+        assert_eq!(kept_seqs, [3, 5, 8, 9, 11, 13, 15, 17]);
+        assert_eq!(same_reading(&events, &p, now), Ok(()));
+
+        // End-to-end compaction on disk: active log stays bounded while history keeps all 17.
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("events-000001.jsonl");
+        let mut file = std::fs::File::create(&seg).unwrap();
+        for event in &events {
+            writeln!(file, "{}", serde_json::to_string(event).unwrap()).unwrap();
+        }
+        drop(file);
+
+        let outcome = compact(dir.path(), 14, 10, None, false).unwrap_or_else(|_| panic!("failed"));
+        assert!(outcome.compacted);
+        assert_eq!((outcome.events_before, outcome.events_after), (17, 8));
+
+        let log = Log::at(dir.path());
+        let active_seqs: Vec<u64> = log.read().unwrap().iter().map(|e| e.seq).collect();
+        assert_eq!(active_seqs, [3, 5, 8, 9, 11, 13, 15, 17]);
+        let history_seqs: Vec<u64> = log.history().unwrap().iter().map(|e| e.seq).collect();
+        assert_eq!(history_seqs, (1..=17).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn same_reading_catches_missing_unit_knob_trial_unit_state_or_relayed() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(30);
+        let events = vec![
+            make_event(
+                1,
+                old,
+                "unit_state",
+                Some("m07"),
+                json!({"state": "healthy"}),
+            ),
+            make_event(
+                2,
+                old,
+                "tuned",
+                None,
+                json!({"name": "follow_up_after", "unit": "m07", "value": 1800, "previous": null}),
+            ),
+            make_event(
+                3,
+                old,
+                "tuned",
+                None,
+                json!({"name": "review_backlog_max", "value": 3, "previous": 0, "trial": true}),
+            ),
+            make_event(
+                4,
+                old,
+                "relayed",
+                None,
+                json!({"parent": {"card": 9}, "sha": "abc123", "acked": true}),
+            ),
+        ];
+
+        for (drop_seq, expected) in [
+            (1u64, "单元状态不一致"),
+            (2u64, "按单元设的旋钮值不一致"),
+            (3u64, "旋钮的值不一致"),
+            (4u64, "上级交付记录不一致"),
+        ] {
+            let bad = Plan {
+                keep: events
+                    .iter()
+                    .filter(|e| e.seq != drop_seq)
+                    .cloned()
+                    .collect(),
+                gone: Vec::new(),
+            };
+            let err = same_reading(&events, &bad, now).unwrap_err();
+            assert!(err.contains(expected), "seq {drop_seq}: {err}");
+        }
+
+        // Dropping an open trial that kept the same value as default still fails open_trial check.
+        let trial_same_val = vec![make_event(
+            1,
+            old,
+            "tuned",
+            None,
+            json!({"name": "follow_up_after", "value": 900, "previous": 900, "trial": true}),
+        )];
+        let bad_trial = Plan {
+            keep: Vec::new(),
+            gone: Vec::new(),
+        };
+        let err = same_reading(&trial_same_val, &bad_trial, now).unwrap_err();
+        assert!(err.contains("试行中的旋钮改动不一致"), "{err}");
+    }
 }
