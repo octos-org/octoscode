@@ -10068,6 +10068,9 @@ impl Store {
                 )
                 .into_owned();
             }
+            AutonomyResult::TurnInterruptAck(ack) => {
+                return self.apply_turn_interrupt_ack(ack);
+            }
             AutonomyResult::AgentInterrupt(result) => {
                 if let Some(agent) = result.agent.clone() {
                     self.state.upsert_session_agent(&result.session_id, agent);
@@ -15893,6 +15896,65 @@ impl Store {
         self.drain_after_terminal(steer_restaged)
     }
 
+    /// The `turn/interrupt` RPC result (#526): the server DID finish the
+    /// interrupt when `interrupted` or `terminal_state` is set — even when
+    /// the wire-side `TurnError` never arrives (`ack_timeout`). Settle the
+    /// turn through the ordinary interrupted-terminal path so the partial
+    /// answer is committed, the deferred prompt restore applies, and the
+    /// ordinary drain serves Esc, Ctrl+C, Ctrl+X and `/stop` alike, in
+    /// order, without racing the server's own turn slot.
+    fn apply_turn_interrupt_ack(
+        &mut self,
+        ack: crate::model::TurnInterruptAckResult,
+    ) -> Option<AppUiCommand> {
+        let server_finished = ack.interrupted || ack.terminal_state.is_some();
+        if !server_finished {
+            self.state.status = match ack.reason.as_deref() {
+                Some(reason) => format!("Interrupt refused: {reason}"),
+                None => "Interrupt refused: the turn was not running".into(),
+            };
+            return None;
+        }
+        // The turn still unsettled? Settle it as its interrupted terminal.
+        // (The wire `TurnError` may beat the ack; the settled-turn set then
+        // keeps the late event from pushing a duplicate note.)
+        let unsettled = self
+            .find_session(&ack.session_id)
+            .and_then(|session| session.live_reply.as_ref())
+            .is_some_and(|live| live.turn_id == ack.turn_id);
+        if !unsettled {
+            return None;
+        }
+        // Mirror the request-time optimistic idle (an ack can arrive for a
+        // turn interrupted without it): a settled turn never stays
+        // InProgress, or the drain below would see a phantom live turn.
+        if matches!(
+            self.state.run_state,
+            crate::model::SessionRunState::InProgress
+        ) {
+            self.state.set_run_state_idle();
+        }
+        let settled = self.fail_live_reply(TurnErrorEvent {
+            session_id: ack.session_id.clone(),
+            topic: None,
+            turn_id: ack.turn_id.clone(),
+            code: "interrupted".into(),
+            message: if ack.ack_timeout {
+                "turn interrupted (terminal event not confirmed)".into()
+            } else {
+                "turn interrupted".into()
+            },
+            token_usage: None,
+            partial_result: None,
+        });
+        // Mark AFTER the settle: the ack's own synthesized terminal must run
+        // the full path; only the late wire `TurnError` is a duplicate.
+        self.state
+            .interrupt_ack_settled
+            .insert((ack.session_id.clone(), ack.turn_id.clone()));
+        settled
+    }
+
     fn fail_live_reply(&mut self, event: TurnErrorEvent) -> Option<AppUiCommand> {
         // Spec task-quota-exhausted-card: mark quota terminals so the status
         // bar renders the amber Quota state instead of the generic Error.
@@ -16033,6 +16095,17 @@ impl Store {
                 .mark_turn_errored(&event.session_id, &event.turn_id);
         }
         let turn_interrupted_note = t!("status.turn_interrupted").into_owned();
+        // #526: the interrupt's RPC ack already settled this turn through
+        // this same path — its late wire `TurnError` is a duplicate: drain
+        // only, no second note.
+        if event.code == "interrupted"
+            && self
+                .state
+                .interrupt_ack_settled
+                .remove(&(event.session_id.clone(), event.turn_id.clone()))
+        {
+            return self.drain_after_terminal(false);
+        }
         let session = self.find_session_mut(&event.session_id)?;
         let title = session.title.clone();
         // `failed_current_turn`: this error terminates the LIVE turn — it owns
