@@ -682,3 +682,70 @@ fn hanging_herdr_does_not_hang_remote_watch() {
         started.elapsed()
     );
 }
+
+/// Scenario: `remote ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,blocked 写完后返回退出码 4
+#[test]
+fn remote_ack_fail_on_blocked_exits_four_after_recording() {
+    let site = Site::new(LOCAL);
+
+    // Default behavior: blocked ACK succeeds with exit 0.
+    let out = site.unit(&["ack", "1", "blocked", "默认阻塞"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(site.events().last().unwrap()["data"]["result"], "blocked");
+
+    // --fail-on-blocked on blocked: records event on hub and exits 4.
+    let before = site.events().len();
+    let out = site.unit(&["ack", "--fail-on-blocked", "1", "blocked", "缺少硬件"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("已记录 blocked 回执(退出码 4)"),
+        "{}",
+        stderr(&out)
+    );
+    let events = site.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events.last().unwrap()["kind"], "ack");
+    assert_eq!(events.last().unwrap()["data"]["result"], "blocked");
+    assert_eq!(events.last().unwrap()["data"]["text"], "缺少硬件");
+
+    // OLP_FAIL_ON_BLOCKED=1 env var has the same effect.
+    let before = site.events().len();
+    let out = site.unit_env(
+        &["ack", "1", "blocked", "环境变量阻塞"],
+        &[("OLP_FAIL_ON_BLOCKED", "1")],
+    );
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("已记录 blocked 回执(退出码 4)"),
+        "{}",
+        stderr(&out)
+    );
+    let events = site.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events.last().unwrap()["data"]["result"], "blocked");
+    assert_eq!(events.last().unwrap()["data"]["text"], "环境变量阻塞");
+
+    // done and wontdo still exit 0 even with flag + env.
+    for (res, msg) in [("done", "已通过测试"), ("wontdo", "不在范围")] {
+        let out = site.unit_env(
+            &["ack", "1", res, msg, "--fail-on-blocked"],
+            &[("OLP_FAIL_ON_BLOCKED", "1")],
+        );
+        assert_eq!(out.status.code(), Some(0), "{res}: {}", stderr(&out));
+        assert!(
+            !stderr(&out).contains("退出码 4"),
+            "non-blocked must not emit blocked exit-4 notice: {}",
+            stderr(&out)
+        );
+    }
+
+    // Hub refusal (someone else's card #2) still exits 3, not 4, and writes nothing.
+    let before = site.events().len();
+    let out = site.unit(&["ack", "2", "blocked", "别人的卡", "--fail-on-blocked"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert_eq!(site.events().len(), before);
+
+    // --fail-on-blocked is rejected on non-ack remote subcommands (exit 2).
+    let out = site.unit(&["progress", "1", "claimed", "--fail-on-blocked"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}

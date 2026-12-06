@@ -11,8 +11,9 @@
 //! `OLP_MIRROR` / `mirror=` (the Markdown file agents read).
 //!
 //! Exit codes: 0 done; 2 usage or configuration; 3 refused by the hub;
-//! 4 the hub could not read or write its log; 75 the hub was not reached
-//! (the same command again is safe: ACKs and progress carry a key).
+//! 4 the hub could not read or write its log (or `ack` recorded `blocked`
+//! with `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1`); 75 the hub was not
+//! reached (the same command again is safe: ACKs and progress carry a key).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -192,15 +193,21 @@ struct Words {
     hub: Option<String>,
     unit: Option<String>,
     to: Option<String>,
+    fail_on_blocked: bool,
     rest: Vec<String>,
     help: bool,
 }
 
 fn words(argv: &[String]) -> Result<Words, String> {
+    words_with(argv, false)
+}
+
+fn words_with(argv: &[String], allow_fail_on_blocked: bool) -> Result<Words, String> {
     let mut out = Words {
         hub: None,
         unit: None,
         to: None,
+        fail_on_blocked: false,
         rest: Vec::new(),
         help: false,
     };
@@ -216,6 +223,7 @@ fn words(argv: &[String]) -> Result<Words, String> {
             "--hub" => out.hub = Some(value()?),
             "--unit" => out.unit = Some(value()?),
             "--to" => out.to = Some(value()?),
+            "--fail-on-blocked" if allow_fail_on_blocked => out.fail_on_blocked = true,
             other if other.starts_with("--") => return Err(format!("不认识的参数: {other}")),
             other => out.rest.push(other.to_string()),
         }
@@ -259,14 +267,15 @@ pub fn unit_name(hub: Option<&String>, unit: Option<&String>) -> Result<String, 
     link(hub, unit).map(|link| link.unit)
 }
 
-const ACK_USAGE: &str = "用法: octoscode olp remote ack <N> <done|wontdo|blocked> <说明…>";
+const ACK_USAGE: &str =
+    "用法: octoscode olp remote ack <N> <done|wontdo|blocked> <说明…> [--fail-on-blocked]";
 const PROGRESS_USAGE: &str = "用法: octoscode olp remote progress <N> claimed | review <轮次> | rework <轮次> [说明…]\n      (另有 undelivered:值守进程报告窗格没有接住卡,一般不用手工发)";
 const MIRROR_USAGE: &str = "用法: octoscode olp remote mirror [--to <Markdown 文件>]";
 
 /// `olp remote ack` on the event-log channel.
 pub fn ack(argv: &[String]) -> i32 {
     let prog = "olp remote ack";
-    let w = match words(argv) {
+    let w = match words_with(argv, true) {
         Ok(w) if w.help => {
             println!("{ACK_USAGE}");
             return 0;
@@ -297,12 +306,18 @@ pub fn ack(argv: &[String]) -> i32 {
     let digest = Sha256::digest(format!("{n}\n{result}\n{}", text.trim()).as_bytes());
     let tag: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     let key = format!("{}:ack:{n}:{tag}", link.unit);
-    deliver(
+    let code = deliver(
         prog,
         &link,
         &["ack".into(), n.clone(), result.clone(), key],
         &text,
-    )
+    );
+    let fail_on_blocked = w.fail_on_blocked || super::card::fail_on_blocked_env();
+    if code == 0 && result == "blocked" && fail_on_blocked {
+        eprintln!("{prog}: 已记录 blocked 回执(退出码 4)");
+        return 4;
+    }
+    code
 }
 
 /// `olp remote progress`: a progress node of one of this unit's cards.

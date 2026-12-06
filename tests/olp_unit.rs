@@ -1537,3 +1537,147 @@ fn unit_heartbeat_inspects_agy_launch_permission() {
     assert_eq!(beat(&["agy", "--sandbox=false"]), "unknown");
     assert_eq!(beat(&["agy", "--mode=auto"]), "unknown");
 }
+
+/// Scenario: `olp unit panes` 只读巡检本机 herdr 内环窗格(汇总、权限、attention 标记与错误退出码)
+#[test]
+fn unit_panes_inspects_hygiene_read_only() {
+    let hub = Hub::new();
+    let log_file = hub.dir.path().join("herdr-calls.log");
+    let logging_herdr = hub.dir.path().join("herdr-logging");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{log}'\nexec '{real}' \"$@\"\n",
+        log = log_file.display(),
+        real = hub.dir.path().join("herdr").display(),
+    );
+    std::fs::write(&logging_herdr, script).unwrap();
+    std::fs::set_permissions(&logging_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_panes = |args: &[&str]| -> Output {
+        hub.cmd()
+            .env("OLP_HERDR", &logging_herdr)
+            .arg("panes")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Zero panes: exits 0 in both text and JSON modes.
+    let out = run_panes(&[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let txt = stdout(&out);
+    assert!(
+        txt.contains("total=0") && txt.contains("没有内环窗格"),
+        "{txt}"
+    );
+    let out = run_panes(&["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let empty_doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        empty_doc,
+        serde_json::json!({
+            "summary": {"total": 0, "working": 0, "idle": 0, "done": 0, "blocked": 0, "other": 0},
+            "panes": [],
+        })
+    );
+
+    // 2. Multiple panes spanning working/idle/done/blocked/other and full/sandboxed/unknown.
+    hub.set_agents(
+        &[
+            ("a1", "claude", "working", "w1:p1"),
+            ("a2", "codex", "idle", "w1:p2"),
+            ("a3", "agy", "done", "w1:p3"),
+            ("a4", "claude", "blocked", "w1:p4"),
+            ("a5", "octoscode", "starting", "w1:p5"),
+        ],
+        &[
+            ("w1:p1", &["claude", "--dangerously-skip-permissions"]),
+            ("w1:p2", &["codex", "--sandbox=workspace-write"]),
+            ("w1:p3", &["agy", "--dangerously-skip-permissions"]),
+            ("w1:p4", &["claude"]),
+        ],
+    );
+
+    let out = run_panes(&["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        doc["summary"],
+        serde_json::json!({"total": 5, "working": 1, "idle": 1, "done": 1, "blocked": 1, "other": 1})
+    );
+    assert_eq!(
+        doc["panes"],
+        serde_json::json!([
+            {"pane": "w1:p1", "kind": "claude", "status": "working", "permission": "full", "attention": false},
+            {"pane": "w1:p2", "kind": "codex", "status": "idle", "permission": "sandboxed", "attention": true},
+            {"pane": "w1:p3", "kind": "agy", "status": "done", "permission": "full", "attention": true},
+            {"pane": "w1:p4", "kind": "claude", "status": "blocked", "permission": "unknown", "attention": true},
+            {"pane": "w1:p5", "kind": "octoscode", "status": "starting", "permission": "unknown", "attention": false},
+        ])
+    );
+
+    // Text mode includes summary counts and every pane row.
+    let out = run_panes(&[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let txt = stdout(&out);
+    assert!(
+        txt.contains("total=5")
+            && txt.contains("working=1")
+            && txt.contains("idle=1")
+            && txt.contains("done=1")
+            && txt.contains("blocked=1")
+            && txt.contains("other=1"),
+        "{txt}"
+    );
+    assert!(txt.contains("w1:p1\tclaude\tworking\tfull\t-"), "{txt}");
+    assert!(
+        txt.contains("w1:p2\tcodex\tidle\tsandboxed\tattention"),
+        "{txt}"
+    );
+    assert!(txt.contains("w1:p3\tagy\tdone\tfull\tattention"), "{txt}");
+    assert!(
+        txt.contains("w1:p4\tclaude\tblocked\tunknown\tattention"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("w1:p5\toctoscode\tstarting\tunknown\t-"),
+        "{txt}"
+    );
+
+    // Strictly read-only: herdr was only queried via `agent list` and `pane process-info`.
+    let calls = std::fs::read_to_string(&log_file).unwrap();
+    assert!(!calls.trim().is_empty());
+    for line in calls.lines() {
+        assert!(
+            line == "agent list" || line.starts_with("pane process-info --pane "),
+            "unexpected non-read-only herdr invocation: {line}"
+        );
+    }
+
+    // 3. Bad args exit 2.
+    assert_eq!(run_panes(&["--bogus"]).status.code(), Some(2));
+    assert_eq!(run_panes(&["extra-arg"]).status.code(), Some(2));
+
+    // 4. Failing `herdr agent list` exits 1.
+    let broken = hub.dir.path().join("herdr-broken");
+    std::fs::write(
+        &broken,
+        "#!/bin/sh\necho 'daemon unreachable' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for extra in [&[][..], &["--json"][..]] {
+        let out = hub
+            .cmd()
+            .env("OLP_HERDR", &broken)
+            .arg("panes")
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("读不到 herdr"),
+            "{extra:?}: {}",
+            stderr(&out)
+        );
+    }
+}

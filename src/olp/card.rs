@@ -5,8 +5,9 @@
 //! refused there and then.
 //!
 //! Exit codes: 0 written (or already there, same key); 1 refused by a rule;
-//! 2 usage; 4 the log could not be read or written; 6 the outer-duty lease
-//! is no longer valid (the outer loop's writes only).
+//! 2 usage; 4 the log could not be read or written (or `ack` recorded
+//! `blocked` with `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1`); 6 the
+//! outer-duty lease is no longer valid (the outer loop's writes only).
 
 use std::io::Read;
 
@@ -25,6 +26,7 @@ struct Args {
     until: Option<String>,
     pane: Option<String>,
     json: bool,
+    fail_on_blocked: bool,
     rest: Vec<String>,
 }
 
@@ -34,7 +36,7 @@ fn usage(action: &str) -> &'static str {
             "用法: octoscode olp card open --log <目录> --title <标题> [--unit U [--pane 窗格]] [--impl A] [--review A,B] [--key K] [--by 署名] [--json]  (正文从 stdin)"
         }
         "ack" => {
-            "用法: octoscode olp card ack --log <目录> <N> <done|wontdo|blocked> <说明…> [--by 署名] [--key K]"
+            "用法: octoscode olp card ack --log <目录> <N> <done|wontdo|blocked> <说明…> [--by 署名] [--key K] [--fail-on-blocked]"
         }
         "snooze" => {
             "用法: octoscode olp card snooze --log <目录> <N> --until YYYY-MM-DD <等什么…> [--by 署名]"
@@ -58,6 +60,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         until: None,
         pane: None,
         json: false,
+        fail_on_blocked: false,
         rest: Vec::new(),
     };
     let mut words = argv.iter();
@@ -71,6 +74,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         match word.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => args.json = true,
+            "--fail-on-blocked" => args.fail_on_blocked = true,
             "--log" => args.log = value()?,
             "--by" => args.by = Some(value()?),
             "--key" => args.key = Some(value()?),
@@ -120,6 +124,11 @@ fn single_line(s: &str) -> bool {
 /// True if `s` contains ASCII or fullwidth Chinese parentheses.
 pub(super) fn has_parens(s: &str) -> bool {
     s.contains(['(', ')', '（', '）'])
+}
+
+/// True when `OLP_FAIL_ON_BLOCKED=1` is set in the environment.
+pub(super) fn fail_on_blocked_env() -> bool {
+    std::env::var("OLP_FAIL_ON_BLOCKED").ok().as_deref() == Some("1")
 }
 
 /// A signature goes inside `外环(…)` / `内环(…)`: one line, no brackets.
@@ -186,6 +195,9 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
         2
     };
     let log = Log::at(&args.log);
+    if args.fail_on_blocked && action != "ack" {
+        return fail("--fail-on-blocked 只适用于 ack");
+    }
     if action == "open" {
         return open(&prog, &log, args);
     }
@@ -248,6 +260,9 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
             return code;
         }
     }
+    let is_blocked_ack =
+        action == "ack" && data.get("result").and_then(|v| v.as_str()) == Some("blocked");
+    let fail_on_blocked = args.fail_on_blocked || fail_on_blocked_env();
     let draft = Draft {
         kind: kind.to_string(),
         card: Some(n),
@@ -284,13 +299,18 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
         }),
     );
     match written {
-        Ok(events) if events.is_empty() => {
-            println!("#{n}:同一个键已经写过,没有重复写入");
-            0
-        }
-        Ok(_) => {
-            println!("#{n}:已记录 {kind}");
-            0
+        Ok(events) => {
+            if events.is_empty() {
+                println!("#{n}:同一个键已经写过,没有重复写入");
+            } else {
+                println!("#{n}:已记录 {kind}");
+            }
+            if is_blocked_ack && fail_on_blocked {
+                eprintln!("{prog}: 已记录 blocked 回执(退出码 4)");
+                4
+            } else {
+                0
+            }
         }
         Err(code) => code,
     }

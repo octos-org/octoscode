@@ -59,6 +59,10 @@
 (`progress`)、单条或批量报用量(`usage` / `usage-batch`),只能读到自己的卡的事件(`events`)。单元上的命令(`specs/task-olp-unit-client.spec.md`):
 `unit.conf` 里写了 `store = log` 时,`remote ack`、`remote mirror` 走这条通道,另有
 `remote progress <N> claimed | review <轮次> | rework <轮次>`;没写时一切照旧。
+`card ack` 与(事件日志通道下的)`remote ack` 支持可选的 `--fail-on-blocked`(或环境变量
+`OLP_FAIL_ON_BLOCKED=1`):默认行为不变(成功写完退出 0);启用后仅当回执结果为 `blocked` 且已成功
+写入时,在 stderr 提示 `已记录 blocked 回执(退出码 4)` 并返回退出码 4(`done`/`wontdo` 仍为 0,
+其余失败退出码不变)。
 办卡的一方还可以用 `remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>] [--key <键>]`
 自报这张卡的用量(`specs/task-olp-log-usage.spec.md`):知道才报,不要估;同一张卡可报多次,指标相加;带 `--key` 时相同数值在不同键下分别记录、同键重发幂等。
 回执的键在一轮之内去重:外环打回之后,同样的结果、同样的说明是新的一次回执,不当成重发。
@@ -172,9 +176,13 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 | `olp unit register\|set-state\|status\|check\|where …` | Rust(`src/olp/unit.rs`),原 `olp-unit.py` 同名子命令 | hub |
 | `olp unit receive [--unit U]` | Rust,原 `olp-unit.py receive` | hub(ssh 强制命令) |
 | `olp unit heartbeat --unit U [--require …] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
+| `olp unit panes [--json] [--strict-codex]` | Rust(`src/olp/unit.rs`):只读列出本机 herdr 内环窗格(状态、权限、是否需关注) | 单元 |
 | `olp unit host --pane <窗格> \| --label <标签> … -- <主持的启动命令>` | Rust(`src/olp/unithost.rs`,新增):主持的窗格里没有程序时重新启动它并送接班提示 | 单元 |
 
 登记文件与心跳文件的格式不变,hub 换二进制不用重新登记。`OCTOSCODE_OLP_LEGACY=1` 改跑原脚本。
+`olp unit panes [--json]` 严格只读(绝不杀死或改动窗格):按 `herdr agent list` 与启动权限检查
+汇总本机内环窗格数量(`total`/`working`/`idle`/`done`/`blocked`/`other`)与逐窗格的
+`pane`/`kind`/`status`/`permission`/`attention`(`idle`/`done`/`blocked` 标为需关注);0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
 心跳的 `full` 权限检查同时支持 Pi 执行器(从 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json`
 读取启动记录,配合 `PI_OK_EXT` / `PI_OK_PKG` 白名单 fail-closed 校验)、Antigravity(`agy` / `antigravity` / `antigravity-cli`
 的 `--dangerously-skip-permissions`、`--sandbox` 与 `--mode plan` 校验)与 Codex 严格模式

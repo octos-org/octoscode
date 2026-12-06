@@ -18,7 +18,7 @@ estimate: 1d
 
 - 工具:`octoscode olp unit`(Rust,`src/olp/unit.rs`,2026-11-23 起;此前是 `scripts/olp-unit.py`,
   文件格式、输出、退出码不变,`OCTOSCODE_OLP_LEGACY=1` 改跑原脚本),子命令
-  `register`、`set-state`、`receive`、`status`、`check`(hub)与 `heartbeat`(单元)。
+  `register`、`set-state`、`receive`、`status`、`check`(hub)与 `heartbeat`、`panes`(单元)。
 - 登记文件 `${OLP_UNITS_DIR:-~/.octos/outer/units}/registry.tsv`,每行七列:单元号、主机
   名、网卡地址、主机密钥指纹、序列号、enabled、备注。写入在 `registry.tsv.lock` 的 flock
   下、经临时文件原子替换。
@@ -68,7 +68,12 @@ estimate: 1d
   时钟算。
 - 派卡前检查:`check <U>` 仅在 `healthy` 时退出 0;否则退出 1 并在 stderr 给出原因。它是
   一个独立命令,不嵌进写板脚本——是否派卡仍由大外环决定。
-- 退出码:0 成功;1 `check` 未通过;2 用法或输入错误;3 心跳被拒收。
+- 窗格巡检:`panes [--json] [--strict-codex]`(单元侧)严格只读,绝不杀死或修改任何窗格。通过
+  `herdr agent list` 与 `agent_permissions` 列出每个内环窗格的 `pane`、`kind`、`status`、
+  `permission`(`full` / `sandboxed` / `unknown`)与 `attention`(`status` 为 `idle`、`done` 或
+  `blocked` 时为 `true`),并汇总 `total`、`working`、`idle`、`done`、`blocked`、`other` 计数
+  (文本模式输出汇总与制表符分列表,`--json` 输出 `{"summary": {...}, "panes": [...]}`)。0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
+- 退出码:0 成功;1 `check` 未通过或 `panes` 读不到 herdr;2 用法或输入错误;3 心跳被拒收。
 - 不自动改派卡、不自动接管主审权锁、不恢复会话(写入文档)。
 
 ## Boundaries
@@ -179,3 +184,10 @@ Scenario: Antigravity (`agy`) 内环按启动参数判定完全访问、沙箱�
   Given 替身 herdr 报告 `agy` 内环(前景进程名 `agy`、`antigravity`、`antigravity-cli`)与不同启动参数组合
   When 分别以 `--dangerously-skip-permissions`、与 `--sandbox`/`--mode plan` 冲突组合、仅 `--sandbox`/`--mode plan` 以及仅 `--sandbox=false`/`--mode auto` 运行心跳
   Then 依次判为 `full`、`unknown`、`sandboxed` 与 `unknown`
+
+### Rule: panes — 只读窗格巡检
+Scenario: `olp unit panes` 只读巡检本机 herdr 内环窗格(汇总、权限、attention 标记与错误退出码)
+  Test: unit_panes_inspects_hygiene_read_only
+  Given 替身 herdr 先报告 0 个窗格,再报告含 working/idle/done/blocked/other 与不同启动参数的 5 个窗格,最后模拟 `herdr agent list` 失败
+  When 分别以文本与 `--json` 模式执行 `olp unit panes`,并传入非法参数
+  Then 0 窗格与 5 窗格均退出 0,汇总计数与逐窗格 `pane`/`kind`/`status`/`permission`/`attention` 准确,且只调用只读查询(`agent list` 与 `pane process-info`);非法参数退出 2,`herdr agent list` 失败退出 1

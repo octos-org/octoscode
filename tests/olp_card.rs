@@ -437,3 +437,83 @@ fn the_rendered_board_reads_the_same_as_the_log() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// Scenario: `card ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,blocked 写完后返回退出码 4
+#[test]
+fn card_ack_fail_on_blocked_exits_four_after_recording() {
+    let sb = Sandbox::new();
+    let n = sb.open("阻塞退出码测试", &["--unit", "m07"]);
+    assert_eq!(n, 1);
+
+    // Default behavior: blocked ACK succeeds with exit 0.
+    let out = sb.card("ack", &["1", "blocked", "默认阻塞", "--by", "m07"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // --fail-on-blocked with blocked: records event and exits 4 with notice on stderr.
+    let before = sb.events().len();
+    let out = sb.card(
+        "ack",
+        &["1", "blocked", "缺凭证", "--by", "m07", "--fail-on-blocked"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("已记录 blocked 回执(退出码 4)"),
+        "{}",
+        stderr(&out)
+    );
+    let events = sb.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events.last().unwrap()["kind"], "ack");
+    assert_eq!(events.last().unwrap()["data"]["result"], "blocked");
+    assert_eq!(events.last().unwrap()["data"]["text"], "缺凭证");
+
+    // OLP_FAIL_ON_BLOCKED=1 env var has the same effect.
+    let before = sb.events().len();
+    let out = sb
+        .command(
+            "card",
+            "ack",
+            &["1", "blocked", "环境变量阻塞", "--by", "m07"],
+        )
+        .env("OLP_FAIL_ON_BLOCKED", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("已记录 blocked 回执(退出码 4)"),
+        "{}",
+        stderr(&out)
+    );
+    let events = sb.events();
+    assert_eq!(events.len(), before + 1);
+    assert_eq!(events.last().unwrap()["data"]["result"], "blocked");
+    assert_eq!(events.last().unwrap()["data"]["text"], "环境变量阻塞");
+
+    // done and wontdo still exit 0 even when both flag and env are set.
+    for (res, msg) in [("done", "完成了"), ("wontdo", "不做")] {
+        let out = sb
+            .command(
+                "card",
+                "ack",
+                &["1", res, msg, "--by", "m07", "--fail-on-blocked"],
+            )
+            .env("OLP_FAIL_ON_BLOCKED", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{res}: {}", stderr(&out));
+        assert!(
+            !stderr(&out).contains("退出码 4"),
+            "non-blocked must not emit blocked exit-4 notice: {}",
+            stderr(&out)
+        );
+    }
+
+    // Rule refusal (non-existent card) still returns exit 1, not 4.
+    let out = sb.card("ack", &["99", "blocked", "不存在", "--fail-on-blocked"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // --fail-on-blocked on a non-ack action is a usage error (exit 2).
+    let out = sb.card("accept", &["1", "通过", "--fail-on-blocked"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}

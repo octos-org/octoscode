@@ -3,7 +3,8 @@
 //!
 //! On the hub: `register`, `set-state`, `receive`, `status`, `check`,
 //! `where`. On a unit: `heartbeat`, which inspects the machine and prints
-//! one JSON line for the caller to send (`… heartbeat | ssh hub … receive`).
+//! one JSON line for the caller to send (`… heartbeat | ssh hub … receive`),
+//! and `panes`, a strictly read-only hygiene listing of local herdr panes.
 //!
 //! Files (hub), under `${OLP_UNITS_DIR:-~/.octos/outer/units}`:
 //! `registry.tsv` (unit, hostname, mac, hostkey, serial, enabled, note) and
@@ -11,9 +12,9 @@
 //! Both formats are the ones `scripts/olp-unit.py` wrote, so a hub can
 //! switch binaries without re-registering.
 //!
-//! Exit codes: 0 done; 1 `check` did not pass; 2 usage or input; 3 the
-//! heartbeat was refused (unit not registered, or not the unit this
-//! connection is allowed to speak for).
+//! Exit codes: 0 done; 1 `check` did not pass or `panes` could not query
+//! herdr; 2 usage or input; 3 the heartbeat was refused (unit not registered,
+//! or not the unit this connection is allowed to speak for).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -49,7 +50,8 @@ const USAGE: &str = "用法: octoscode olp unit <动作>
         几台可派、在手几张上级卡和本地卡;给了 --duty-project 时再报主审权锁有没有人持有(主持在不在)。
         上级据此派卡:没有可派的本地单元、或主持不在时不派。
     host --pane <窗格> | --label <标签> … -- <主持的启动命令>   主持的保活,另见它的 --help
-退出码:0 成功;1 check 未通过;2 用法或输入错误;3 心跳被拒绝";
+    panes [--json] [--strict-codex]       只读列出本机 herdr 内环窗格(状态、权限、是否需关注;不杀不改任何窗格)
+退出码:0 成功;1 check 未通过或 panes 读不到 herdr;2 用法或输入错误;3 心跳被拒绝";
 
 struct Fail(i32, String);
 
@@ -1744,6 +1746,132 @@ fn check(argv: &[String]) -> Result<i32, Fail> {
     Ok(1)
 }
 
+struct PaneRow {
+    pane: String,
+    kind: String,
+    status: String,
+    permission: &'static str,
+    attention: bool,
+}
+
+struct PaneSummary {
+    total: usize,
+    working: usize,
+    idle: usize,
+    done: usize,
+    blocked: usize,
+    other: usize,
+}
+
+fn summarize_panes(
+    agents: &[Agent],
+    perms: &[(String, String, Option<bool>)],
+) -> (PaneSummary, Vec<PaneRow>) {
+    let perm_map: BTreeMap<(&str, &str), Option<bool>> = perms
+        .iter()
+        .map(|(kind, pane, full)| ((kind.as_str(), pane.as_str()), *full))
+        .collect();
+    let mut summary = PaneSummary {
+        total: agents.len(),
+        working: 0,
+        idle: 0,
+        done: 0,
+        blocked: 0,
+        other: 0,
+    };
+    let mut rows = Vec::with_capacity(agents.len());
+    for a in agents {
+        match a.status.as_str() {
+            "working" => summary.working += 1,
+            "idle" => summary.idle += 1,
+            "done" => summary.done += 1,
+            "blocked" => summary.blocked += 1,
+            _ => summary.other += 1,
+        }
+        let permission = match perm_map
+            .get(&(a.kind.as_str(), a.pane.as_str()))
+            .copied()
+            .flatten()
+        {
+            Some(true) => "full",
+            Some(false) => "sandboxed",
+            None => "unknown",
+        };
+        let attention = matches!(a.status.as_str(), "idle" | "done" | "blocked");
+        rows.push(PaneRow {
+            pane: a.pane.clone(),
+            kind: a.kind.clone(),
+            status: a.status.clone(),
+            permission,
+            attention,
+        });
+    }
+    (summary, rows)
+}
+
+/// Strictly read-only hygiene listing of local herdr agent panes.
+fn panes(argv: &[String]) -> Result<i32, Fail> {
+    let args = parse(argv, &[], &["--json", "--strict-codex"])?;
+    if !args.rest.is_empty() {
+        return usage_err(format!("多余的参数: {}", args.rest.join(" ")));
+    }
+    let strict_codex = args.flags.iter().any(|f| f == "--strict-codex")
+        || env("OLP_STRICT_CODEX").as_deref() == Some("1");
+    let agents = inner_agents().map_err(|why| Fail(1, format!("读不到 herdr 里的内环:{why}")))?;
+    let perms = agent_permissions(&agents, strict_codex);
+    let (summary, rows) = summarize_panes(&agents, &perms);
+    if args.flags.iter().any(|f| f == "--json") {
+        let panes_json: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "pane": r.pane,
+                    "kind": r.kind,
+                    "status": r.status,
+                    "permission": r.permission,
+                    "attention": r.attention,
+                })
+            })
+            .collect();
+        let doc = json!({
+            "summary": {
+                "total": summary.total,
+                "working": summary.working,
+                "idle": summary.idle,
+                "done": summary.done,
+                "blocked": summary.blocked,
+                "other": summary.other,
+            },
+            "panes": panes_json,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
+        );
+        return Ok(0);
+    }
+    println!(
+        "窗格汇总: total={} working={} idle={} done={} blocked={} other={}",
+        summary.total, summary.working, summary.idle, summary.done, summary.blocked, summary.other
+    );
+    if rows.is_empty() {
+        println!("herdr 里没有内环窗格");
+        return Ok(0);
+    }
+    println!("PANE\tKIND\tSTATUS\tPERMISSION\tATTENTION");
+    for row in &rows {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            if row.pane.is_empty() { "-" } else { &row.pane },
+            row.kind,
+            row.status,
+            row.permission,
+            if row.attention { "attention" } else { "-" },
+        );
+    }
+    Ok(0)
+}
+
 /// `argv` is what follows `olp unit`.
 pub fn run(argv: &[String]) -> i32 {
     let (action, rest) = match argv.split_first() {
@@ -1769,6 +1897,7 @@ pub fn run(argv: &[String]) -> i32 {
         "register" => register(rest),
         "set-state" => set_state(rest),
         "heartbeat" => heartbeat(rest),
+        "panes" => panes(rest),
         "receive" => receive(rest),
         "status" => status(rest),
         "check" => check(rest),
@@ -2068,5 +2197,61 @@ mod tests {
             std::os::unix::fs::symlink(&p, &link).unwrap();
             assert_eq!(pi_launch_permission(&link, 4242, mtime, &[], &[]), None);
         }
+    }
+
+    #[test]
+    fn summarize_panes_counts_statuses_and_maps_permissions_and_attention() {
+        let agents = vec![
+            Agent {
+                kind: "claude".into(),
+                status: "working".into(),
+                pane: "w1:p1".into(),
+            },
+            Agent {
+                kind: "codex".into(),
+                status: "idle".into(),
+                pane: "w1:p2".into(),
+            },
+            Agent {
+                kind: "agy".into(),
+                status: "done".into(),
+                pane: "w1:p3".into(),
+            },
+            Agent {
+                kind: "pi".into(),
+                status: "blocked".into(),
+                pane: "w1:p4".into(),
+            },
+            Agent {
+                kind: "octoscode".into(),
+                status: "starting".into(),
+                pane: "w1:p5".into(),
+            },
+        ];
+        let perms = vec![
+            ("claude".into(), "w1:p1".into(), Some(true)),
+            ("codex".into(), "w1:p2".into(), Some(false)),
+            ("agy".into(), "w1:p3".into(), Some(true)),
+            ("pi".into(), "w1:p4".into(), None),
+        ];
+        let (summary, rows) = summarize_panes(&agents, &perms);
+        assert_eq!(summary.total, 5);
+        assert_eq!(summary.working, 1);
+        assert_eq!(summary.idle, 1);
+        assert_eq!(summary.done, 1);
+        assert_eq!(summary.blocked, 1);
+        assert_eq!(summary.other, 1);
+
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].permission, "full");
+        assert!(!rows[0].attention);
+        assert_eq!(rows[1].permission, "sandboxed");
+        assert!(rows[1].attention);
+        assert_eq!(rows[2].permission, "full");
+        assert!(rows[2].attention);
+        assert_eq!(rows[3].permission, "unknown");
+        assert!(rows[3].attention);
+        assert_eq!(rows[4].permission, "unknown");
+        assert!(!rows[4].attention);
     }
 }
