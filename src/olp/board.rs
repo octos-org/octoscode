@@ -174,14 +174,21 @@ pub struct Scan {
     pub warnings: Vec<String>,
 }
 
-/// `### <N>[.．] <title>`.
-fn heading(line: &str) -> Option<(u64, &str)> {
+/// `### <N>. <title>` (also `．` or whitespace after `<N>`, as long as a
+/// dot is not followed by another ASCII digit like `### 411.2`; timestamps
+/// and other non-delimiter prefixes like `### 06:14Z …` are rejected).
+pub fn heading(line: &str) -> Option<(u64, &str)> {
     let (n, rest) = number(line.strip_prefix("### ")?)?;
-    let rest = rest
-        .strip_prefix('.')
-        .or_else(|| rest.strip_prefix('．'))
-        .unwrap_or(rest);
-    Some((n, rest.trim()))
+    if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('．')) {
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some((n, after.trim()));
+    }
+    if rest.starts_with(char::is_whitespace) {
+        return Some((n, rest.trim()));
+    }
+    None
 }
 
 /// Whether a line (already through [`strip_quote`]) is one of the signed
@@ -508,5 +515,45 @@ mod tests {
         assert_eq!(scan.entries[&4].acks, [(4, Ack::Done)]);
         assert_eq!(scan.entries[&7].acks, [(5, Ack::Blocked)]);
         assert_eq!(scan.events[&9][0].kind, EventKind::Dangling);
+    }
+
+    #[test]
+    fn heading_rejects_timestamps_and_dotted_subnumbers_while_keeping_card_headings() {
+        assert_eq!(heading("### 1. 标题"), Some((1, "标题")));
+        assert_eq!(heading("### 1.标题"), Some((1, "标题")));
+        assert_eq!(heading("### 1．全角点"), Some((1, "全角点")));
+        assert_eq!(heading("### 1 task one"), Some((1, "task one")));
+        assert_eq!(heading("### 411. 主卡"), Some((411, "主卡")));
+
+        for not_a_card in [
+            "### 06:14Z 例行巡检",
+            "### 411.2 子节说明",
+            "### 411．2 全角子节",
+            "### 2026-12-07 日志",
+            "### 411.2.3 三级子节",
+            "### 42",
+        ] {
+            assert_eq!(heading(not_a_card), None, "must reject {not_a_card:?}");
+        }
+
+        let text = "\
+### 6. 真正的六号卡
+unit: m07
+
+### 06:14Z 巡检记录
+普通说明
+
+### 411. 主卡
+unit: m08
+
+### 411.2 子节
+子节说明
+";
+        let scanned = scan(text);
+        assert_eq!(
+            scanned.entries.keys().copied().collect::<Vec<_>>(),
+            [6, 411]
+        );
+        assert!(scanned.warnings.is_empty(), "{:?}", scanned.warnings);
     }
 }

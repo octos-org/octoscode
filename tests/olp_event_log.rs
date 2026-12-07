@@ -290,3 +290,45 @@ fn the_frozen_campaign_board_survives_the_import() {
     assert_eq!(from_log, sb.report(&sb.board(), &["--all"]));
     assert!(from_log["items"].as_array().unwrap().len() >= 20);
 }
+
+/// Scenario: 导入不把时间戳或小数子标题当成卡条目
+#[test]
+fn import_ignores_timestamp_and_dotted_subheadings() {
+    let text = "\
+# 黑板
+
+### 6. 真卡六
+unit: m07
+正文六
+
+### 06:14Z 巡检记录
+时间戳子标题
+
+### 411. 真卡四一一
+unit: m08
+正文四一一
+
+### 411.2 子节标题
+小数子标题
+";
+    let sb = Sandbox::new(text);
+    let out = sb.import();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).is_empty(),
+        "unexpected warnings: {}",
+        stderr(&out)
+    );
+
+    let imported = events(&sb.log());
+    let cards: Vec<u64> = imported
+        .iter()
+        .filter(|e| e["kind"] == "dispatched")
+        .filter_map(|e| e["card"].as_u64())
+        .collect();
+    assert_eq!(cards, [6, 411], "{imported:?}");
+    assert_eq!(
+        sb.report(&sb.log(), &["--all"]),
+        sb.report(&sb.board(), &["--all"])
+    );
+}

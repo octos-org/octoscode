@@ -82,19 +82,15 @@ fn key_hit(board: &[u8], key: &str) -> Option<Option<u64>> {
     None
 }
 
-/// The largest `### <number>` heading on the board.
+/// The largest `### <number>` card heading on the board.
 fn max_heading(board: &[u8]) -> u64 {
     board
         .split(|b| *b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"### "))
-        .filter_map(|rest| {
-            let digits: Vec<u8> = rest
-                .iter()
-                .copied()
-                .take_while(u8::is_ascii_digit)
-                .collect();
-            String::from_utf8(digits).ok()?.parse::<u64>().ok()
+        .filter_map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            std::str::from_utf8(line).ok()
         })
+        .filter_map(|line| super::board::heading(line).map(|(n, _)| n))
         .max()
         .unwrap_or(0)
 }

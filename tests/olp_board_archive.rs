@@ -703,3 +703,59 @@ fn board_archive_rejects_bad_usage() {
     assert!(!dir.path().join("OUTER_LOOP_REVIEW.md.lock").exists());
     assert!(!dir.path().join("OUTER_LOOP_REVIEW.archive.md").exists());
 }
+
+/// Scenario: 时间戳和小数子标题不被误判为卡条目
+#[test]
+fn board_archive_ignores_timestamp_and_dotted_subheadings() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let text = "\
+# 黑板
+
+### 6. 已采认的卡
+unit: m07
+这是第六张卡的正文
+> 外环(hub)·采认(#6): 通过
+
+### 06:14Z 巡检日志
+ACK(done): 不是卡条目
+
+### 411. 主卡
+unit: m08
+主卡仍在办
+
+### 411.2 补充说明
+ACK(done): 子节也不是卡条目
+";
+    std::fs::write(&board, text).unwrap();
+    // --keep 1 keeps only the single most recent real card (#411), so #6 is archived
+    // while `### 06:14Z …` and `### 411.2 …` are never treated as cards.
+    let out = archive(&board, &["--keep", "1"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let after = read(&board);
+    assert!(
+        after.contains("### 6. 已采认的卡\nunit: m07\n> 外环(hub)·采认(#6): 通过\n<!-- olp-archived: board.archive.md -->"),
+        "{after}"
+    );
+    assert!(!after.contains("这是第六张卡的正文"), "{after}");
+    assert!(
+        after.contains("### 06:14Z 巡检日志\nACK(done): 不是卡条目\n"),
+        "{after}"
+    );
+    assert!(
+        after.contains("### 411. 主卡\nunit: m08\n主卡仍在办\n"),
+        "{after}"
+    );
+    assert!(
+        after.contains("### 411.2 补充说明\nACK(done): 子节也不是卡条目\n"),
+        "{after}"
+    );
+    let archived = read(&dir.path().join("board.archive.md"));
+    assert!(
+        archived.contains("<!-- olp-archived-entry: 6 "),
+        "{archived}"
+    );
+    assert!(!archived.contains("06:14Z"), "{archived}");
+    assert!(!archived.contains("411.2"), "{archived}");
+}

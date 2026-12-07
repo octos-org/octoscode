@@ -333,10 +333,7 @@ fn card_on_board(text: &str, number: u64) -> Card {
     let mut current: Option<u64> = None;
     for (_, line) in super::board::markdown_lines(super::board::lines(text)) {
         if line.starts_with("### ") || line.starts_with("## ") {
-            current = line.strip_prefix("### ").and_then(|rest| {
-                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                digits.parse().ok()
-            });
+            current = super::board::heading(line).map(|(n, _)| n);
             found |= current == Some(number);
             continue;
         }
