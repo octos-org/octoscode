@@ -1,14 +1,756 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OctoLoop Panoramic Dashboard</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OctoLoop Panoramic Dashboard</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --panel: #111827;
+  --card: #162032;
+  --card-hover: #1c2940;
+  --border: #233148;
+  --text: #e6edf7;
+  --muted: #8fa1ba;
+  --green: #10b981;
+  --green-bg: rgba(16, 185, 129, 0.14);
+  --amber: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.15);
+  --red: #f43f5e;
+  --red-bg: rgba(244, 63, 94, 0.16);
+  --blue: #38bdf8;
+  --blue-bg: rgba(56, 189, 248, 0.14);
+  --violet: #a78bfa;
+  --violet-bg: rgba(167, 139, 250, 0.15);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; line-height: 1.45; }
+button, input { font: inherit; color: inherit; }
+
+/* Top Control Bar */
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  padding: 10px 16px; background: rgba(11, 15, 23, 0.94);
+  backdrop-filter: blur(8px); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 10px; margin-right: 4px; }
+.brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+.log-dir { font-family: var(--mono); font-size: 11px; color: var(--muted); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--panel); white-space: nowrap;
+}
+.pill.ok { color: var(--green); background: var(--green-bg); border-color: rgba(16,185,129,0.35); }
+.pill.warn { color: var(--amber); background: var(--amber-bg); border-color: rgba(245,158,11,0.35); }
+.pill.bad { color: var(--red); background: var(--red-bg); border-color: rgba(244,63,94,0.45); }
+.pill.info { color: var(--blue); background: var(--blue-bg); border-color: rgba(56,189,248,0.35); }
+.pill.violet { color: var(--violet); background: var(--violet-bg); border-color: rgba(167,139,250,0.35); }
+.pill.muted { color: var(--muted); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+.live-pulse .dot { animation: pulse 1.8s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+.kpis { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.topbar-right { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.meta-txt { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.btn {
+  padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text); cursor: pointer; font-size: 12px; font-weight: 500;
+}
+.btn:hover { background: var(--card-hover); border-color: #364b6d; }
+.btn.active { background: var(--blue-bg); color: var(--blue); border-color: rgba(56,189,248,0.45); }
+.banner { display: none; padding: 8px 16px; background: var(--red-bg); color: #fecdd3; border-bottom: 1px solid rgba(244,63,94,0.4); font-size: 12px; }
+.banner.show { display: block; }
+
+/* Main Grid */
+.layout { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px 28px; max-width: 1760px; margin: 0 auto; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.panel-hd {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 14px; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.015);
+}
+.panel-hd h2 { margin: 0; font-size: 13px; font-weight: 700; letter-spacing: 0.3px; text-transform: uppercase; color: #cbd5e1; }
+.panel-bd { padding: 12px 14px; }
+.split-bottom { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px; }
+
+/* Units & Cluster Topology */
+.group-label { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin: 2px 0 8px; letter-spacing: 0.5px; }
+.group-label + .unit-grid { margin-bottom: 12px; }
+.unit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 10px; }
+.unit-card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 11px;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.unit-card.cluster-card { border-color: rgba(167,139,250,0.4); }
+.unit-card.has-disallowed { border-color: rgba(244,63,94,0.65); }
+.unit-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.unit-name { font-family: var(--mono); font-weight: 700; font-size: 13px; }
+.unit-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 6px; border-radius: 5px; font-size: 11px; font-family: var(--mono);
+  background: rgba(255,255,255,0.04); border: 1px solid var(--border); color: #cbd5e1;
+}
+.tag.ok { color: var(--green); border-color: rgba(16,185,129,0.35); background: var(--green-bg); }
+.tag.warn { color: var(--amber); border-color: rgba(245,158,11,0.35); background: var(--amber-bg); }
+.tag.bad { color: var(--red); border-color: rgba(244,63,94,0.5); background: var(--red-bg); font-weight: 700; }
+.tag.info { color: var(--blue); border-color: rgba(56,189,248,0.35); background: var(--blue-bg); }
+.tag.violet { color: var(--violet); border-color: rgba(167,139,250,0.35); background: var(--violet-bg); }
+.tag.clickable { cursor: pointer; }
+.tag.clickable:hover { filter: brightness(1.18); }
+.reasons { margin: 0; padding-left: 16px; color: #fda4af; font-size: 11px; }
+.cluster-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; font-family: var(--mono); color: #ddd6fe; }
+
+/* Swimlanes */
+.lanes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.lane { background: rgba(11,15,23,0.55); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; min-height: 150px; }
+.lane-hd {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 700;
+}
+.lane-list { padding: 8px; display: flex; flex-direction: column; gap: 8px; max-height: 520px; overflow-y: auto; }
+.card-item {
+  background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 9px 10px;
+  cursor: pointer; transition: background 0.12s, border-color 0.12s;
+  display: flex; flex-direction: column; gap: 5px;
+}
+.card-item:hover { background: var(--card-hover); border-color: #3b537a; }
+.card-item.selected { border-color: var(--blue); box-shadow: 0 0 0 1px rgba(56,189,248,0.4); }
+.card-head { display: flex; align-items: baseline; gap: 6px; }
+.card-num { font-family: var(--mono); font-weight: 700; color: var(--blue); font-size: 12px; flex-shrink: 0; }
+.card-title { font-weight: 600; color: var(--text); word-break: break-word; }
+.card-reason { font-size: 11px; color: var(--muted); word-break: break-word; }
+
+/* Settled Collapsible Table */
+details.settled-box { margin-top: 12px; border: 1px solid var(--border); border-radius: 8px; background: rgba(11,15,23,0.45); }
+details.settled-box summary { padding: 8px 12px; cursor: pointer; font-weight: 600; color: #cbd5e1; user-select: none; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { padding: 6px 10px; text-align: left; border-top: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; background: rgba(255,255,255,0.02); }
+tbody tr.clickable-row { cursor: pointer; }
+tbody tr.clickable-row:hover { background: rgba(56,189,248,0.07); }
+td.wrap { white-space: normal; max-width: 320px; }
+.mono { font-family: var(--mono); }
+
+/* Live Event Tape */
+.tape-controls { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.search-in {
+  padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 12px; width: 170px;
+}
+.tape-list { max-height: 460px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.ev-row {
+  display: grid; grid-template-columns: 56px 76px 86px 56px minmax(0, 1fr); gap: 8px; align-items: baseline;
+  padding: 5px 8px; border-radius: 6px; background: rgba(22,32,50,0.65); border: 1px solid rgba(35,49,72,0.7);
+  font-size: 12px;
+}
+.ev-summary { color: #dbe7f5; word-break: break-word; }
+.ev-meta { color: var(--muted); font-size: 11px; margin-left: 6px; }
+
+/* Metrics Panel */
+.metric-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.mkpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; }
+.mkpi-label { font-size: 11px; color: var(--muted); }
+.mkpi-val { font-size: 18px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+.mkpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+.sub-h { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin: 12px 0 6px; }
+.empty { color: var(--muted); font-size: 12px; padding: 10px 4px; text-align: center; }
+
+/* Slide-Over Review Timeline Drawer */
+.drawer-backdrop {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 50;
+  opacity: 0; pointer-events: none; transition: opacity 0.16s;
+}
+.drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 96vw); z-index: 60;
+  background: var(--panel); border-left: 1px solid var(--border);
+  transform: translateX(100%); transition: transform 0.18s ease-out;
+  display: flex; flex-direction: column;
+}
+.drawer.open { transform: translateX(0); }
+.drawer-hd {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 14px 16px; border-bottom: 1px solid var(--border);
+}
+.drawer-bd { padding: 14px 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+.drawer-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.dm { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+.dm-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+.dm-v { font-family: var(--mono); font-size: 13px; font-weight: 700; }
+.timeline { display: flex; flex-direction: column; gap: 8px; border-left: 2px solid var(--border); padding-left: 12px; margin-left: 4px; }
+.tl-item { position: relative; background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px; }
+.tl-item::before {
+  content: ""; position: absolute; left: -17px; top: 11px; width: 8px; height: 8px;
+  border-radius: 50%; background: var(--blue); border: 2px solid var(--panel);
+}
+.tl-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.tl-sum { margin-top: 4px; font-size: 12px; color: var(--text); word-break: break-word; }
+
+@media (max-width: 1180px) {
+  .lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split-bottom { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .lanes { grid-template-columns: 1fr; }
+  .metric-kpis { grid-template-columns: 1fr; }
+  .ev-row { grid-template-columns: 48px 66px 74px 48px minmax(0, 1fr); font-size: 11px; }
+}
+</style>
 </head>
 <body>
-  <main>
+<header class="topbar">
+  <div class="brand">
     <h1>OctoLoop Panoramic Dashboard</h1>
-    <p>Read-only operational overview. Connect to <code>/api/snapshot</code> or <code>/api/stream</code>.</p>
-  </main>
+    <span id="log-dir" class="log-dir" title=""></span>
+  </div>
+  <span id="sse-badge" class="pill warn"><span class="dot"></span>CONNECTING</span>
+  <span id="duty-badge" class="pill muted" style="display:none"></span>
+  <div id="top-kpis" class="kpis"></div>
+  <div class="topbar-right">
+    <span id="head-seq" class="meta-txt">seq -</span>
+    <span id="gen-at" class="meta-txt">-</span>
+    <button id="refresh-btn" class="btn" type="button">Refresh</button>
+  </div>
+</header>
+<div id="err-banner" class="banner" role="alert"></div>
+
+<main class="layout">
+  <section class="panel">
+    <div class="panel-hd">
+      <h2>Cluster &amp; Units Topology</h2>
+      <span id="units-sub" class="meta-txt"></span>
+    </div>
+    <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hd">
+      <h2>Card &amp; Review Pipeline</h2>
+      <span id="cards-sub" class="meta-txt"></span>
+    </div>
+    <div class="panel-bd">
+      <div id="swimlanes" class="lanes"></div>
+      <details id="settled-details" class="settled-box">
+        <summary id="settled-summary">已了结 (Settled) (0)</summary>
+        <div id="settled-body" class="table-wrap"></div>
+      </details>
+    </div>
+  </section>
+
+  <div class="split-bottom">
+    <section class="panel">
+      <div class="panel-hd">
+        <h2>Live Event Tape</h2>
+        <div class="tape-controls">
+          <div id="ev-filters" class="tape-controls"></div>
+          <input id="ev-search" class="search-in" type="search" placeholder="Filter #card or unit…">
+        </div>
+      </div>
+      <div class="panel-bd">
+        <div id="event-tape" class="tape-list"><div class="empty">No events yet.</div></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-hd">
+        <h2>Delivery Metrics</h2>
+        <span id="metrics-sub" class="meta-txt"></span>
+      </div>
+      <div id="metrics-body" class="panel-bd"><div class="empty">Loading metrics…</div></div>
+    </section>
+  </div>
+</main>
+
+<div id="drawer-backdrop" class="drawer-backdrop"></div>
+<aside id="drawer" class="drawer" aria-hidden="true">
+  <div class="drawer-hd">
+    <div id="drawer-title"></div>
+    <button id="drawer-close" class="btn" type="button">Close</button>
+  </div>
+  <div id="drawer-body" class="drawer-bd"></div>
+</aside>
+
+<script>
+(() => {
+  const FILTERS = ["all", "ack", "returned", "blocked", "pushed", "progress", "dispatched", "alert"];
+  const state = { snapshot: null, filter: "all", search: "", selectedCard: null };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v == null ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+  function fmtDur(sec) {
+    if (sec == null || !Number.isFinite(sec)) return "-";
+    const s = Math.max(0, Math.round(sec));
+    if (s < 60) return s + "s";
+    if (s < 3600) return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+    if (s < 86400) return Math.floor(s / 3600) + "h" + String(Math.floor((s % 3600) / 60)).padStart(2, "0") + "m";
+    return Math.floor(s / 86400) + "d" + String(Math.floor((s % 86400) / 3600)).padStart(2, "0") + "h";
+  }
+  function fmtNum(n) {
+    if (n == null || !Number.isFinite(n)) return "0";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(n);
+  }
+  function fmtCost(v) { return "$" + (Number.isFinite(v) ? v : 0).toFixed(2); }
+  function fmtTime(ts) {
+    if (!ts) return "-";
+    const m = String(ts).match(/T(\d{2}:\d{2}:\d{2})/);
+    return m ? m[1] + "Z" : String(ts).slice(0, 19);
+  }
+  function stateTone(st) {
+    if (st === "healthy") return "ok";
+    if (st === "degraded") return "warn";
+    return "bad";
+  }
+  function permTone(p) {
+    if (p === "disallowed") return "bad";
+    if (p === "full") return "ok";
+    if (p === "sandboxed" || p === "mixed") return "warn";
+    return "muted";
+  }
+  function kindTone(k) {
+    if (k === "accepted" || k === "pushed") return "ok";
+    if (k === "returned" || k === "snoozed") return "warn";
+    if (k === "alert" || k === "voided" || k === "blocked") return "bad";
+    if (k === "dispatched" || k === "progress" || k === "ack") return "info";
+    return "muted";
+  }
+  function showError(msg) {
+    const el = $("err-banner");
+    el.textContent = msg || "";
+    el.classList.toggle("show", Boolean(msg));
+  }
+  function setSseStatus(kind, label) {
+    const el = $("sse-badge");
+    el.className = "pill " + kind + (kind === "ok" ? " live-pulse" : "");
+    el.innerHTML = '<span class="dot"></span>' + esc(label);
+  }
+
+  function renderTopBar(d) {
+    const dirEl = $("log-dir");
+    dirEl.textContent = d.log_dir || "";
+    dirEl.title = d.log_dir || "";
+    $("head-seq").textContent = "seq #" + (d.head_seq ?? 0);
+    $("gen-at").textContent = fmtTime(d.generated_at);
+
+    const dutyEl = $("duty-badge");
+    if (d.duty && typeof d.duty === "object") {
+      const st = String(d.duty.state || "UNKNOWN").toUpperCase();
+      const tone = st === "HELD" ? "ok" : st === "FREE" ? "warn" : "bad";
+      dutyEl.style.display = "inline-flex";
+      dutyEl.className = "pill " + tone;
+      dutyEl.textContent = "DUTY " + st + (d.duty.project ? " · " + d.duty.project : "");
+    } else {
+      dutyEl.style.display = "none";
+    }
+
+    const c = d.counts || {};
+    const unitTone = (c.units_total || 0) > 0 && c.units_healthy === c.units_total ? "ok" : (c.units_healthy || 0) > 0 ? "warn" : "muted";
+    $("top-kpis").innerHTML = [
+      `<span class="pill ${unitTone}">units ${esc(c.units_healthy ?? 0)}/${esc(c.units_total ?? 0)}</span>`,
+      `<span class="pill ${(c.inbox || 0) > 0 ? "warn" : "muted"}">inbox ${esc(c.inbox ?? 0)}</span>`,
+      `<span class="pill ${(c.working || 0) > 0 ? "info" : "muted"}">working ${esc(c.working ?? 0)}</span>`,
+      `<span class="pill ${(c.blocked || 0) > 0 ? "bad" : "muted"}">blocked ${esc(c.blocked ?? 0)}</span>`,
+      `<span class="pill ok">settled ${esc(c.settled ?? 0)}</span>`
+    ].join("");
+  }
+
+  function renderUnitCard(u, isCluster) {
+    const agents = Array.isArray(u.agents) ? u.agents : [];
+    const reviewers = Array.isArray(u.reviewers) ? u.reviewers : [];
+    const openNums = Array.isArray(u.open_card_numbers) ? u.open_card_numbers : [];
+    const reasons = Array.isArray(u.reasons) ? u.reasons : [];
+    const perm = u.permission || "unknown";
+    const hasDisallowed = perm === "disallowed" || agents.some((a) => a && a.permission === "disallowed");
+    const age = u.heartbeat_age_seconds != null ? fmtDur(u.heartbeat_age_seconds) + " ago" : "no beat";
+
+    const clusterHtml = isCluster && u.cluster ? (() => {
+      const cl = u.cluster;
+      const hostTag = cl.host === true ? `<span class="tag ok">host HELD</span>`
+        : cl.host === false ? `<span class="tag bad">host ABSENT</span>` : "";
+      return `<div class="cluster-meta">
+        <span class="tag violet">cluster ${esc(cl.dispatchable ?? 0)}/${esc(cl.units ?? 0)} ready</span>
+        <span class="tag">upper ${esc(cl.upper_cards ?? 0)}</span>
+        <span class="tag">local ${esc(cl.local_cards ?? 0)}</span>
+        ${hostTag}
+      </div>`;
+    })() : "";
+
+    const agentsHtml = agents.length ? agents.map((a) => {
+      const aPerm = a.permission ? ` · ${a.permission}` : "";
+      const aTone = a.permission === "disallowed" ? "bad" : a.status === "working" ? "info" : a.status === "blocked" ? "bad" : "muted";
+      return `<span class="tag ${aTone}">${esc(a.kind || "?")}:${esc(a.status || "?")}${esc(aPerm)}</span>`;
+    }).join("") : `<span class="meta-txt">no agents</span>`;
+
+    const revHtml = reviewers.length ? reviewers.map((r) => {
+      if (!r.installed) return `<span class="tag">${esc(r.kind)} 未装</span>`;
+      if (r.logged_in === true) return `<span class="tag ok">${esc(r.kind)} ✓</span>`;
+      if (r.logged_in === false) return `<span class="tag warn">${esc(r.kind)} 未登录</span>`;
+      return `<span class="tag">${esc(r.kind)} ?</span>`;
+    }).join("") : "";
+
+    const openHtml = openNums.length ? openNums.map((n) =>
+      `<span class="tag info clickable" data-card="${esc(n)}">#${esc(n)}</span>`
+    ).join("") : `<span class="meta-txt">idle (0 cards)</span>`;
+
+    const reasonsHtml = reasons.length ? `<ul class="reasons">${reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : "";
+
+    return `<div class="unit-card${isCluster ? " cluster-card" : ""}${hasDisallowed ? " has-disallowed" : ""}">
+      <div class="unit-top">
+        <span class="unit-name">${esc(u.unit)}</span>
+        <div class="unit-row">
+          <span class="pill ${permTone(perm)}">${esc(perm)}</span>
+          <span class="pill ${stateTone(u.state)}">${esc(u.state || "unknown")}</span>
+        </div>
+      </div>
+      <div class="unit-row"><span class="meta-txt">beat ${esc(age)}</span>${u.hostname ? `<span class="meta-txt">· ${esc(u.hostname)}</span>` : ""}</div>
+      ${clusterHtml}
+      <div class="unit-row">${agentsHtml}</div>
+      ${revHtml ? `<div class="unit-row">${revHtml}</div>` : ""}
+      <div class="unit-row">${openHtml}</div>
+      ${reasonsHtml}
+    </div>`;
+  }
+
+  function renderUnits(d) {
+    const units = Array.isArray(d.units) ? d.units : [];
+    const c = d.counts || {};
+    $("units-sub").textContent = `${c.units_healthy ?? 0} healthy · ${c.units_degraded ?? 0} degraded · ${c.units_stale ?? 0} stale`;
+    if (!units.length) {
+      $("units-body").innerHTML = `<div class="empty">No registered units.</div>`;
+      return;
+    }
+    const clusters = units.filter((u) => u && u.cluster && typeof u.cluster === "object");
+    const normal = units.filter((u) => !(u && u.cluster && typeof u.cluster === "object"));
+    let html = "";
+    if (clusters.length) {
+      html += `<div class="group-label">Federation Hubs (${clusters.length})</div><div class="unit-grid">${clusters.map((u) => renderUnitCard(u, true)).join("")}</div>`;
+    }
+    if (normal.length) {
+      html += `<div class="group-label">Units (${normal.length})</div><div class="unit-grid">${normal.map((u) => renderUnitCard(u, false)).join("")}</div>`;
+    }
+    $("units-body").innerHTML = html;
+  }
+
+  function renderCardBox(card) {
+    const m = card.metrics || {};
+    const u = m.usage || {};
+    const revs = Array.isArray(card.review) ? card.review : [];
+    const selected = state.selectedCard === card.number ? " selected" : "";
+    const badges = [];
+    if (card.unit) badges.push(`<span class="tag info">${esc(card.unit)}</span>`);
+    if (card.parent != null) badges.push(`<span class="tag violet">↑#${esc(card.parent)}</span>`);
+    if (card.impl_by) badges.push(`<span class="tag">impl:${esc(card.impl_by)}</span>`);
+    if (revs.length) badges.push(`<span class="tag">rev:${esc(revs.join(","))}</span>`);
+    if ((card.returns || 0) > 0) badges.push(`<span class="tag warn">↩${esc(card.returns)}</span>`);
+    if ((card.review_rounds || 0) > 0) badges.push(`<span class="tag violet">r${esc(card.review_rounds)}</span>`);
+    if (card.pushed) badges.push(`<span class="tag ok">pushed</span>`);
+    if (card.blocked) badges.push(`<span class="tag bad">blocked</span>`);
+    if (m.to_first_progress != null) badges.push(`<span class="tag">1st:${esc(fmtDur(m.to_first_progress))}</span>`);
+    if ((u.reports || 0) > 0) {
+      const toks = (u.input_tokens || 0) + (u.output_tokens || 0);
+      badges.push(`<span class="tag">${esc(fmtNum(toks))}t ${esc(fmtCost(u.cost_usd))}</span>`);
+    }
+    return `<div class="card-item${selected}" data-card="${esc(card.number)}">
+      <div class="card-head">
+        <span class="card-num">#${esc(card.number)}</span>
+        <span class="card-title">${esc(card.title || "(untitled)")}</span>
+      </div>
+      <div class="unit-row">${badges.join("")}</div>
+      ${card.reason ? `<div class="card-reason">${esc(card.reason)}</div>` : ""}
+    </div>`;
+  }
+
+  function renderCards(d) {
+    const cards = Array.isArray(d.cards) ? d.cards : [];
+    const open = cards.filter((c) => c.partition !== "settled");
+    const settled = cards.filter((c) => c.partition === "settled");
+    $("cards-sub").textContent = `${open.length} open · ${settled.length} settled shown`;
+
+    const lanes = [
+      { title: "待领取 (Dispatched)", tone: "muted", items: open.filter((c) => !c.blocked && c.partition === "working" && !c.claimed) },
+      { title: "开发中 (Working)", tone: "info", items: open.filter((c) => !c.blocked && c.partition === "working" && c.claimed) },
+      { title: "待审/打回 (Review & Inbox)", tone: "warn", items: open.filter((c) => !c.blocked && c.partition === "inbox") },
+      { title: "阻塞/搁置 (Blocked & Snoozed)", tone: "bad", items: open.filter((c) => c.blocked || c.partition === "snoozed") }
+    ];
+    $("swimlanes").innerHTML = lanes.map((l) => `<div class="lane">
+      <div class="lane-hd"><span>${esc(l.title)}</span><span class="pill ${l.items.length ? l.tone : "muted"}">${l.items.length}</span></div>
+      <div class="lane-list">${l.items.length ? l.items.map(renderCardBox).join("") : `<div class="empty">Empty</div>`}</div>
+    </div>`).join("");
+
+    $("settled-summary").textContent = `已了结 (Settled) (${settled.length})`;
+    if (!settled.length) {
+      $("settled-body").innerHTML = `<div class="empty">No settled cards.</div>`;
+    } else {
+      $("settled-body").innerHTML = `<table>
+        <thead><tr><th>#</th><th>Title</th><th>Unit</th><th>Roles</th><th>Ret</th><th>1st Prog</th><th>Total</th><th>Usage</th></tr></thead>
+        <tbody>${settled.map((c) => {
+          const m = c.metrics || {};
+          const u = m.usage || {};
+          const roles = [c.impl_by, Array.isArray(c.review) && c.review.length ? c.review.join(",") : ""].filter(Boolean).join(" / ") || "-";
+          const usageTxt = (u.reports || 0) > 0 ? `${fmtNum((u.input_tokens || 0) + (u.output_tokens || 0))}t · ${fmtCost(u.cost_usd)}` : "-";
+          return `<tr class="clickable-row" data-card="${esc(c.number)}">
+            <td class="mono">#${esc(c.number)}</td>
+            <td class="wrap">${esc(c.title || "")}</td>
+            <td class="mono">${esc(c.unit || "-")}</td>
+            <td class="mono">${esc(roles)}</td>
+            <td class="mono">${esc(c.returns ?? 0)}</td>
+            <td class="mono">${esc(fmtDur(m.to_first_progress))}</td>
+            <td class="mono">${esc(fmtDur(m.total))}</td>
+            <td class="mono">${esc(usageTxt)}</td>
+          </tr>`;
+        }).join("")}</tbody></table>`;
+    }
+  }
+
+  function renderEvents(d) {
+    const events = Array.isArray(d.events) ? d.events : [];
+    const q = state.search.trim().toLowerCase();
+    const filtered = events.filter((ev) => {
+      if (state.filter !== "all") {
+        if (state.filter === "blocked") {
+          const isBlocked = ev.kind === "blocked" || (ev.kind === "ack" && /\bblocked\b/i.test(String(ev.summary || "")));
+          if (!isBlocked) return false;
+        } else if (ev.kind !== state.filter) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      const hay = `#${ev.card ?? ""} ${ev.unit || ""} ${ev.actor || ""} ${ev.kind || ""} ${ev.summary || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (!filtered.length) {
+      $("event-tape").innerHTML = `<div class="empty">No matching events.</div>`;
+      return;
+    }
+    $("event-tape").innerHTML = filtered.map((ev) => {
+      const cardTag = ev.card != null
+        ? `<span class="tag info clickable" data-card="${esc(ev.card)}">#${esc(ev.card)}</span>`
+        : `<span class="meta-txt">-</span>`;
+      const meta = [ev.unit, ev.actor].filter(Boolean).join(" · ");
+      return `<div class="ev-row">
+        <span class="mono meta-txt">#${esc(ev.seq)}</span>
+        <span class="mono meta-txt">${esc(fmtTime(ev.ts))}</span>
+        <span class="tag ${kindTone(ev.kind)}">${esc(ev.kind)}</span>
+        <span>${cardTag}</span>
+        <span class="ev-summary">${esc(ev.summary || "")}${meta ? `<span class="ev-meta">${esc(meta)}</span>` : ""}</span>
+      </div>`;
+    }).join("");
+  }
+
+  function renderBreakdown(title, mapObj) {
+    const entries = mapObj && typeof mapObj === "object" ? Object.entries(mapObj) : [];
+    if (!entries.length) return "";
+    return `<div class="sub-h">${esc(title)}</div><div class="table-wrap"><table>
+      <thead><tr><th>Name</th><th>Cards</th><th>1st Pass</th><th>Total p50</th><th>1st Prog p50</th><th>Ret</th><th>Cost</th></tr></thead>
+      <tbody>${entries.map(([name, s]) => {
+        const fp = (s.accepted || 0) > 0 ? Math.round((s.first_pass || 0) * 100 / s.accepted) + "%" : "-";
+        return `<tr>
+          <td class="mono">${esc(name)}</td>
+          <td class="mono">${esc(s.cards ?? 0)} (${esc(s.accepted ?? 0)}✓)</td>
+          <td class="mono">${esc(fp)}</td>
+          <td class="mono">${esc(fmtDur(s.total && s.total.p50))}</td>
+          <td class="mono">${esc(fmtDur(s.to_first_progress && s.to_first_progress.p50))}</td>
+          <td class="mono">${esc(s.returns ?? 0)}</td>
+          <td class="mono">${esc(fmtCost(s.usage && s.usage.cost_usd))}</td>
+        </tr>`;
+      }).join("")}</tbody></table></div>`;
+  }
+
+  function renderMetrics(d) {
+    const m = d.metrics || {};
+    const s = m.summary || {};
+    const u = s.usage || {};
+    const fpRate = (s.accepted || 0) > 0 ? Math.round((s.first_pass || 0) * 100 / s.accepted) + "%" : "-";
+    const totalTok = (u.input_tokens || 0) + (u.output_tokens || 0);
+    $("metrics-sub").textContent = `${s.cards ?? 0} total · ${s.accepted ?? 0} accepted · ${s.returns ?? 0} returns`;
+
+    const spans = [
+      ["派出→采认 (total)", s.total],
+      ["等认领 (to_claim)", s.to_claim],
+      ["领卡到首进展 (to_first_progress)", s.to_first_progress],
+      ["单元在做 (work)", s.work],
+      ["等外环裁决 (outer_wait)", s.outer_wait]
+    ];
+    $("metrics-body").innerHTML = `
+      <div class="metric-kpis">
+        <div class="mkpi">
+          <div class="mkpi-label">First-Pass Rate</div>
+          <div class="mkpi-val">${esc(fpRate)}</div>
+          <div class="mkpi-sub">${esc(s.first_pass ?? 0)}/${esc(s.accepted ?? 0)} acc · rev ${esc(s.reversed ?? 0)}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Total Tokens</div>
+          <div class="mkpi-val">${esc(fmtNum(totalTok))}</div>
+          <div class="mkpi-sub">in ${esc(fmtNum(u.input_tokens || 0))} · out ${esc(fmtNum(u.output_tokens || 0))}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Reported Cost</div>
+          <div class="mkpi-val">${esc(fmtCost(u.cost_usd || 0))}</div>
+          <div class="mkpi-sub">${esc(s.usage_cards ?? 0)}/${esc(s.cards ?? 0)} cards · ${esc(fmtDur(u.seconds || 0))}</div>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Latency Stage</th><th>p50</th><th>p90</th><th>Cards</th></tr></thead>
+        <tbody>${spans.map(([label, sp]) => `<tr>
+          <td>${esc(label)}</td>
+          <td class="mono">${esc(fmtDur(sp && sp.p50))}</td>
+          <td class="mono">${esc(fmtDur(sp && sp.p90))}</td>
+          <td class="mono">${esc(sp ? sp.cards : 0)}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>
+      ${renderBreakdown("By Unit", m.by_unit)}
+      ${renderBreakdown("By Cluster", m.by_cluster)}`;
+  }
+
+  function renderDrawer() {
+    const open = state.selectedCard != null && state.snapshot != null;
+    $("drawer").classList.toggle("open", open);
+    $("drawer-backdrop").classList.toggle("open", open);
+    $("drawer").setAttribute("aria-hidden", open ? "false" : "true");
+    if (!open) return;
+
+    const card = (state.snapshot.cards || []).find((c) => c.number === state.selectedCard);
+    if (!card) {
+      $("drawer-title").innerHTML = `<div class="card-num">#${esc(state.selectedCard)}</div><div class="card-reason">Card is not in the current snapshot window.</div>`;
+      $("drawer-body").innerHTML = `<div class="empty">No details available.</div>`;
+      return;
+    }
+    const m = card.metrics || {};
+    const u = m.usage || {};
+    const tl = Array.isArray(card.timeline) ? card.timeline : [];
+    const revs = Array.isArray(card.review) ? card.review : [];
+
+    $("drawer-title").innerHTML = `
+      <div class="card-head"><span class="card-num">#${esc(card.number)}</span><span class="card-title">${esc(card.title || "")}</span></div>
+      <div class="unit-row" style="margin-top:6px">
+        <span class="pill info">${esc(card.partition)}</span>
+        ${card.unit ? `<span class="tag">${esc(card.unit)}</span>` : ""}
+        ${card.impl_by ? `<span class="tag">impl:${esc(card.impl_by)}</span>` : ""}
+        ${revs.length ? `<span class="tag">rev:${esc(revs.join(","))}</span>` : ""}
+        ${card.pushed ? `<span class="tag ok">pushed</span>` : ""}
+        ${card.blocked ? `<span class="tag bad">blocked</span>` : ""}
+      </div>`;
+
+    $("drawer-body").innerHTML = `
+      ${card.reason ? `<div class="card-reason">${esc(card.reason)}</div>` : ""}
+      <div>
+        <div class="sub-h" style="margin-top:0">Metrics &amp; Usage</div>
+        <div class="drawer-metrics">
+          <div class="dm"><div class="dm-k">to_claim</div><div class="dm-v">${esc(fmtDur(m.to_claim))}</div></div>
+          <div class="dm"><div class="dm-k">to_first_progress</div><div class="dm-v">${esc(fmtDur(m.to_first_progress))}</div></div>
+          <div class="dm"><div class="dm-k">work</div><div class="dm-v">${esc(fmtDur(m.work))}</div></div>
+          <div class="dm"><div class="dm-k">outer_wait</div><div class="dm-v">${esc(fmtDur(m.outer_wait))}</div></div>
+          <div class="dm"><div class="dm-k">total</div><div class="dm-v">${esc(fmtDur(m.total))}</div></div>
+          <div class="dm"><div class="dm-k">returns / rounds</div><div class="dm-v">${esc(card.returns ?? 0)} / ${esc(card.review_rounds ?? 0)}</div></div>
+        </div>
+        <div class="meta-txt" style="margin-top:6px">
+          usage (${esc(u.reports ?? 0)} reports): in ${esc(fmtNum(u.input_tokens || 0))}, out ${esc(fmtNum(u.output_tokens || 0))}, ${esc(fmtCost(u.cost_usd || 0))}, ${esc(fmtDur(u.seconds || 0))}
+        </div>
+      </div>
+      <div>
+        <div class="sub-h" style="margin-top:0">Review Timeline (${tl.length})</div>
+        ${tl.length ? `<div class="timeline">${tl.map((ev) => `<div class="tl-item">
+          <div class="tl-top">
+            <span class="mono">#${esc(ev.seq)}</span>
+            <span class="tag ${kindTone(ev.kind)}">${esc(ev.kind)}</span>
+            <span>${esc(ev.actor || "")}</span>
+            <span class="mono" style="margin-left:auto">${esc(fmtTime(ev.ts))}</span>
+          </div>
+          ${ev.summary ? `<div class="tl-sum">${esc(ev.summary)}</div>` : ""}
+        </div>`).join("")}</div>` : `<div class="empty">No timeline events.</div>`}
+      </div>`;
+  }
+
+  function renderAll(data) {
+    state.snapshot = data;
+    showError("");
+    renderTopBar(data);
+    renderUnits(data);
+    renderCards(data);
+    renderEvents(data);
+    renderMetrics(data);
+    renderDrawer();
+  }
+
+  function renderFilterButtons() {
+    $("ev-filters").innerHTML = FILTERS.map((f) =>
+      `<button type="button" class="btn${state.filter === f ? " active" : ""}" data-filter="${esc(f)}">${esc(f)}</button>`
+    ).join("");
+  }
+
+  async function fetchSnapshot() {
+    try {
+      const res = await fetch("/api/snapshot", { cache: "no-store" });
+      if (res.status === 401) { showError("Authentication required (401). Reload to sign in."); return; }
+      if (!res.ok) { showError("Failed to fetch snapshot: HTTP " + res.status); return; }
+      renderAll(await res.json());
+    } catch (err) {
+      showError("Snapshot fetch error: " + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  function connectStream() {
+    setSseStatus("warn", "CONNECTING");
+    const es = new EventSource("/api/stream");
+    es.onopen = () => { setSseStatus("ok", "LIVE"); showError(""); };
+    es.addEventListener("snapshot", (e) => {
+      try { renderAll(JSON.parse(e.data)); setSseStatus("ok", "LIVE"); }
+      catch (err) { showError("Invalid snapshot payload: " + err.message); }
+    });
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) setSseStatus("bad", "OFFLINE");
+      else setSseStatus("warn", "RECONNECTING");
+    };
+  }
+
+  // Event delegation (no inline JS handlers with dynamic data)
+  document.addEventListener("click", (e) => {
+    const fBtn = e.target.closest("[data-filter]");
+    if (fBtn) {
+      state.filter = fBtn.getAttribute("data-filter") || "all";
+      renderFilterButtons();
+      if (state.snapshot) renderEvents(state.snapshot);
+      return;
+    }
+    const cardEl = e.target.closest("[data-card]");
+    if (cardEl) {
+      const num = Number(cardEl.getAttribute("data-card"));
+      if (Number.isFinite(num)) {
+        state.selectedCard = num;
+        if (state.snapshot) renderCards(state.snapshot);
+        renderDrawer();
+      }
+    }
+  });
+  $("ev-search").addEventListener("input", (e) => {
+    state.search = e.target.value || "";
+    if (state.snapshot) renderEvents(state.snapshot);
+  });
+  $("refresh-btn").addEventListener("click", () => fetchSnapshot());
+  $("drawer-close").addEventListener("click", () => { state.selectedCard = null; if (state.snapshot) renderCards(state.snapshot); renderDrawer(); });
+  $("drawer-backdrop").addEventListener("click", () => { state.selectedCard = null; if (state.snapshot) renderCards(state.snapshot); renderDrawer(); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.selectedCard != null) {
+      state.selectedCard = null;
+      if (state.snapshot) renderCards(state.snapshot);
+      renderDrawer();
+    }
+  });
+
+  renderFilterButtons();
+  fetchSnapshot();
+  connectStream();
+})();
+</script>
 </body>
 </html>
