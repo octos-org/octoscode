@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use super::cards;
 use super::inbox::{self, Partition};
 use super::log::{Event, Log};
 use super::metrics::{self, Row, Summary, Usage};
-use super::outer;
+use super::proc;
 use super::unit;
 
 const PROG: &str = "olp dashboard";
@@ -59,7 +60,8 @@ const USAGE: &str = "用法: octoscode olp dashboard --log <日志目录> [选�
   --bind <host:port>      监听地址(默认 127.0.0.1:7788;支持 :0 或 127.0.0.1:0 随机端口)
   --interval <秒>         后台刷新间隔,1..=60 秒(默认 2)
   --stale-after <秒>      单元失联判定阈值(默认 180)
-  --duty-project <目录>   同时展示该项目的 outer-duty 主审权状态
+  --duty-project <目录>   同时展示该项目的 outer-duty 主审权状态与持锁者信息
+  --outer-agent <名称>    显式指定大外环主控 Agent(未指定时回退到 OLP_OUTER_AGENT)
   --auth <user:pass>      启用 HTTP Basic Auth(未指定时回退到环境变量 OLP_DASHBOARD_AUTH)
   -h, --help              显示此帮助
 
@@ -78,13 +80,23 @@ pub struct Config {
     pub interval_secs: u64,
     pub stale_after: u64,
     pub duty_project: Option<String>,
+    pub outer_agent: Option<String>,
     pub auth: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DutyInfo {
     pub project: String,
     pub state: String,
+    pub holder: Option<String>,
+    pub pid: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OuterInfo {
+    pub agent: String,
+    pub source: String,
+    pub pid: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -166,6 +178,7 @@ pub struct Snapshot {
     pub log_dir: String,
     pub head_seq: u64,
     pub duty: Option<DutyInfo>,
+    pub outer: OuterInfo,
     pub counts: Counts,
     pub units: Vec<Value>,
     pub cards: Vec<CardView>,
@@ -334,13 +347,18 @@ enum ParseOutcome {
     Config(Config),
 }
 
-fn parse_args(argv: &[String], env_auth: Option<String>) -> Result<ParseOutcome, String> {
+fn parse_args(
+    argv: &[String],
+    env_auth: Option<String>,
+    env_outer_agent: Option<String>,
+) -> Result<ParseOutcome, String> {
     let mut log_dir: Option<PathBuf> = None;
     let mut units_dir: Option<PathBuf> = None;
     let mut bind = DEFAULT_BIND.to_string();
     let mut interval_secs = DEFAULT_INTERVAL_SECS;
     let mut stale_after = unit::DEFAULT_STALE;
     let mut duty_project: Option<String> = None;
+    let mut outer_agent_arg: Option<String> = None;
     let mut auth_arg: Option<String> = None;
 
     let mut iter = argv.iter();
@@ -393,6 +411,14 @@ fn parse_args(argv: &[String], env_auth: Option<String>) -> Result<ParseOutcome,
                 }
                 duty_project = Some(val);
             }
+            "--outer-agent" => {
+                let val = take_val("--outer-agent")?;
+                let trimmed = val.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("--outer-agent 不能为空".to_string());
+                }
+                outer_agent_arg = Some(trimmed);
+            }
             "--auth" => auth_arg = Some(take_val("--auth")?),
             other => return Err(format!("不认识的参数: {other}")),
         }
@@ -414,6 +440,12 @@ fn parse_args(argv: &[String], env_auth: Option<String>) -> Result<ParseOutcome,
         None => None,
     };
 
+    let outer_agent = outer_agent_arg.or_else(|| {
+        env_outer_agent
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+
     Ok(ParseOutcome::Config(Config {
         log_dir,
         units_dir,
@@ -421,6 +453,7 @@ fn parse_args(argv: &[String], env_auth: Option<String>) -> Result<ParseOutcome,
         interval_secs,
         stale_after,
         duty_project,
+        outer_agent,
         auth,
     }))
 }
@@ -845,17 +878,16 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         .map(|(k, v)| (k, metrics::summarize(&v)))
         .collect();
 
-    // Optional outer-duty check (strictly read-only).
-    let duty = cfg.duty_project.as_ref().map(|project| DutyInfo {
-        project: project.clone(),
-        state: outer::duty_state(project),
-    });
+    // Optional outer-duty check (strictly read-only) + resolved outer controller.
+    let duty = cfg.duty_project.as_deref().map(inspect_duty);
+    let outer = resolve_outer_info(duty.as_ref(), cfg.outer_agent.as_deref(), &events);
 
     Ok(Snapshot {
         generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         log_dir: cfg.log_dir.display().to_string(),
         head_seq,
         duty,
+        outer,
         counts,
         units,
         cards: cards_out,
@@ -866,6 +898,205 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
             by_cluster,
         },
     })
+}
+
+fn non_placeholder(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "?" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parse holder name and PID from `outer-duty check` stderr diagnostics
+/// (supports JSON objects and `key=value` text tokens).
+fn parse_duty_diagnostics(stderr: &str) -> (Option<String>, Option<u64>) {
+    let mut holder: Option<String> = None;
+    let mut pid: Option<u64> = None;
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(obj) = val.as_object() {
+                if holder.is_none() {
+                    for key in ["agent", "holder", "signature", "command"] {
+                        if let Some(s) = obj
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .and_then(non_placeholder)
+                        {
+                            holder = Some(s);
+                            break;
+                        }
+                    }
+                }
+                if pid.is_none() {
+                    for key in ["pid", "child_pid", "wrapper_pid"] {
+                        if let Some(n) = obj.get(key).and_then(Value::as_u64).filter(|n| *n > 0) {
+                            pid = Some(n);
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for tok in trimmed.split_whitespace() {
+            let Some((k, v)) = tok.split_once('=') else {
+                continue;
+            };
+            let v = v.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
+            match k {
+                "agent" | "holder" | "signature" | "command" if holder.is_none() => {
+                    holder = non_placeholder(v);
+                }
+                "pid" | "child_pid" | "wrapper_pid" if pid.is_none() => {
+                    pid = v.parse::<u64>().ok().filter(|n| *n > 0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (holder, pid)
+}
+
+fn inspect_duty(project: &str) -> DutyInfo {
+    let ran = std::env::current_exe().ok().and_then(|exe| {
+        let mut cmd = Command::new(exe);
+        cmd.args(["outer-duty", "check", "--project", project]);
+        proc::run(cmd, None, Duration::from_secs(5)).ok()
+    });
+    let (state, stderr) = match ran {
+        Some(out) => {
+            let st = out.stdout_text().trim().to_string();
+            let state = if st.is_empty() {
+                "ERROR".to_string()
+            } else {
+                st
+            };
+            (state, out.stderr_text())
+        }
+        None => ("ERROR".to_string(), String::new()),
+    };
+
+    if state != "HELD" {
+        return DutyInfo {
+            project: project.to_string(),
+            state,
+            holder: None,
+            pid: None,
+        };
+    }
+
+    let (mut holder, mut pid) = parse_duty_diagnostics(&stderr);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if holder.is_none() || pid.is_none() {
+        if let Some(meta) = crate::outer_duty::lock_path(Path::new(project))
+            .ok()
+            .and_then(|p| crate::outer_duty::read_metadata(&p))
+        {
+            if holder.is_none() {
+                holder = meta
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .and_then(non_placeholder);
+            }
+            if pid.is_none() {
+                pid = meta
+                    .get("child_pid")
+                    .and_then(Value::as_u64)
+                    .or_else(|| meta.get("wrapper_pid").and_then(Value::as_u64))
+                    .filter(|n| *n > 0);
+            }
+        }
+    }
+
+    DutyInfo {
+        project: project.to_string(),
+        state,
+        holder,
+        pid,
+    }
+}
+
+/// Extract `X` from `外环(X)` / `外环（X）`, or return trimmed `actor` verbatim.
+fn extract_outer_actor(actor: &str) -> Option<String> {
+    let trimmed = actor.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("外环(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("外环（")
+                .and_then(|rest| rest.strip_suffix('）'))
+        })
+    {
+        if let Some(name) = non_placeholder(inner) {
+            return Some(name);
+        }
+    }
+    non_placeholder(trimmed)
+}
+
+fn resolve_outer_info(
+    duty: Option<&DutyInfo>,
+    configured_agent: Option<&str>,
+    events: &[Event],
+) -> OuterInfo {
+    let held_pid = duty.filter(|d| d.state == "HELD").and_then(|d| d.pid);
+
+    if let Some(holder) = duty
+        .filter(|d| d.state == "HELD")
+        .and_then(|d| d.holder.as_deref())
+        .and_then(non_placeholder)
+    {
+        return OuterInfo {
+            agent: holder,
+            source: "duty".to_string(),
+            pid: held_pid,
+        };
+    }
+
+    if let Some(agent) = configured_agent.and_then(non_placeholder) {
+        return OuterInfo {
+            agent,
+            source: "configured".to_string(),
+            pid: held_pid,
+        };
+    }
+
+    let inferred = events
+        .iter()
+        .rev()
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "dispatched" | "accepted" | "returned" | "voided" | "snoozed"
+            )
+        })
+        .find_map(|e| extract_outer_actor(&e.actor));
+    if let Some(agent) = inferred {
+        return OuterInfo {
+            agent,
+            source: "log".to_string(),
+            pid: held_pid,
+        };
+    }
+
+    OuterInfo {
+        agent: "未识别".to_string(),
+        source: "unknown".to_string(),
+        pid: held_pid,
+    }
 }
 
 fn build_snapshot_state(cfg: &Config) -> Result<SnapshotState, String> {
@@ -1349,7 +1580,8 @@ async fn serve(cfg: Config) -> Result<(), String> {
 /// Entry point for `octoscode olp dashboard`.
 pub fn run(argv: &[String]) -> i32 {
     let env_auth = std::env::var("OLP_DASHBOARD_AUTH").ok();
-    let cfg = match parse_args(argv, env_auth) {
+    let env_outer_agent = std::env::var("OLP_OUTER_AGENT").ok();
+    let cfg = match parse_args(argv, env_auth, env_outer_agent) {
         Ok(ParseOutcome::Help) => {
             println!("{USAGE}");
             return 0;
@@ -1447,15 +1679,15 @@ mod tests {
         let log_arg = dir.path().to_string_lossy().to_string();
 
         // Missing --log -> error
-        assert!(parse_args(&[], None).is_err());
+        assert!(parse_args(&[], None, None).is_err());
 
         // Help -> Ok(Help)
         assert!(matches!(
-            parse_args(&["--help".into()], None).unwrap(),
+            parse_args(&["--help".into()], None, None).unwrap(),
             ParseOutcome::Help
         ));
 
-        // Valid defaults + :0 normalization + env auth fallback
+        // Valid defaults + :0 normalization + env auth & outer-agent fallback
         let cfg = match parse_args(
             &[
                 "--log".into(),
@@ -1465,6 +1697,7 @@ mod tests {
                 "--interval=5".into(),
             ],
             Some("u:p".into()),
+            Some("claude-opus".into()),
         )
         .unwrap()
         {
@@ -1474,12 +1707,45 @@ mod tests {
         assert_eq!(cfg.bind, "127.0.0.1:0");
         assert_eq!(cfg.interval_secs, 5);
         assert_eq!(cfg.auth.as_deref(), Some("u:p"));
+        assert_eq!(cfg.outer_agent.as_deref(), Some("claude-opus"));
+
+        // Explicit --outer-agent overrides env fallback; empty --outer-agent rejected
+        let cfg2 = match parse_args(
+            &[
+                "--log".into(),
+                log_arg.clone(),
+                "--outer-agent".into(),
+                "gemini-outer".into(),
+            ],
+            None,
+            Some("claude-opus".into()),
+        )
+        .unwrap()
+        {
+            ParseOutcome::Config(c) => c,
+            ParseOutcome::Help => panic!("expected config"),
+        };
+        assert_eq!(cfg2.outer_agent.as_deref(), Some("gemini-outer"));
+        assert!(
+            parse_args(
+                &[
+                    "--log".into(),
+                    log_arg.clone(),
+                    "--outer-agent".into(),
+                    "   ".into(),
+                ],
+                None,
+                None
+            )
+            .is_err()
+        );
 
         // Invalid --auth formats rejected
         for bad in ["nocolon", ":pass", "user:", "u:p\n"] {
             assert!(
                 parse_args(
                     &["--log".into(), log_arg.clone(), "--auth".into(), bad.into()],
+                    None,
                     None
                 )
                 .is_err(),
@@ -1497,11 +1763,93 @@ mod tests {
                         "--interval".into(),
                         bad.into()
                     ],
+                    None,
                     None
                 )
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn parse_duty_diagnostics_and_outer_resolution_priority() {
+        assert_eq!(
+            parse_duty_diagnostics(r#"{"holder":"claude-opus","duties":"outer","child_pid":4321}"#),
+            (Some("claude-opus".into()), Some(4321))
+        );
+        assert_eq!(
+            parse_duty_diagnostics("agent=codex-outer pid=9876"),
+            (Some("codex-outer".into()), Some(9876))
+        );
+        assert_eq!(parse_duty_diagnostics(r#"{"holder":"?"}"#), (None, None));
+
+        let ev = |seq: u64, kind: &str, actor: &str| Event {
+            seq,
+            ts: "2026-12-07T00:00:00Z".into(),
+            kind: kind.into(),
+            card: Some(1),
+            actor: actor.into(),
+            unit: None,
+            key: None,
+            data: Value::Null,
+            who: None,
+        };
+        let events = vec![
+            ev(1, "dispatched", "外环(claude-code)"),
+            ev(2, "ack", "单元(m01)"),
+        ];
+
+        // 1. HELD duty holder takes top priority
+        let held = DutyInfo {
+            project: "/p".into(),
+            state: "HELD".into(),
+            holder: Some("claude-4.6".into()),
+            pid: Some(5555),
+        };
+        assert_eq!(
+            resolve_outer_info(Some(&held), Some("configured-agent"), &events),
+            OuterInfo {
+                agent: "claude-4.6".into(),
+                source: "duty".into(),
+                pid: Some(5555),
+            }
+        );
+
+        // 2. Configured agent beats log inference (and VACANT duty holder is ignored)
+        let vacant = DutyInfo {
+            project: "/p".into(),
+            state: "VACANT".into(),
+            holder: Some("stale".into()),
+            pid: Some(111),
+        };
+        assert_eq!(
+            resolve_outer_info(Some(&vacant), Some("configured-agent"), &events),
+            OuterInfo {
+                agent: "configured-agent".into(),
+                source: "configured".into(),
+                pid: None,
+            }
+        );
+
+        // 3. Log inference extracts X from 外环(X)
+        assert_eq!(
+            resolve_outer_info(None, None, &events),
+            OuterInfo {
+                agent: "claude-code".into(),
+                source: "log".into(),
+                pid: None,
+            }
+        );
+
+        // 4. Unknown fallback when no outer events exist
+        assert_eq!(
+            resolve_outer_info(None, None, &[ev(1, "progress", "单元(m01)")]),
+            OuterInfo {
+                agent: "未识别".into(),
+                source: "unknown".into(),
+                pid: None,
+            }
+        );
     }
 
     #[test]
@@ -1559,6 +1907,7 @@ mod tests {
             interval_secs: 2,
             stale_after: unit::DEFAULT_STALE,
             duty_project: None,
+            outer_agent: None,
             auth: None,
         };
         let snap = build_snapshot(&cfg).expect("snapshot");
@@ -1567,6 +1916,9 @@ mod tests {
             "build_snapshot must never create events.lock"
         );
         assert_eq!(snap.head_seq, 3);
+        assert_eq!(snap.outer.agent, "hub");
+        assert_eq!(snap.outer.source, "log");
+        assert_eq!(snap.outer.pid, None);
         assert_eq!(snap.counts.total_cards, 1);
         assert_eq!(snap.counts.inbox, 1);
         assert_eq!(snap.counts.blocked, 1);

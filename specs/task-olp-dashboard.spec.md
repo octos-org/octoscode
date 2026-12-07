@@ -22,7 +22,8 @@ HTTP/1.1 + Server-Sent Events with zero additional crate dependencies.
    - Missing or invalid credentials -> `401 Unauthorized` with `WWW-Authenticate: Basic realm="OctoLoop"` and `Cache-Control: no-store`.
    - Invalid `--auth` format (missing `:`, empty user or pass, or CR/LF) exits `2`.
 4. **Snapshot JSON contract**:
-   - Root: `generated_at`, `log_dir`, `head_seq`, `duty`, `counts`, `units`, `cards`, `events`, `metrics`.
+   - Root: `generated_at`, `log_dir`, `head_seq`, `duty` (`project`, `state`, `holder`, `pid`), `outer` (`agent`, `source`: `"duty"|"configured"|"log"|"unknown"`, `pid`), `counts`, `units`, `cards`, `events`, `metrics`.
+   - Outer controller resolution priority: HELD `duty.holder` (`"duty"`) -> `--outer-agent` / `OLP_OUTER_AGENT` (`"configured"`) -> latest outer event `actor` (`"log"`) -> `"未识别"` (`"unknown"`).
    - `counts`: `total_cards`, `inbox`, `working`, `snoozed`, `settled`, `blocked`, `units_total`, `units_healthy`, `units_degraded`, `units_stale`.
    - `units`: enriched with `open_cards` and `open_card_numbers`.
    - `cards`: all open cards plus latest 50 settled cards, each with `number`, `title`, `unit`, `impl_by`, `review`, `parent`, `partition`, `reason`, `claimed`, `blocked`, `returns`, `review_rounds`, `pushed`, `last_seq`, `last_ts`, `last_kind`, `metrics`, `timeline`.
@@ -43,3 +44,4 @@ HTTP/1.1 + Server-Sent Events with zero additional crate dependencies.
 | Unknown path returns `404` and non-`GET` returns `405` | `tests/olp_dashboard.rs::unknown_path_404_and_non_get_405` |
 | Invalid `--auth`, invalid `--interval`, and missing `--log` exit `2`; `--help` exits `0` | `tests/olp_dashboard.rs::cli_validation_and_help_exit_codes` |
 | Base64 RFC 4648 roundtrip, strict rejection, and constant-time equality | `src/olp/dashboard.rs::tests::base64_roundtrip_and_strict_rejection` |
+| Outer controller resolution priority (`duty` -> `--outer-agent`/`OLP_OUTER_AGENT` -> log -> `unknown`) | `src/olp/dashboard.rs::tests::parse_duty_diagnostics_and_outer_resolution_priority`, `tests/olp_dashboard.rs::outer_agent_cli_flag_and_env_override_log_inference` |

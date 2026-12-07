@@ -297,6 +297,7 @@ td.wrap { white-space: normal; max-width: 320px; }
     <span id="log-dir" class="log-dir" title=""></span>
   </div>
   <span id="sse-badge" class="pill warn"><span class="dot"></span>CONNECTING</span>
+  <span id="outer-badge" class="pill violet" style="display:none"></span>
   <span id="duty-badge" class="pill muted" style="display:none"></span>
   <div id="top-kpis" class="kpis"></div>
   <div class="topbar-right">
@@ -424,6 +425,18 @@ td.wrap { white-space: normal; max-width: 320px; }
     if (st === "VACANT" || st === "FREE") return "warn";
     return "bad";
   }
+  function outerSourceLabel(src) {
+    if (src === "duty") return "主审锁";
+    if (src === "configured") return "显式配置";
+    if (src === "log") return "日志推断";
+    return "未识别";
+  }
+  function outerTone(src) {
+    if (src === "duty") return "ok";
+    if (src === "configured") return "violet";
+    if (src === "log") return "info";
+    return "muted";
+  }
   function permTone(p) {
     if (p === "disallowed") return "bad";
     if (p === "full") return "ok";
@@ -463,6 +476,20 @@ td.wrap { white-space: normal; max-width: 320px; }
     dirEl.title = d.log_dir || "";
     $("head-seq").textContent = "seq #" + (d.head_seq ?? 0);
     $("gen-at").textContent = fmtTime(d.generated_at);
+
+    const outerEl = $("outer-badge");
+    if (outerEl) {
+      const o = d.outer && typeof d.outer === "object" ? d.outer : null;
+      if (o && o.agent) {
+        const src = String(o.source || "unknown");
+        outerEl.style.display = "inline-flex";
+        outerEl.className = "pill " + outerTone(src);
+        outerEl.textContent = "大外环: " + o.agent;
+        outerEl.title = `来源: ${outerSourceLabel(src)}${o.pid != null ? " · pid " + o.pid : ""}`;
+      } else {
+        outerEl.style.display = "none";
+      }
+    }
 
     const dutyEl = $("duty-badge");
     if (d.duty && typeof d.duty === "object") {
@@ -574,6 +601,21 @@ td.wrap { white-space: normal; max-width: 320px; }
       const st = String(d.duty.state || "ERROR").toUpperCase();
       dutyBadge = `<span class="pill ${dutyTone(st)}"><span class="dot"></span>${esc(st)}${d.duty.project ? " · " + esc(d.duty.project) : ""}</span>`;
     }
+    const outerInfo = d.outer && typeof d.outer === "object"
+      ? d.outer
+      : { agent: "未识别", source: "unknown", pid: null };
+    const outerSrc = String(outerInfo.source || "unknown");
+    const outerSrcTag = outerSrc !== "unknown"
+      ? `<span class="tag">${esc(outerSourceLabel(outerSrc))}</span>`
+      : "";
+    const outerPidTag = outerInfo.pid != null
+      ? `<span class="tag mono">pid ${esc(outerInfo.pid)}</span>`
+      : "";
+    const outerAgentRow = `<div class="topo-box-meta" style="margin-bottom:6px">
+      <span class="pill ${outerTone(outerSrc)}"><span class="dot"></span>主控 Agent: ${esc(outerInfo.agent || "未识别")}</span>
+      ${outerSrcTag}
+      ${outerPidTag}
+    </div>`;
     const lastOuter = events.find((e) => OUTER_KINDS.has(e.kind) || String(e.actor || "").startsWith("外环"));
     const outerVerdict = lastOuter
       ? `<span class="tag ${kindTone(lastOuter.kind)}">${esc(lastOuter.kind)}${lastOuter.card != null ? " #" + esc(lastOuter.card) : ""}</span><span class="meta-txt">${esc(lastOuter.actor || "")} · ${esc(fmtTime(lastOuter.ts))}</span>`
@@ -680,6 +722,7 @@ td.wrap { white-space: normal; max-width: 320px; }
             <span class="topo-box-title"><span class="topo-tier-tag">Tier 1</span>大外环 (Outer Loop)</span>
             ${dutyBadge}
           </div>
+          ${outerAgentRow}
           <div class="topo-box-meta">
             <span class="pill ${inboxPending > 0 ? "warn live-pulse" : "muted"}"><span class="dot"></span>待外环裁决 ${esc(inboxPending)}</span>
             ${outerVerdict}

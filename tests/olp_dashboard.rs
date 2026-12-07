@@ -28,6 +28,7 @@ impl DashboardProc {
         let mut cmd = Command::new(bin());
         cmd.arg("olp").arg("dashboard").args(args);
         cmd.env_remove("OLP_DASHBOARD_AUTH");
+        cmd.env_remove("OLP_OUTER_AGENT");
         cmd.env_remove("OLP_UNITS_DIR");
         for (k, v) in envs {
             cmd.env(k, v);
@@ -327,6 +328,9 @@ fn serves_html_and_snapshot_read_only() {
     let snap: Value = serde_json::from_str(&snap_resp.body).expect("valid snapshot JSON");
     assert_eq!(snap["head_seq"], 9);
     assert!(snap["duty"].is_null());
+    assert_eq!(snap["outer"]["agent"], "hub");
+    assert_eq!(snap["outer"]["source"], "log");
+    assert!(snap["outer"]["pid"].is_null());
     assert_eq!(snap["counts"]["total_cards"], 2);
     assert_eq!(snap["counts"]["inbox"], 1);
     assert_eq!(snap["counts"]["settled"], 1);
@@ -639,4 +643,48 @@ fn cli_validation_and_help_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(bad_int.status.code(), Some(2));
+}
+
+#[test]
+fn outer_agent_cli_flag_and_env_override_log_inference() {
+    let (_dir, log_dir, units_dir) = seed_fixture();
+
+    // Explicit --outer-agent flag overrides log inference
+    let srv_flag = DashboardProc::spawn(
+        &[
+            "--log",
+            log_dir.to_str().unwrap(),
+            "--units-dir",
+            units_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--outer-agent",
+            "Claude Code (Opus)",
+        ],
+        &[("OLP_OUTER_AGENT", "env-fallback")],
+    );
+    let r1 = http_request(&srv_flag.addr, "GET", "/api/snapshot", &[]);
+    assert_eq!(r1.status_code(), 200);
+    let s1: Value = serde_json::from_str(&r1.body).unwrap();
+    assert_eq!(s1["outer"]["agent"], "Claude Code (Opus)");
+    assert_eq!(s1["outer"]["source"], "configured");
+    assert!(s1["outer"]["pid"].is_null());
+
+    // OLP_OUTER_AGENT env fallback when --outer-agent is omitted
+    let srv_env = DashboardProc::spawn(
+        &[
+            "--log",
+            log_dir.to_str().unwrap(),
+            "--units-dir",
+            units_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ],
+        &[("OLP_OUTER_AGENT", "Gemini Outer")],
+    );
+    let r2 = http_request(&srv_env.addr, "GET", "/api/snapshot", &[]);
+    assert_eq!(r2.status_code(), 200);
+    let s2: Value = serde_json::from_str(&r2.body).unwrap();
+    assert_eq!(s2["outer"]["agent"], "Gemini Outer");
+    assert_eq!(s2["outer"]["source"], "configured");
 }
