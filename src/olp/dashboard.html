@@ -21,6 +21,7 @@
   --red-bg: rgba(244, 63, 94, 0.16);
   --blue: #38bdf8;
   --blue-bg: rgba(56, 189, 248, 0.14);
+  --cyan: #22d3ee;
   --violet: #a78bfa;
   --violet-bg: rgba(167, 139, 250, 0.15);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -51,9 +52,9 @@ button, input { font: inherit; color: inherit; }
 .pill.info { color: var(--blue); background: var(--blue-bg); border-color: rgba(56,189,248,0.35); }
 .pill.violet { color: var(--violet); background: var(--violet-bg); border-color: rgba(167,139,250,0.35); }
 .pill.muted { color: var(--muted); }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex-shrink: 0; }
 .live-pulse .dot { animation: pulse 1.8s infinite; }
-@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
 .kpis { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .topbar-right { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .meta-txt { font-family: var(--mono); font-size: 11px; color: var(--muted); }
@@ -63,6 +64,7 @@ button, input { font: inherit; color: inherit; }
 }
 .btn:hover { background: var(--card-hover); border-color: #364b6d; }
 .btn.active { background: var(--blue-bg); color: var(--blue); border-color: rgba(56,189,248,0.45); }
+.btn-xs { padding: 2px 7px; font-size: 11px; }
 .banner { display: none; padding: 8px 16px; background: var(--red-bg); color: #fecdd3; border-bottom: 1px solid rgba(244,63,94,0.4); font-size: 12px; }
 .banner.show { display: block; }
 
@@ -77,7 +79,90 @@ button, input { font: inherit; color: inherit; }
 .panel-bd { padding: 12px 14px; }
 .split-bottom { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px; }
 
-/* Units & Cluster Topology */
+/* Live 3-Tier Interactive Topology Diagram */
+.topo-panel {
+  background: radial-gradient(circle at 50% 0%, rgba(56,189,248,0.08), transparent 55%),
+              radial-gradient(circle at 50% 55%, rgba(167,139,250,0.06), transparent 60%),
+              var(--panel);
+}
+.topo-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+.topo-stage { position: relative; display: flex; flex-direction: column; align-items: center; padding: 14px 12px 16px; }
+.topo-tier { position: relative; z-index: 2; width: 100%; display: flex; justify-content: center; }
+.topo-box {
+  background: rgba(22, 32, 50, 0.94); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 14px; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+}
+.topo-outer {
+  width: min(520px, 100%);
+  border-color: rgba(56, 189, 248, 0.45);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.14), 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+.topo-hub {
+  width: min(560px, 100%);
+  border-color: rgba(167, 139, 250, 0.45);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.16), 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+.topo-box-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.topo-box-title { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px; }
+.topo-tier-tag {
+  font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.5px;
+  padding: 1px 6px; border-radius: 4px; text-transform: uppercase;
+  background: rgba(56, 189, 248, 0.14); color: var(--blue); border: 1px solid rgba(56, 189, 248, 0.3);
+}
+.topo-hub .topo-tier-tag { background: var(--violet-bg); color: var(--violet); border-color: rgba(167, 139, 250, 0.35); }
+.topo-box-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #cbd5e1; }
+.topo-vflow { width: min(340px, 100%); height: 52px; display: block; overflow: visible; z-index: 1; }
+.topo-fan-wrap { width: 100%; height: 54px; position: relative; z-index: 1; pointer-events: none; }
+.topo-fan { width: 100%; height: 54px; display: block; overflow: visible; }
+@keyframes flowDown { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+@keyframes flowUp { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 24; } }
+.flow-down { stroke-dasharray: 6 6; animation: flowDown 1.1s linear infinite; }
+.flow-up { stroke-dasharray: 6 6; animation: flowUp 1.1s linear infinite; }
+.flow-cluster { stroke-dasharray: 7 4; animation: flowDown 1.8s linear infinite; }
+.topo-units {
+  position: relative; z-index: 2; width: 100%;
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 12px;
+}
+.topo-unit {
+  flex: 1 1 235px; max-width: 300px; min-width: 215px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 10px 11px;
+  cursor: pointer; transition: transform 0.12s, border-color 0.14s, opacity 0.14s, box-shadow 0.14s;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.topo-unit:hover { background: var(--card-hover); transform: translateY(-1px); border-color: #3d567e; }
+.topo-unit.status-ok { border-top: 2px solid var(--green); }
+.topo-unit.status-warn { border-top: 2px solid var(--amber); }
+.topo-unit.status-bad { border-top: 2px solid var(--red); }
+.topo-unit.is-cluster { border-style: dashed; border-color: rgba(167,139,250,0.65); border-top: 2px dashed var(--cyan); }
+.topo-unit.selected {
+  border-color: var(--blue) !important; border-style: solid !important;
+  box-shadow: 0 0 0 2px rgba(56,189,248,0.35), 0 8px 20px rgba(0,0,0,0.35);
+}
+.topo-unit.dimmed { opacity: 0.45; }
+.agent-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 7px; border-radius: 999px; font-size: 11px; font-family: var(--mono);
+  background: rgba(11,15,23,0.75); border: 1px solid var(--border); color: #dbe7f5;
+}
+.agent-pill.working { border-color: rgba(56,189,248,0.5); color: var(--blue); }
+.agent-pill.blocked { border-color: rgba(244,63,94,0.55); color: var(--red); background: var(--red-bg); }
+.agent-pill.disallowed { border-color: rgba(244,63,94,0.75); color: #fecdd3; background: var(--red-bg); font-weight: 700; }
+.agent-pill.done { border-color: rgba(16,185,129,0.45); color: var(--green); }
+.peer-row {
+  display: flex; align-items: center; gap: 6px; padding: 3px 7px; border-radius: 6px;
+  background: rgba(167,139,250,0.1); border: 1px dashed rgba(167,139,250,0.4);
+  font-size: 11px; color: #ddd6fe;
+}
+.peer-svg { width: 22px; height: 14px; flex-shrink: 0; }
+.subcluster-box {
+  padding: 6px 8px; border-radius: 7px;
+  background: linear-gradient(135deg, rgba(167,139,250,0.12), rgba(34,211,238,0.08));
+  border: 1px dashed rgba(34,211,238,0.45);
+  display: flex; flex-direction: column; gap: 4px; font-size: 11px; font-family: var(--mono); color: #cffafe;
+}
+.topo-cards-row { display: flex; flex-wrap: wrap; gap: 5px; }
+
+/* Units & Cluster Details */
 .group-label { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin: 2px 0 8px; letter-spacing: 0.5px; }
 .group-label + .unit-grid { margin-bottom: 12px; }
 .unit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 10px; }
@@ -200,6 +285,8 @@ td.wrap { white-space: normal; max-width: 320px; }
   .lanes { grid-template-columns: 1fr; }
   .metric-kpis { grid-template-columns: 1fr; }
   .ev-row { grid-template-columns: 48px 66px 74px 48px minmax(0, 1fr); font-size: 11px; }
+  .topo-fan-wrap { height: 32px; }
+  .topo-fan { height: 32px; }
 }
 </style>
 </head>
@@ -221,9 +308,25 @@ td.wrap { white-space: normal; max-width: 320px; }
 <div id="err-banner" class="banner" role="alert"></div>
 
 <main class="layout">
+  <section class="panel topo-panel">
+    <div class="panel-hd">
+      <h2>Live Outer-Loop ↔ Hub ↔ Inner-Loop Topology</h2>
+      <div class="topo-legend">
+        <span id="topo-filter-bar"></span>
+        <span><span class="dot" style="color:var(--green)"></span> healthy</span>
+        <span><span class="dot" style="color:var(--amber)"></span> working/degraded</span>
+        <span><span class="dot" style="color:var(--red)"></span> blocked/returned/stale</span>
+        <span><span class="dot" style="color:var(--cyan)"></span> federation</span>
+      </div>
+    </div>
+    <div id="topo-stage" class="topo-stage">
+      <div class="empty">Loading live topology…</div>
+    </div>
+  </section>
+
   <section class="panel">
     <div class="panel-hd">
-      <h2>Cluster &amp; Units Topology</h2>
+      <h2>Cluster &amp; Units Details</h2>
       <span id="units-sub" class="meta-txt"></span>
     </div>
     <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
@@ -232,7 +335,10 @@ td.wrap { white-space: normal; max-width: 320px; }
   <section class="panel">
     <div class="panel-hd">
       <h2>Card &amp; Review Pipeline</h2>
-      <span id="cards-sub" class="meta-txt"></span>
+      <div class="unit-row">
+        <span id="cards-filter-chip"></span>
+        <span id="cards-sub" class="meta-txt"></span>
+      </div>
     </div>
     <div class="panel-bd">
       <div id="swimlanes" class="lanes"></div>
@@ -248,6 +354,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       <div class="panel-hd">
         <h2>Live Event Tape</h2>
         <div class="tape-controls">
+          <span id="tape-filter-chip"></span>
           <div id="ev-filters" class="tape-controls"></div>
           <input id="ev-search" class="search-in" type="search" placeholder="Filter #card or unit…">
         </div>
@@ -279,7 +386,8 @@ td.wrap { white-space: normal; max-width: 320px; }
 <script>
 (() => {
   const FILTERS = ["all", "ack", "returned", "blocked", "pushed", "progress", "dispatched", "alert"];
-  const state = { snapshot: null, filter: "all", search: "", selectedCard: null };
+  const OUTER_KINDS = new Set(["accepted", "returned", "dispatched", "voided", "snoozed"]);
+  const state = { snapshot: null, filter: "all", search: "", selectedCard: null, selectedUnit: null };
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v == null ? "" : v)
@@ -311,6 +419,11 @@ td.wrap { white-space: normal; max-width: 320px; }
     if (st === "degraded") return "warn";
     return "bad";
   }
+  function dutyTone(st) {
+    if (st === "HELD") return "ok";
+    if (st === "VACANT" || st === "FREE") return "warn";
+    return "bad";
+  }
   function permTone(p) {
     if (p === "disallowed") return "bad";
     if (p === "full") return "ok";
@@ -335,6 +448,15 @@ td.wrap { white-space: normal; max-width: 320px; }
     el.innerHTML = '<span class="dot"></span>' + esc(label);
   }
 
+  function renderFilterChips() {
+    const chip = state.selectedUnit
+      ? `<span class="pill info">单元: ${esc(state.selectedUnit)} <button type="button" class="btn btn-xs" data-clear-unit="1">全部</button></span>`
+      : "";
+    $("topo-filter-bar").innerHTML = chip;
+    $("cards-filter-chip").innerHTML = chip;
+    $("tape-filter-chip").innerHTML = chip;
+  }
+
   function renderTopBar(d) {
     const dirEl = $("log-dir");
     dirEl.textContent = d.log_dir || "";
@@ -344,10 +466,9 @@ td.wrap { white-space: normal; max-width: 320px; }
 
     const dutyEl = $("duty-badge");
     if (d.duty && typeof d.duty === "object") {
-      const st = String(d.duty.state || "UNKNOWN").toUpperCase();
-      const tone = st === "HELD" ? "ok" : st === "FREE" ? "warn" : "bad";
+      const st = String(d.duty.state || "ERROR").toUpperCase();
       dutyEl.style.display = "inline-flex";
-      dutyEl.className = "pill " + tone;
+      dutyEl.className = "pill " + dutyTone(st);
       dutyEl.textContent = "DUTY " + st + (d.duty.project ? " · " + d.duty.project : "");
     } else {
       dutyEl.style.display = "none";
@@ -362,6 +483,229 @@ td.wrap { white-space: normal; max-width: 320px; }
       `<span class="pill ${(c.blocked || 0) > 0 ? "bad" : "muted"}">blocked ${esc(c.blocked ?? 0)}</span>`,
       `<span class="pill ok">settled ${esc(c.settled ?? 0)}</span>`
     ].join("");
+  }
+
+  function cardStatusChip(card) {
+    if (card.blocked) return { text: `#${card.number} blocked`, tone: "bad" };
+    if ((card.returns || 0) > 0 && card.partition !== "settled") {
+      return { text: `#${card.number} r${card.returns}打回`, tone: "bad" };
+    }
+    if (card.partition === "inbox") return { text: `#${card.number} 复验中`, tone: "warn" };
+    if (card.partition === "snoozed") return { text: `#${card.number} 搁置`, tone: "warn" };
+    if (card.partition === "working" && card.claimed) {
+      const r = (card.review_rounds || 0) > 0 ? ` r${card.review_rounds}` : "";
+      return { text: `#${card.number} 开发中${r}`, tone: "info" };
+    }
+    return { text: `#${card.number} 待领取`, tone: "muted" };
+  }
+
+  function unitLinkInfo(u, openCards) {
+    const isCluster = Boolean(u && u.cluster && typeof u.cluster === "object");
+    const hasRedCard = openCards.some((c) => c.blocked || (c.returns || 0) > 0);
+    const hasWorking = openCards.some((c) => c.partition === "working");
+    const hasInbox = openCards.some((c) => c.partition === "inbox");
+    if (isCluster) {
+      const tone = u.state === "stale" || u.state === "offline" || hasRedCard ? "bad"
+        : u.state === "degraded" ? "warn" : "ok";
+      return { stroke: "#22d3ee", cls: "flow-cluster", statusCls: "status-" + tone, isCluster: true };
+    }
+    if (u.state === "stale" || u.state === "offline" || hasRedCard) {
+      return { stroke: "#f43f5e", cls: hasRedCard ? "flow-up" : "", statusCls: "status-bad", isCluster: false };
+    }
+    if (u.state === "degraded" || hasWorking || hasInbox) {
+      return { stroke: "#f59e0b", cls: hasInbox ? "flow-up" : hasWorking ? "flow-down" : "", statusCls: "status-warn", isCluster: false };
+    }
+    return { stroke: "#10b981", cls: "", statusCls: "status-ok", isCluster: false };
+  }
+
+  function drawFanLinks() {
+    const svg = $("topo-fan");
+    const stage = $("topo-stage");
+    const hub = $("topo-hub");
+    if (!svg || !stage || !hub || !state.snapshot) return;
+    const units = Array.isArray(state.snapshot.units) ? state.snapshot.units : [];
+    const cards = Array.isArray(state.snapshot.cards) ? state.snapshot.cards : [];
+    const openByUnit = new Map();
+    for (const c of cards) {
+      if (c.partition === "settled" || !c.unit) continue;
+      if (!openByUnit.has(c.unit)) openByUnit.set(c.unit, []);
+      openByUnit.get(c.unit).push(c);
+    }
+    if (!units.length) { svg.innerHTML = ""; return; }
+
+    const nodeEls = stage.querySelectorAll ? Array.from(stage.querySelectorAll("[data-topo-unit]")) : [];
+    const wrap = $("topo-fan-wrap");
+    const wRect = wrap && wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : null;
+    const hRect = hub.getBoundingClientRect ? hub.getBoundingClientRect() : null;
+    const useLiveGeom = Boolean(wRect && wRect.width > 40 && hRect && hRect.width > 0 && nodeEls.length === units.length);
+    const width = useLiveGeom ? Math.max(100, wRect.width) : 1000;
+    const height = useLiveGeom ? Math.max(32, wRect.height) : 54;
+    svg.setAttribute("viewBox", `0 0 ${Math.round(width)} ${Math.round(height)}`);
+
+    const sx = useLiveGeom ? (hRect.left + hRect.width / 2 - wRect.left) : width / 2;
+    const paths = units.map((u, idx) => {
+      const uCards = openByUnit.get(u.unit) || [];
+      const info = unitLinkInfo(u, uCards);
+      let tx = ((idx + 0.5) / units.length) * width;
+      if (useLiveGeom) {
+        const r = nodeEls[idx].getBoundingClientRect();
+        tx = r.left + r.width / 2 - wRect.left;
+      }
+      const selected = state.selectedUnit === u.unit;
+      const dimmed = state.selectedUnit != null && !selected;
+      const strokeW = selected ? 2.8 : 1.8;
+      const opacity = dimmed ? 0.25 : 0.92;
+      const dPath = `M ${sx.toFixed(1)} 0 C ${sx.toFixed(1)} ${(height * 0.58).toFixed(1)}, ${tx.toFixed(1)} ${(height * 0.42).toFixed(1)}, ${tx.toFixed(1)} ${height.toFixed(1)}`;
+      return `<path d="${dPath}" fill="none" stroke="${info.stroke}" stroke-width="${strokeW}" stroke-opacity="${opacity}" class="${info.cls}" />` +
+             `<circle cx="${tx.toFixed(1)}" cy="${(height - 3).toFixed(1)}" r="3.2" fill="${info.stroke}" fill-opacity="${opacity}" />`;
+    });
+    svg.innerHTML = `<circle cx="${sx.toFixed(1)}" cy="3" r="3.5" fill="#a78bfa" />` + paths.join("");
+  }
+
+  function renderTopology(d) {
+    const units = Array.isArray(d.units) ? d.units : [];
+    const cards = Array.isArray(d.cards) ? d.cards : [];
+    const events = Array.isArray(d.events) ? d.events : [];
+    const c = d.counts || {};
+
+    // Outer loop node info
+    let dutyBadge = `<span class="pill muted">未绑定</span>`;
+    if (d.duty && typeof d.duty === "object") {
+      const st = String(d.duty.state || "ERROR").toUpperCase();
+      dutyBadge = `<span class="pill ${dutyTone(st)}"><span class="dot"></span>${esc(st)}${d.duty.project ? " · " + esc(d.duty.project) : ""}</span>`;
+    }
+    const lastOuter = events.find((e) => OUTER_KINDS.has(e.kind) || String(e.actor || "").startsWith("外环"));
+    const outerVerdict = lastOuter
+      ? `<span class="tag ${kindTone(lastOuter.kind)}">${esc(lastOuter.kind)}${lastOuter.card != null ? " #" + esc(lastOuter.card) : ""}</span><span class="meta-txt">${esc(lastOuter.actor || "")} · ${esc(fmtTime(lastOuter.ts))}</span>`
+      : `<span class="meta-txt">暂无外环裁决</span>`;
+    const inboxPending = c.inbox || 0;
+    const workingCount = c.working || 0;
+    const blockedCount = c.blocked || 0;
+
+    // Group open cards by unit
+    const openByUnit = new Map();
+    for (const card of cards) {
+      if (card.partition === "settled" || !card.unit) continue;
+      if (!openByUnit.has(card.unit)) openByUnit.set(card.unit, []);
+      openByUnit.get(card.unit).push(card);
+    }
+
+    const downActive = workingCount > 0 || (lastOuter && lastOuter.kind === "dispatched");
+    const upActive = inboxPending > 0 || blockedCount > 0;
+    const downColor = downActive ? "#38bdf8" : "#334155";
+    const upColor = blockedCount > 0 ? "#f43f5e" : inboxPending > 0 ? "#f59e0b" : "#334155";
+
+    const vflowSvg = `<svg class="topo-vflow" viewBox="0 0 340 52" aria-hidden="true">
+      <line x1="125" y1="2" x2="125" y2="46" stroke="${downColor}" stroke-width="2" class="${downActive ? "flow-down" : ""}" />
+      <polygon points="125,51 120,42 130,42" fill="${downColor}" />
+      <text x="115" y="29" text-anchor="end" fill="#94a3b8" font-size="10.5" font-family="ui-monospace,monospace">派卡 / 裁决</text>
+      <line x1="215" y1="50" x2="215" y2="6" stroke="${upColor}" stroke-width="2" class="${upActive ? "flow-up" : ""}" />
+      <polygon points="215,1 210,10 220,10" fill="${upColor}" />
+      <text x="225" y="29" text-anchor="start" fill="#94a3b8" font-size="10.5" font-family="ui-monospace,monospace">回执 / 复验${inboxPending > 0 ? " (" + esc(inboxPending) + ")" : ""}</text>
+    </svg>`;
+
+    const unitNodesHtml = units.length ? units.map((u) => {
+      const uCards = openByUnit.get(u.unit) || [];
+      const info = unitLinkInfo(u, uCards);
+      const agents = Array.isArray(u.agents) ? u.agents : [];
+      const perm = u.permission || "unknown";
+      const isSelected = state.selectedUnit === u.unit;
+      const isDimmed = state.selectedUnit != null && !isSelected;
+
+      // Inner-loop agent pills
+      const agentPills = agents.length ? agents.map((a) => {
+        const isDis = a.permission === "disallowed" || /^agy$|^antigravity(-cli)?$/i.test(String(a.kind || ""));
+        const cls = isDis ? "disallowed" : a.status === "working" ? "working" : a.status === "blocked" ? "blocked" : a.status === "done" ? "done" : "";
+        const label = isDis ? `${a.kind || "agy"} · disallowed` : `${a.kind || "?"}${a.status ? ":" + a.status : ""}`;
+        return `<span class="agent-pill ${cls}"><span class="dot"></span>${esc(label)}</span>`;
+      }).join("") : `<span class="meta-txt">无内环</span>`;
+
+      // Peer review ("互审") detection: >=2 distinct non-disallowed agents OR active card with impl_by + review
+      const validKinds = [...new Set(agents
+        .filter((a) => a && a.permission !== "disallowed" && !/^agy$|^antigravity(-cli)?$/i.test(String(a.kind || "")))
+        .map((a) => a.kind).filter(Boolean))];
+      const peerCard = uCards.find((card) => card.impl_by && Array.isArray(card.review) && card.review.length > 0);
+      let peerHtml = "";
+      if (validKinds.length >= 2 || peerCard) {
+        const pairText = peerCard
+          ? `${peerCard.impl_by} ↔ ${peerCard.review.join(",")}`
+          : `${validKinds[0]} ↔ ${validKinds[1]}${validKinds.length > 2 ? "…" : ""}`;
+        peerHtml = `<div class="peer-row">
+          <svg class="peer-svg" viewBox="0 0 24 14" aria-hidden="true">
+            <path d="M 2 10 Q 12 1 22 10" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="3 2" />
+            <polygon points="22,10 17,9 19,5" fill="#a78bfa" />
+            <polygon points="2,10 7,9 5,5" fill="#38bdf8" />
+          </svg>
+          <strong>互审</strong>
+          <span class="mono">${esc(pairText)}</span>
+        </div>`;
+      }
+
+      // Active card pills on this unit node
+      const cardPills = uCards.length ? `<div class="topo-cards-row">${uCards.map((card) => {
+        const ch = cardStatusChip(card);
+        return `<span class="tag ${ch.tone} clickable" data-card="${esc(card.number)}">${esc(ch.text)}</span>`;
+      }).join("")}</div>` : `<div class="meta-txt">空闲 · 无在办卡</div>`;
+
+      // Federation sub-cluster sub-node
+      let clusterSub = "";
+      if (info.isCluster && u.cluster) {
+        const cl = u.cluster;
+        const hostTxt = cl.host === true ? "主持在" : cl.host === false ? "主持不在" : "";
+        clusterSub = `<div class="subcluster-box">
+          <div>下级集群 ${esc(cl.dispatchable ?? 0)}/${esc(cl.units ?? 0)} 可派 · 上级 ${esc(cl.upper_cards ?? 0)} / 本地 ${esc(cl.local_cards ?? 0)}</div>
+          ${hostTxt ? `<div class="meta-txt">${esc(hostTxt)}</div>` : ""}
+        </div>`;
+      }
+
+      return `<div class="topo-unit ${info.statusCls}${info.isCluster ? " is-cluster" : ""}${isSelected ? " selected" : ""}${isDimmed ? " dimmed" : ""}" data-topo-unit="${esc(u.unit)}" title="点击筛选该单元的卡与事件">
+        <div class="unit-top">
+          <span class="unit-name">${esc(u.unit)}</span>
+          <div class="unit-row">
+            <span class="pill ${permTone(perm)}">${esc(perm)}</span>
+            <span class="pill ${stateTone(u.state)}">${esc(u.state || "unknown")}</span>
+          </div>
+        </div>
+        <div class="unit-row">${agentPills}</div>
+        ${peerHtml}
+        ${cardPills}
+        ${clusterSub}
+      </div>`;
+    }).join("") : `<div class="empty">暂无已登记单元</div>`;
+
+    $("topo-stage").innerHTML = `
+      <div class="topo-tier">
+        <div id="topo-outer" class="topo-box topo-outer">
+          <div class="topo-box-hd">
+            <span class="topo-box-title"><span class="topo-tier-tag">Tier 1</span>大外环 (Outer Loop)</span>
+            ${dutyBadge}
+          </div>
+          <div class="topo-box-meta">
+            <span class="pill ${inboxPending > 0 ? "warn live-pulse" : "muted"}"><span class="dot"></span>待外环裁决 ${esc(inboxPending)}</span>
+            ${outerVerdict}
+          </div>
+        </div>
+      </div>
+      ${vflowSvg}
+      <div class="topo-tier">
+        <div id="topo-hub" class="topo-box topo-hub">
+          <div class="topo-box-hd">
+            <span class="topo-box-title"><span class="topo-tier-tag">Tier 2</span>OctoLoop Hub (事件日志中枢)</span>
+            <span class="pill violet mono">seq #${esc(d.head_seq ?? 0)}</span>
+          </div>
+          <div class="topo-box-meta">
+            <span class="pill ${workingCount > 0 ? "info" : "muted"}">working ${esc(workingCount)}</span>
+            <span class="pill ${inboxPending > 0 ? "warn" : "muted"}">inbox ${esc(inboxPending)}</span>
+            <span class="pill ${blockedCount > 0 ? "bad" : "muted"}">blocked ${esc(blockedCount)}</span>
+            <span class="pill ok">units ${esc(c.units_healthy ?? 0)}/${esc(c.units_total ?? 0)}</span>
+          </div>
+        </div>
+      </div>
+      <div id="topo-fan-wrap" class="topo-fan-wrap"><svg id="topo-fan" class="topo-fan" aria-hidden="true"></svg></div>
+      <div class="topo-units">${unitNodesHtml}</div>`;
+
+    renderFilterChips();
+    drawFanLinks();
   }
 
   function renderUnitCard(u, isCluster) {
@@ -471,7 +815,8 @@ td.wrap { white-space: normal; max-width: 320px; }
   }
 
   function renderCards(d) {
-    const cards = Array.isArray(d.cards) ? d.cards : [];
+    const allCards = Array.isArray(d.cards) ? d.cards : [];
+    const cards = state.selectedUnit ? allCards.filter((c) => c.unit === state.selectedUnit) : allCards;
     const open = cards.filter((c) => c.partition !== "settled");
     const settled = cards.filter((c) => c.partition === "settled");
     $("cards-sub").textContent = `${open.length} open · ${settled.length} settled shown`;
@@ -514,8 +859,13 @@ td.wrap { white-space: normal; max-width: 320px; }
 
   function renderEvents(d) {
     const events = Array.isArray(d.events) ? d.events : [];
+    const cardsByNum = new Map((Array.isArray(d.cards) ? d.cards : []).map((c) => [c.number, c]));
     const q = state.search.trim().toLowerCase();
     const filtered = events.filter((ev) => {
+      if (state.selectedUnit) {
+        const cardOwner = ev.card != null && cardsByNum.has(ev.card) ? cardsByNum.get(ev.card).unit : null;
+        if (ev.unit !== state.selectedUnit && cardOwner !== state.selectedUnit) return false;
+      }
       if (state.filter !== "all") {
         if (state.filter === "blocked") {
           const isBlocked = ev.kind === "blocked" || (ev.kind === "ack" && /\bblocked\b/i.test(String(ev.summary || "")));
@@ -675,11 +1025,21 @@ td.wrap { white-space: normal; max-width: 320px; }
     state.snapshot = data;
     showError("");
     renderTopBar(data);
+    renderTopology(data);
     renderUnits(data);
     renderCards(data);
     renderEvents(data);
     renderMetrics(data);
     renderDrawer();
+  }
+
+  function setUnitFilter(unit) {
+    state.selectedUnit = state.selectedUnit === unit ? null : unit;
+    if (state.snapshot) {
+      renderTopology(state.snapshot);
+      renderCards(state.snapshot);
+      renderEvents(state.snapshot);
+    }
   }
 
   function renderFilterButtons() {
@@ -715,6 +1075,16 @@ td.wrap { white-space: normal; max-width: 320px; }
 
   // Event delegation (no inline JS handlers with dynamic data)
   document.addEventListener("click", (e) => {
+    const clearBtn = e.target.closest("[data-clear-unit]");
+    if (clearBtn) {
+      state.selectedUnit = null;
+      if (state.snapshot) {
+        renderTopology(state.snapshot);
+        renderCards(state.snapshot);
+        renderEvents(state.snapshot);
+      }
+      return;
+    }
     const fBtn = e.target.closest("[data-filter]");
     if (fBtn) {
       state.filter = fBtn.getAttribute("data-filter") || "all";
@@ -730,6 +1100,12 @@ td.wrap { white-space: normal; max-width: 320px; }
         if (state.snapshot) renderCards(state.snapshot);
         renderDrawer();
       }
+      return;
+    }
+    const unitEl = e.target.closest("[data-topo-unit]");
+    if (unitEl) {
+      const unit = unitEl.getAttribute("data-topo-unit");
+      if (unit) setUnitFilter(unit);
     }
   });
   $("ev-search").addEventListener("input", (e) => {
@@ -746,6 +1122,9 @@ td.wrap { white-space: normal; max-width: 320px; }
       renderDrawer();
     }
   });
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("resize", () => drawFanLinks());
+  }
 
   renderFilterButtons();
   fetchSnapshot();
