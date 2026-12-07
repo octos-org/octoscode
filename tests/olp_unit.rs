@@ -1022,14 +1022,10 @@ fn a_lower_cluster_reports_itself_and_is_judged_as_a_whole() {
         assert!(out.status.success(), "{}", stderr(&out));
         serde_json::from_str(&stdout(&out)).unwrap()
     };
-    // What the upper hub makes of city-b when it says this about itself.
+    // What the upper hub makes of city-b when it says this about itself
+    // (real `--cluster` heartbeats run with `--require disk` and no local inner loop).
     let judged = |cluster: serde_json::Value| -> (String, String) {
-        let mut beat = beat(
-            "city-b",
-            "hostb",
-            &["aa:bb:cc:dd:ee:0b"],
-            &[("agent", true), ("disk", true), ("full", true)],
-        );
+        let mut beat = beat("city-b", "hostb", &["aa:bb:cc:dd:ee:0b"], &[("disk", true)]);
         beat["cluster"] = cluster;
         let out = up.receive(&beat);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -2115,4 +2111,48 @@ fn unit_heartbeat_anti_replay_nonce_and_integrity() {
     assert!(out.status.success(), "{}", stderr(&out));
     let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(doc["permission"], "unknown", "{doc}");
+}
+
+/// Scenario: 下级集群心跳(`--cluster` + `--require disk`)仅要求 disk 巡检,非集群单元仍要求 agent/serve 与 full
+#[test]
+fn cluster_heartbeat_only_requires_disk_while_non_cluster_requires_agent_and_full() {
+    let hub = Hub::new();
+    hub.register("city-b", "host-b", "aa:bb:cc:dd:ee:0b");
+    hub.register("m01", "host-1", "aa:bb:cc:dd:ee:01");
+
+    // Cluster heartbeat with only `disk` (no local inner loop, permission="none", dispatchable=1) -> healthy!
+    let mut cluster_beat = beat(
+        "city-b",
+        "host-b",
+        &["aa:bb:cc:dd:ee:0b"],
+        &[("disk", true)],
+    );
+    cluster_beat["permission"] = serde_json::json!("none");
+    cluster_beat["agents"] = serde_json::json!([]);
+    cluster_beat["cluster"] = serde_json::json!({
+        "units": 1,
+        "dispatchable": 1,
+        "upper_cards": 0,
+        "local_cards": 0
+    });
+    assert!(hub.receive(&cluster_beat).status.success());
+    let (state, why) = hub.state_of("city-b", &[]);
+    assert_eq!(state, "healthy", "{why}");
+    let status = hub.status(&[]);
+    let city_row = status["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["unit"] == "city-b")
+        .unwrap();
+    assert_eq!(city_row["dispatchable"], true, "{city_row}");
+    assert_eq!(hub.run(&["check", "city-b"]).status.code(), Some(0));
+
+    // Non-cluster heartbeat with only `disk` still fails with 巡检缺项:agent/serve、full.
+    let plain_beat = beat("m01", "host-1", &["aa:bb:cc:dd:ee:01"], &[("disk", true)]);
+    assert!(hub.receive(&plain_beat).status.success());
+    let (state, why) = hub.state_of("m01", &[]);
+    assert_eq!(state, "degraded", "{why}");
+    assert!(why.contains("巡检缺项:agent/serve、full"), "{why}");
+    assert_eq!(hub.run(&["check", "m01"]).status.code(), Some(1));
 }

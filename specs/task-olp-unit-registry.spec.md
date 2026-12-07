@@ -32,8 +32,8 @@ estimate: 1d
 - 巡检项:内置 `agent`(herdr 里至少有一个内环,任何一种:octoscode、Claude Code、
   Codex;以 `herdr agent list` 为准,`OLP_HERDR` 可指定 herdr)、`serve`(有 `octos serve`
   进程,只适用于 octos 内环)与 `disk`(HOME 所在磁盘空闲比例 ≥ `--disk-min-free`,默认
-  10%)、`full`(免沙箱启动),由 `--require` 选择,默认 `agent,disk,full`。hub 的状态判定要求心跳里
-  必须同时带内置的 `disk`、`full` 以及 `agent` 或 `serve`,缺任一项判 `degraded`(`巡检缺项:…`)。按进程名找 Claude Code、Codex 不可靠——
+  10%)、`full`(免沙箱启动),由 `--require` 选择,默认 `agent,disk,full`。hub 的状态判定对非集群单元要求心跳里
+  必须同时带内置的 `disk`、`full` 以及 `agent` 或 `serve`,缺任一项判 `degraded`(`巡检缺项:…`);对下级集群心跳(`--cluster`,本身不跑本地内环)仅要求 `disk`,其内环容量由 `cluster.dispatchable > 0` 与 `cluster.host` 门控。按进程名找 Claude Code、Codex 不可靠——
   开发机上常有别的 claude/codex 进程(外环自己、Codex 的后台服务)——所以以 herdr 报告的
   窗格为准。心跳带 `agents`(每项只有 kind、status、pane);`receive` 只保留三个字段都是
   短的纯 token 的项。扩展检查为
@@ -198,3 +198,9 @@ Scenario: 心跳防重放(nonce、sent_at 偏差)、插件前缀防冒充、必�
   Given 已登记单元 m01
   When 提交畸形或偏差超 120 秒的 `sent_at`、不匹配/匹配的 `--expect-nonce`、同秒重放与旧时间戳心跳、仅含 `plugin:` 冒充项的心跳,以及 herdr 不可达或空窗格时的 `heartbeat`
   Then 非法/超偏差/错 nonce/重放心跳均以退出码 3 拒收,`check --expect-nonce` 错配退出 1,缺必选内置项判 `degraded`,herdr 失败或空窗格均 fail-closed 为 `unknown`
+
+Scenario: 下级集群心跳(`--cluster` + `--require disk`)仅要求 disk 巡检,非集群单元仍要求 agent/serve 与 full
+  Test: cluster_heartbeat_only_requires_disk_while_non_cluster_requires_agent_and_full
+  Given 已登记下级集群单元 `city-b` 与普通单元 `m01`
+  When 分别提交只含 `disk` 检查的 `--cluster` 心跳(`dispatchable: 1`)与普通心跳
+  Then `city-b` 判为 `healthy`(`dispatchable: true`, `check` 退出 0);`m01` 仍判 `degraded` 且原因为 `巡检缺项:agent/serve、full`(`check` 退出 1)

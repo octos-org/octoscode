@@ -1994,13 +1994,22 @@ fn evaluate(row: &Row, now: f64, stale_after: u64) -> Health {
         .iter()
         .filter_map(|c| c.get("name").and_then(Value::as_str))
         .collect();
+    let is_cluster = beat.get("cluster").is_some_and(Value::is_object);
     let mut missing = Vec::new();
-    if !check_names.contains("agent") && !check_names.contains("serve") {
-        missing.push("agent/serve");
-    }
-    for req in ["disk", "full"] {
-        if !check_names.contains(req) {
-            missing.push(req);
+    if is_cluster {
+        // A lower-cluster hub has no local inner-loop agent on itself; its
+        // capacity is gated by `cluster.dispatchable > 0` and `cluster.host`.
+        if !check_names.contains("disk") {
+            missing.push("disk");
+        }
+    } else {
+        if !check_names.contains("agent") && !check_names.contains("serve") {
+            missing.push("agent/serve");
+        }
+        for req in ["disk", "full"] {
+            if !check_names.contains(req) {
+                missing.push(req);
+            }
         }
     }
     if !missing.is_empty() {
