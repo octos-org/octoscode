@@ -1470,15 +1470,23 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
     );
 }
 
-/// Scenario: Antigravity (`agy`) 内环按启动参数判定完全访问、沙箱与冲突未知
+/// Scenario: 禁止将 agy 作为内环(心跳拒收 agy-only、混跑排除 agy、hub 拒收旧节点 agy 心跳、panes 标 disallowed)
 #[test]
-fn unit_heartbeat_inspects_agy_launch_permission() {
+fn unit_prohibits_agy_in_heartbeat_health_and_panes() {
     let hub = Hub::new();
     let ps = hub.dir.path().join("ps.txt");
     std::fs::write(&ps, "").unwrap();
 
-    let beat = |argv: &[&str]| -> String {
-        hub.set_agents(&[("ag", "agy", "idle", "w3:p1")], &[("w3:p1", argv)]);
+    // 1. agy-only unit: agent check fails with ToS prohibition, permission is none, agents list is empty.
+    for (kind, bin) in [
+        ("agy", "agy"),
+        ("antigravity", "/usr/local/bin/antigravity"),
+        ("antigravity-cli", "antigravity-cli"),
+    ] {
+        hub.set_agents(
+            &[("ag", kind, "idle", "w3:p1")],
+            &[("w3:p1", &[bin, "--dangerously-skip-permissions"])],
+        );
         let out = hub.run(&[
             "heartbeat",
             "--unit",
@@ -1490,52 +1498,106 @@ fn unit_heartbeat_inspects_agy_launch_permission() {
             "--ps-output",
             ps.to_str().unwrap(),
         ]);
-        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(out.status.success(), "{kind}: {}", stderr(&out));
         let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-        doc["permission"].as_str().unwrap().to_string()
-    };
+        assert_eq!(doc["permission"], "none", "{kind}: {doc}");
+        assert_eq!(doc["agents"], serde_json::json!([]), "{kind}: {doc}");
+        assert_eq!(doc["checks"][0]["name"], "agent");
+        assert_eq!(doc["checks"][0]["ok"], false, "{kind}: {doc}");
+        assert!(
+            doc["checks"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("禁止将 agy 作为内环使用"),
+            "{kind}: {doc}"
+        );
+        assert_eq!(doc["checks"][1]["name"], "full");
+        assert_eq!(doc["checks"][1]["ok"], false, "{kind}: {doc}");
+    }
 
-    assert_eq!(beat(&["agy", "--dangerously-skip-permissions"]), "full");
+    // 2. agy alongside a legitimate inner loop (codex): agy is excluded, codex passes cleanly.
+    hub.set_agents(
+        &[
+            ("ag", "agy", "working", "w3:p1"),
+            ("cx", "codex", "idle", "w3:p2"),
+        ],
+        &[
+            ("w3:p1", &["agy", "--dangerously-skip-permissions"]),
+            (
+                "w3:p2",
+                &["codex", "--dangerously-bypass-approvals-and-sandbox"],
+            ),
+        ],
+    );
+    let out = hub.run(&[
+        "heartbeat",
+        "--unit",
+        "m01",
+        "--require",
+        "agent,full",
+        "--disk-min-free",
+        "0",
+        "--ps-output",
+        ps.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["permission"], "full", "{doc}");
+    assert_eq!(doc["checks"][0]["ok"], true, "{doc}");
+    assert_eq!(doc["checks"][1]["ok"], true, "{doc}");
     assert_eq!(
-        beat(&[
-            "/usr/local/bin/antigravity",
-            "--dangerously-skip-permissions",
-            "--sandbox=false",
-            "--mode",
-            "auto"
-        ]),
-        "full"
+        doc["agents"],
+        serde_json::json!([{"kind": "codex", "status": "idle", "pane": "w3:p2"}]),
+        "{doc}"
+    );
+
+    // 3. Hub-side health defense against older nodes that still report agy-only heartbeats.
+    hub.register("m01", "mini-01", "aa:bb:cc:dd:ee:01");
+    let mut legacy_agy_beat = beat(
+        "m01",
+        "mini-01",
+        &["aa:bb:cc:dd:ee:01"],
+        &[("agent", true), ("disk", true), ("full", true)],
+    );
+    legacy_agy_beat["permission"] = serde_json::json!("full");
+    legacy_agy_beat["agents"] =
+        serde_json::json!([{"kind": "agy", "status": "idle", "pane": "w3:p1"}]);
+    assert!(hub.receive(&legacy_agy_beat).status.success());
+    let (state, why) = hub.state_of("m01", &[]);
+    assert_eq!(state, "degraded", "{why}");
+    assert!(why.contains("禁止将 agy 作为内环使用"), "{why}");
+    let chk = hub.run(&["check", "m01"]);
+    assert_eq!(chk.status.code(), Some(1), "{}", stderr(&chk));
+    assert!(
+        stderr(&chk).contains("禁止将 agy 作为内环使用"),
+        "{}",
+        stderr(&chk)
+    );
+
+    // 4. `olp unit panes` still lists agy panes with permission="disallowed" and attention=true even when working.
+    let panes_out = hub.run(&["panes", "--json", "--ps-output", ps.to_str().unwrap()]);
+    assert_eq!(panes_out.status.code(), Some(0), "{}", stderr(&panes_out));
+    let panes_doc: serde_json::Value = serde_json::from_str(&stdout(&panes_out)).unwrap();
+    assert_eq!(
+        panes_doc["panes"][0],
+        serde_json::json!({
+            "pane": "w3:p1",
+            "kind": "agy",
+            "status": "working",
+            "permission": "disallowed",
+            "attention": true,
+        })
     );
     assert_eq!(
-        beat(&["antigravity-cli", "--dangerously-skip-permissions"]),
-        "full"
+        panes_doc["panes"][1],
+        serde_json::json!({
+            "pane": "w3:p2",
+            "kind": "codex",
+            "status": "idle",
+            "permission": "full",
+            "attention": true,
+        })
     );
-    // Conflicting bypass + sandbox/plan -> unknown.
-    assert_eq!(
-        beat(&["agy", "--dangerously-skip-permissions", "--sandbox"]),
-        "unknown"
-    );
-    assert_eq!(
-        beat(&["agy", "--dangerously-skip-permissions", "--sandbox=true"]),
-        "unknown"
-    );
-    assert_eq!(
-        beat(&["agy", "--dangerously-skip-permissions", "--mode", "plan"]),
-        "unknown"
-    );
-    assert_eq!(
-        beat(&["agy", "--dangerously-skip-permissions", "--mode=plan"]),
-        "unknown"
-    );
-    // Explicitly sandboxed / plan mode -> sandboxed.
-    assert_eq!(beat(&["agy", "--sandbox"]), "sandboxed");
-    assert_eq!(beat(&["agy", "--sandbox=true"]), "sandboxed");
-    assert_eq!(beat(&["agy", "--mode", "plan"]), "sandboxed");
-    assert_eq!(beat(&["agy", "--mode=plan"]), "sandboxed");
-    // Unspecified / non-bypass modes -> unknown (settings.json decides).
-    assert_eq!(beat(&["agy"]), "unknown");
-    assert_eq!(beat(&["agy", "--sandbox=false"]), "unknown");
-    assert_eq!(beat(&["agy", "--mode=auto"]), "unknown");
 }
 
 /// Scenario: `olp unit panes` 只读巡检本机 herdr 内环窗格(汇总、权限、attention 标记与错误退出码)
@@ -1617,7 +1679,7 @@ fn unit_panes_inspects_hygiene_read_only() {
         serde_json::json!([
             {"pane": "w1:p1", "kind": "claude", "status": "working", "permission": "full", "attention": false},
             {"pane": "w1:p2", "kind": "codex", "status": "idle", "permission": "sandboxed", "attention": true},
-            {"pane": "w1:p3", "kind": "agy", "status": "done", "permission": "full", "attention": true},
+            {"pane": "w1:p3", "kind": "agy", "status": "done", "permission": "disallowed", "attention": true},
             {"pane": "w1:p4", "kind": "claude", "status": "blocked", "permission": "unknown", "attention": true},
             {"pane": "w1:p5", "kind": "octoscode", "status": "starting", "permission": "full", "attention": false},
         ])
@@ -1647,7 +1709,10 @@ fn unit_panes_inspects_hygiene_read_only() {
         txt.contains("w1:p2\tcodex\tidle\tsandboxed\tattention"),
         "{txt}"
     );
-    assert!(txt.contains("w1:p3\tagy\tdone\tfull\tattention"), "{txt}");
+    assert!(
+        txt.contains("w1:p3\tagy\tdone\tdisallowed\tattention"),
+        "{txt}"
+    );
     assert!(
         txt.contains("w1:p4\tclaude\tblocked\tunknown\tattention"),
         "{txt}"

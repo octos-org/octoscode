@@ -27,6 +27,7 @@ estimate: 1d
 - 健康:读 `olp unit` 的登记与心跳(`unit::health`),只有"正常"才派;未登记也拒绝。
   `--skip-health` 跳过健康与复验方两项。
 - 复验方:`--review` 里的每个名字,在单元最近一次心跳里——
+  - 禁止将 `agy` / `antigravity` / `antigravity-cli` 传给 `--impl` 或 `--review`(违反 Antigravity 消费级服务条款),参数校验直接退出码 2 拒绝。
   - 是它上报的复验 CLI(`reviewers`):必须已安装,且不是"未登录"(登录状态未知的放行);
   - 不是上报的 CLI,但 herdr 里有这种内环在跑(`agents`):放行;
   - 都不是:拒绝,说明"不在心跳里"。
@@ -142,3 +143,9 @@ Scenario: 原样重跑同一条 auto 派卡命令幂等复用原卡,不向第二
   Given 两台正常的空闲单元 m08、m09
   When 先带 --pane 与 --wake 执行 auto 派卡;再原样连续执行两次相同的 auto 派卡命令
   Then 带 --pane/--wake 退出码 2 且不写入;第一次写入 #1 给 m08(`dispatch:auto:...` 键),第二次在 m08 正忙、m09 空闲的情况下仍返回 #1、unit 为 m08、created 为 false,日志仅有一条 dispatched 事件
+
+Scenario: 派卡 CLI 拒绝将 agy 作为实现方(--impl)或复验方(--review)
+  Test: dispatch_rejects_disallowed_agy_impl_and_review
+  Given 一台正常单元 m07
+  When 分别以 `--impl agy`、`--impl antigravity`、`--review agy`、`--review codex,antigravity-cli` 及 `auto --impl agy` 派卡
+  Then 均以退出码 2 拒绝并提示禁止将 agy 作为内环或复验方使用,日志不写入

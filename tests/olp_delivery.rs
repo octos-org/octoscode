@@ -302,9 +302,13 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
 #[test]
 fn the_watcher_wakes_an_idle_pane_with_one_fixed_sentence() {
     let site = Site::new();
-    // Nothing waits: herdr is not touched.
+    // Nothing waits: only the read-only startup `agent list` guardrail runs; no wait/prompt.
     assert!(site.unit(&["watch", "w1:p1", "--once"]).status.success());
-    assert!(site.herdr_calls().is_empty());
+    assert!(
+        site.herdr_calls().iter().all(|c| c == "agent list"),
+        "{:?}",
+        site.herdr_calls()
+    );
 
     assert!(
         site.open("第一张", &["--unit", "m07", "--pane", "w1:p1"])
@@ -318,8 +322,13 @@ fn the_watcher_wakes_an_idle_pane_with_one_fixed_sentence() {
     );
     let out = site.unit(&["watch", "w1:p1", "--once"]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let delivery_calls: Vec<String> = site
+        .herdr_calls()
+        .into_iter()
+        .filter(|c| c != "agent list")
+        .collect();
     assert_eq!(
-        site.herdr_calls(),
+        delivery_calls,
         [
             "agent wait w1:p1 --until idle --until done --timeout 5000",
             "agent prompt w1:p1 有新派卡,请执行:octoscode olp remote inbox w1:p1,再按输出里的 next 领取、办理、回执 --wait --until working --until blocked --timeout 10000",

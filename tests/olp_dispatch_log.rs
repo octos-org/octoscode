@@ -784,3 +784,32 @@ fn auto_dispatch_retry_is_idempotent_and_rejects_pane_or_wake() {
     assert_eq!(retry_doc["key"], first_doc["key"]);
     assert_eq!(hub.events().len(), 1);
 }
+
+/// Scenario: 派卡 CLI 拒绝将 agy 作为实现方(--impl)或复验方(--review)
+#[test]
+fn dispatch_rejects_disallowed_agy_impl_and_review() {
+    let hub = Hub::new();
+    hub.unit("m07", true, &[("codex", true, true)], &["octoscode"]);
+
+    for (unit, extra) in [
+        ("m07", &["--impl", "agy", "--review", "codex"][..]),
+        ("m07", &["--impl", "antigravity", "--review", "codex"][..]),
+        ("m07", &["--review", "agy"][..]),
+        ("m07", &["--review", "codex,antigravity-cli"][..]),
+        ("auto", &["--impl", "agy", "--review", "codex"][..]),
+    ] {
+        let out = hub.dispatch(unit, "禁用 agy 派卡测试", extra);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{unit} {extra:?}: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("禁止将 agy 作为内环或复验方使用"),
+            "{unit} {extra:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert!(hub.events().is_empty());
+}

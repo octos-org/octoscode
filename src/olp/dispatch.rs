@@ -528,6 +528,17 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     if !single(&args.title) {
         return Err("--title 必须是非空的单行".to_string());
     }
+    if args
+        .implementer
+        .as_deref()
+        .is_some_and(unit::is_disallowed_inner_agent)
+        || args
+            .review
+            .iter()
+            .any(|r| unit::is_disallowed_inner_agent(r))
+    {
+        return Err("禁止将 agy 作为内环或复验方使用(违反 Antigravity 消费级服务条款)".to_string());
+    }
     for name in std::iter::once(&args.unit)
         .chain(&args.implementer)
         .chain(&args.review)
@@ -1195,6 +1206,30 @@ mod tests {
                 .err()
                 .expect("auto with --pane/--wake must fail");
             assert!(err.contains("--pane") || err.contains("--wake"), "{err}");
+        }
+
+        for bad in ["agy", "AGY", "antigravity", "antigravity-cli"] {
+            let impl_argv = [
+                "m07", "--log", "/tmp/log", "--title", "t", "--impl", bad, "--review", "codex",
+            ]
+            .map(str::to_string);
+            let err = parse(&impl_argv)
+                .err()
+                .expect("disallowed --impl must fail");
+            assert!(
+                err.contains("禁止将 agy 作为内环或复验方使用"),
+                "{bad}: {err}"
+            );
+
+            let rev_argv =
+                ["m07", "--log", "/tmp/log", "--title", "t", "--review", bad].map(str::to_string);
+            let err = parse(&rev_argv)
+                .err()
+                .expect("disallowed --review must fail");
+            assert!(
+                err.contains("禁止将 agy 作为内环或复验方使用"),
+                "{bad}: {err}"
+            );
         }
     }
 

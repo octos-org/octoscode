@@ -877,9 +877,20 @@ fn type_in(pane: &str, sentence: &str) -> Prompted {
     Prompted::Stalled
 }
 
+fn disallowed_pane_kind(pane: &str) -> Option<String> {
+    super::unit::pane_agent_kind(pane).filter(|kind| super::unit::is_disallowed_inner_agent(kind))
+}
+
 /// Says a sentence to the pane: by herdr when it follows the agent there;
 /// with `--typed`, typed in when herdr refuses and the pane is not blocked.
 fn say(pane: &str, sentence: &str, typed: bool, ready: bool) -> Option<Prompted> {
+    if let Some(kind) = disallowed_pane_kind(pane) {
+        eprintln!(
+            "olp remote watch: 拒绝向窗格 {pane} ({kind}) 投递 — {}",
+            super::unit::DISALLOWED_AGY_MSG
+        );
+        return Some(Prompted::Refused);
+    }
     let first = ready.then(|| prompt(pane, sentence));
     match first {
         Some(Prompted::Refused) | None
@@ -1252,6 +1263,15 @@ pub fn watch(argv: &[String]) -> i32 {
         eprintln!("{prog}: 找不到 HOME,无处记录已提醒过的卡");
         return 2;
     };
+    if let Some(p) = pane {
+        if let Some(kind) = disallowed_pane_kind(p) {
+            eprintln!(
+                "{prog}: 窗格 {p} 运行着 {kind} — {}",
+                super::unit::DISALLOWED_AGY_MSG
+            );
+            return 2;
+        }
+    }
     loop {
         let mut st: WatchState = std::fs::read_to_string(&state_path)
             .ok()

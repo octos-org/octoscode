@@ -189,11 +189,13 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 登记文件与心跳文件的格式不变,hub 换二进制不用重新登记。`OCTOSCODE_OLP_LEGACY=1` 改跑原脚本。
 `olp unit panes [--json]` 严格只读(绝不杀死或改动窗格):按 `herdr agent list` 与启动权限检查
 汇总本机内环窗格数量(`total`/`working`/`idle`/`done`/`blocked`/`other`)与逐窗格的
-`pane`/`kind`/`status`/`permission`/`attention`(`idle`/`done`/`blocked` 标为需关注);0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
+`pane`/`kind`/`status`/`permission`/`attention`(`idle`/`done`/`blocked` 或禁用的 `agy` 窗格标为需关注,其中 `agy` 的 `permission` 标为 `disallowed`);0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
 心跳的 `full` 权限检查同时支持 Pi 执行器(从 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json`
-读取启动记录,配合 `PI_OK_EXT` / `PI_OK_PKG` 白名单 fail-closed 校验)、Antigravity(`agy` / `antigravity` / `antigravity-cli`
-的 `--dangerously-skip-permissions`、`--sandbox` 与 `--mode plan` 校验)与 Codex 严格模式
+读取启动记录,配合 `PI_OK_EXT` / `PI_OK_PKG` 白名单 fail-closed 校验)与 Codex 严格模式
 (`--strict-codex` 或 `OLP_STRICT_CODEX=1`,仅认不含冲突或 `-c`/`--config` 参数的 `--dangerously-bypass-approvals-and-sandbox`)。
+**禁止将 `agy` / `antigravity` / `antigravity-cli` 作为 OctoLoop 内环或复验方**(违反 Google Antigravity
+消费级服务条款):心跳排除 `agy`(仅有 `agy` 时巡检失败)、hub 拒收旧节点仅含 `agy` 的心跳、`card dispatch`
+拒绝 `--impl`/`--review` 传 `agy`(退出 2)、`remote watch` 在启动和投递前均拒绝向 `agy` 窗格打字。
 还没迁移的脚本(派卡、汇总、提问、体检、保活)仍直接调用 `olp-unit.py`,所以脚本暂时保留。
 
 ### 2.4b 下级集群(relay)——把上级的一张卡拆成本地卡再交回

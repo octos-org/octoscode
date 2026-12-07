@@ -749,3 +749,106 @@ fn remote_ack_fail_on_blocked_exits_ten_after_recording() {
     let out = site.unit(&["progress", "1", "claimed", "--fail-on-blocked"]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
+
+/// Scenario: `remote watch` 拒绝监控或在投递前拒绝向运行 agy 的窗格打字
+#[test]
+fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
+    let site = Site::new(LOCAL);
+    let out = site.hub(
+        &[
+            "card",
+            "open",
+            "--log",
+            &site.log(),
+            "--title",
+            "agy 窗格投递拦截测试",
+            "--unit",
+            "m07",
+            "--pane",
+            "w1:p9",
+        ],
+        "正文\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // 1. Startup refusal: pane is already running `agy` -> exit 2, zero prompt/send-text calls.
+    let log_startup = site.dir.path().join("herdr-startup.log");
+    let herdr_agy = site.dir.path().join("herdr-agy");
+    std::fs::write(
+        &herdr_agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1 $2\" = 'agent list' ]; then\n  echo '{{\"result\":{{\"agents\":[{{\"name\":\"ag\",\"agent\":\"agy\",\"agent_status\":\"idle\",\"pane_id\":\"w1:p9\"}}]}}}}'\n  exit 0\nfi\nexit 0\n",
+            log_startup.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&herdr_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = site.unit_env(
+        &["watch", "w1:p9", "--once"],
+        &[
+            ("OLP_HERDR", herdr_agy.to_str().unwrap()),
+            (
+                "OLP_WATCH_STATE",
+                site.dir.path().join("watch-startup.json").to_str().unwrap(),
+            ),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("禁止将 agy 作为内环使用"),
+        "{}",
+        stderr(&out)
+    );
+    let startup_calls = std::fs::read_to_string(&log_startup).unwrap_or_default();
+    assert!(!startup_calls.contains("agent prompt"), "{startup_calls}");
+    assert!(!startup_calls.contains("pane send-text"), "{startup_calls}");
+
+    // 2. Mid-run switch: pane starts as `codex` (passes startup) then becomes `agy` before `say()`.
+    // Must refuse to type into it in both normal and `--typed` modes.
+    for (label, extra) in [("normal", &[][..]), ("typed", &["--typed"][..])] {
+        let log_mid = site.dir.path().join(format!("herdr-mid-{label}.log"));
+        let marker = site.dir.path().join(format!("mid-seen-{label}"));
+        let herdr_switch = site.dir.path().join(format!("herdr-switch-{label}"));
+        std::fs::write(
+            &herdr_switch,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\nif [ \"$1 $2\" = 'agent list' ]; then\n  if [ ! -e '{marker}' ]; then\n    touch '{marker}'\n    echo '{{\"result\":{{\"agents\":[{{\"name\":\"cx\",\"agent\":\"codex\",\"agent_status\":\"idle\",\"pane_id\":\"w1:p9\"}}]}}}}'\n  else\n    echo '{{\"result\":{{\"agents\":[{{\"name\":\"ag\",\"agent\":\"agy\",\"agent_status\":\"idle\",\"pane_id\":\"w1:p9\"}}]}}}}'\n  fi\n  exit 0\nfi\nif [ \"$1 $2\" = 'agent get' ]; then\n  echo '{{\"result\":{{\"agent\":{{\"agent_status\":\"idle\"}}}}}}'\n  exit 0\nfi\nexit 0\n",
+                log = log_mid.display(),
+                marker = marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&herdr_switch, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut args = vec!["watch", "w1:p9", "--once", "--idle-wait", "1"];
+        args.extend_from_slice(extra);
+        let out = site.unit_env(
+            &args,
+            &[
+                ("OLP_HERDR", herdr_switch.to_str().unwrap()),
+                (
+                    "OLP_WATCH_STATE",
+                    site.dir
+                        .path()
+                        .join(format!("watch-mid-{label}.json"))
+                        .to_str()
+                        .unwrap(),
+                ),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("拒绝向窗格 w1:p9 (agy) 投递")
+                && stderr(&out).contains("禁止将 agy 作为内环使用"),
+            "{label}: {}",
+            stderr(&out)
+        );
+        let mid_calls = std::fs::read_to_string(&log_mid).unwrap_or_default();
+        assert!(!mid_calls.contains("agent prompt"), "{label}: {mid_calls}");
+        assert!(
+            !mid_calls.contains("pane send-text"),
+            "{label}: {mid_calls}"
+        );
+    }
+}

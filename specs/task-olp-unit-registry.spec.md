@@ -48,9 +48,9 @@ estimate: 1d
   `--permission-mode bypassPermissions`,Codex 默认的
   `--dangerously-bypass-approvals-and-sandbox`、`--yolo`(若同时带冲突的 `-s`/`--sandbox`/`-a`/`--ask-for-approval`/`-p`/`--profile`/`--full-auto` 一律判为 `unknown`)、`--sandbox danger-full-access`(带 `--strict-codex` 或 `OLP_STRICT_CODEX=1` 时只认单独的 `--dangerously-bypass-approvals-and-sandbox` 且不含任何冲突、`-c`/`--config` 或 `--yolo` 开关,其余一律 `unknown`),
   Kimi Code 的 `-y`、`--yolo`、`--auto`(它没有沙箱,只有审批档;进程常被它自己改名为
-  `kimi-code` 且不带参数,那时读不到,按看不出来算),Antigravity(`kind: "agy"`,前景进程名 `agy` / `antigravity` / `antigravity-cli`)的 `--dangerously-skip-permissions`(若同时带 `--sandbox` / `--sandbox=true` / `--mode plan` 冲突则判 `unknown`;仅带 `--sandbox` / `--sandbox=true` / `--mode plan` 判 `sandboxed`;其余由 `settings.json` 决定,判 `unknown`),以及 Pi 执行器(`kind: "pi"`,因 Pi 会改写进程标题,改为读取 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json` 启动记录并 fail-closed 校验:拒绝符号链接/非常规文件、校验 `record.pid` 与前台进程 `pid` 一致、校验记录 `mtime` 落在 `[proc_start - 2s, proc_start + 60s]` 窗口内防 PID 复用、`record.env` 若存在须为对象且 `PI_CODING_AGENT_DIR` 不得非空、`record.argv` 须以 `pi` 开头且只含白名单标准参数以及经 `PI_OK_EXT` / `PI_OK_PKG` 放行的扩展/包,全部通过才判 `full`,否则 `unknown`)
+  `kimi-code` 且不带参数,那时读不到,按看不出来算),以及 Pi 执行器(`kind: "pi"`,因 Pi 会改写进程标题,改为读取 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json` 启动记录并 fail-closed 校验:拒绝符号链接/非常规文件、校验 `record.pid` 与前台进程 `pid` 一致、校验记录 `mtime` 落在 `[proc_start - 2s, proc_start + 60s]` 窗口内防 PID 复用、`record.env` 若存在须为对象且 `PI_CODING_AGENT_DIR` 不得非空、`record.argv` 须以 `pi` 开头且只含白名单标准参数以及经 `PI_OK_EXT` / `PI_OK_PKG` 放行的扩展/包,全部通过才判 `full`,否则 `unknown`)
   算完全访问;明确给了别的模式算沙箱;什么都没给算看不出来(权限可能在它们的配置文件里,
-  本工具不读),整机记为 `unknown`。`permission` 为 `full`(全带完全访问)、`sandboxed`
+  本工具不读),整机记为 `unknown`。**禁止将 `agy` / `antigravity` / `antigravity-cli` 作为内环**(违反 Google Antigravity 消费级服务条款第 6 条):心跳排除 `agy`(绝不判为 `full` 也不写入 `agents`);若单元仅有 `agy` 无其他可用内环,`agent` 巡检失败并提示 `禁止将 agy 作为内环使用(违反 Antigravity 消费级服务条款);请改用其他内环或 API Key`;若与合法内环(如 `codex`/`pi`)共存则仅上报合法内环;hub 侧 `health()` 对仅含 `agy` 的旧版心跳同样判为 `degraded`(不可派卡)。`permission` 为 `full`(全带完全访问)、`sandboxed`
   (都不带)、`mixed`、`none`(没有内环)、`unknown`(读不到进程表或 herdr,或有看不出来
   的内环)。`receive` 只接受这五个值,其余或
   缺失记为 `unknown`;`backends` 逐项清洗,未知字段丢弃。`status` 的文本与 JSON 都带这一
@@ -70,8 +70,7 @@ estimate: 1d
   一个独立命令,不嵌进写板脚本——是否派卡仍由大外环决定。
 - 窗格巡检:`panes [--json] [--strict-codex]`(单元侧)严格只读,绝不杀死或修改任何窗格。通过
   `herdr agent list`、`agent_permissions` 与(针对 `octoscode` 窗格的)`serve_permission` 列出每个内环窗格的 `pane`、`kind`、`status`、
-  `permission`(`full` / `sandboxed` / `mixed` / `none` / `unknown`)与 `attention`(`status` 为 `idle`、`done` 或
-  `blocked` 时为 `true`),并汇总 `total`、`working`、`idle`、`done`、`blocked`、`other` 计数
+  `permission`(`full` / `sandboxed` / `mixed` / `none` / `unknown` / `disallowed`,其中 `agy` 窗格仍列出并标为 `disallowed` 且 `attention: true`)与 `attention`(`status` 为 `idle`、`done`、`blocked` 或内环被禁用时为 `true`),并汇总 `total`、`working`、`idle`、`done`、`blocked`、`other` 计数
   (文本模式输出汇总与制表符分列表,`--json` 输出 `{"summary": {...}, "panes": [...]}`)。0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
 - 退出码:0 成功;1 `check` 未通过或 `panes` 读不到 herdr;2 用法或输入错误;3 心跳被拒收。
 - 不自动改派卡、不自动接管主审权锁、不恢复会话(写入文档)。
@@ -179,11 +178,11 @@ Scenario: Codex 冲突参数一律 fail-closed,--strict-codex/OLP_STRICT_CODEX �
   When 分别以默认模式、`--strict-codex` 与 `OLP_STRICT_CODEX=1` 运行心跳
   Then `--dangerously-bypass-approvals-and-sandbox` 或 `--yolo` 与任意冲突参数混用一律为 `unknown`;默认模式仍兼容 `--yolo` 与 `--sandbox danger-full-access`;严格模式只认纯净 `--dangerously-bypass-approvals-and-sandbox`(拒绝 `-c`/`--config` 与 `--yolo`),其余均为 `unknown`
 
-Scenario: Antigravity (`agy`) 内环按启动参数判定完全访问、沙箱与冲突未知
-  Test: unit_heartbeat_inspects_agy_launch_permission
-  Given 替身 herdr 报告 `agy` 内环(前景进程名 `agy`、`antigravity`、`antigravity-cli`)与不同启动参数组合
-  When 分别以 `--dangerously-skip-permissions`、与 `--sandbox`/`--mode plan` 冲突组合、仅 `--sandbox`/`--mode plan` 以及仅 `--sandbox=false`/`--mode auto` 运行心跳
-  Then 依次判为 `full`、`unknown`、`sandboxed` 与 `unknown`
+Scenario: 禁止将 agy 作为内环(心跳拒收 agy-only、混跑排除 agy、hub 拒收旧节点 agy 心跳、panes 标 disallowed)
+  Test: unit_prohibits_agy_in_heartbeat_health_and_panes
+  Given 替身 herdr 分别报告仅 `agy`/`antigravity`/`antigravity-cli`、与 `codex` 共存,以及 hub 收到旧版仅含 `agy` 的心跳
+  When 分别运行 `heartbeat`、在 hub 上 `receive`/`status`/`check`,并运行 `panes --json`
+  Then 仅 `agy` 时 `agent` 与 `full` 巡检失败、`agents` 为空、`permission` 为 `none`;与 `codex` 共存时排除 `agy` 且 `codex` 正常通过;旧版仅 `agy` 心跳在 hub 上判为 `degraded` 且 `check` 退出 1;`panes` 仍列出 `agy` 窗格并标 `permission: "disallowed"`、`attention: true`
 
 ### Rule: panes — 只读窗格巡检
 Scenario: `olp unit panes` 只读巡检本机 herdr 内环窗格(汇总、权限、attention 标记与错误退出码)

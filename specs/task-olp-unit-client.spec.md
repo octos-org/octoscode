@@ -27,6 +27,7 @@ hub 一侧(task-olp-unit-serve)规定了单元能做什么;本任务是单元上
   或设置 `OLP_FAIL_ON_BLOCKED=1` 时,仅当结果为 `blocked` 且已成功送达记录,在 stderr 提示
   `已记录 blocked 回执(退出码 10)` 并退出 10(`done`/`wontdo` 仍退出 0,拒收/用法/日志失败/断连仍返回 3/2/4/75)。
 - `remote progress <N> claimed | review <轮次> | rework <轮次> [说明…]`。
+- `remote watch <窗格>`:启动前及每次投递打字(`prompt` / `type_in`)前查 `herdr agent list`,若目标窗格运行 `agy` / `antigravity` / `antigravity-cli`,启动时直接以退出码 2 拒绝,运行中切换为 `agy` 时拒绝打字(`Refused`)并在 stderr 告警。
 - `remote mirror [--to <文件>]`(`OLP_MIRROR` / `mirror=`):向 hub 要上次之后的事件,追加到
   `<文件>.events.jsonl`,再把全部事件渲染成 `<文件>`(只读的 Markdown,只含本单元的卡)。两个
   文件都是整体替换。新的镜像路径从头取。
@@ -106,3 +107,9 @@ Scenario: `remote ack` 启用 `--fail-on-blocked` / `OLP_FAIL_ON_BLOCKED=1` 时,
   Given hub 日志里 #1 派给 m07、#2 派给 m08;单元配置 store = log、hub = local
   When 默认执行 `blocked` 回执,再分别用 `--fail-on-blocked` 与 `OLP_FAIL_ON_BLOCKED=1` 执行 `blocked`、`done`、`wontdo` 回执,以及对 #2 传 `--fail-on-blocked` 与对 `progress` 传 `--fail-on-blocked`
   Then 默认退出 0;启用后 `blocked` 仍写入 hub 日志并在 stderr 提示后退出 10;`done`/`wontdo` 退出 0;#2 仍由 hub 拒收退出 3 且不写入;`progress` 退出 2
+
+Scenario: `remote watch` 拒绝监控或在投递前拒绝向运行 agy 的窗格打字
+  Test: remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run
+  Given hub 日志里有一张派给 m07 窗格 `w1:p9` 的卡;替身 herdr 分别报告 `w1:p9` 启动时已是 `agy`,以及启动时是 `codex` 但投递前切换为 `agy`
+  When 分别执行 `remote watch w1:p9 --once` 及加 `--typed` 运行
+  Then 启动时即 `agy` 直接退出 2 且不打字;运行中切为 `agy` 时在普通与 `--typed` 模式下均拒绝打字(零 `agent prompt` / `pane send-text` 调用)并在 stderr 告警
