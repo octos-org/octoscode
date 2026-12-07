@@ -8,22 +8,13 @@
 //! release this client is built against ([`REQUIRED_OCTOS_RELEASE`]) into
 //! `~/.octos/bin`, on every platform octos ships a bundle for (Windows `.zip`,
 //! macOS/Linux `.tar.gz`). Pinning the exact release keeps client and server
-//! protocols matched — a package manager (`brew`/`npm`) installs whatever its
-//! `latest` tag is (for octos, a weeks-old STABLE), so it's only a fallback for
-//! a platform with no prebuilt bundle. We deliberately do NOT run octos's
-//! `install.sh` / `install.ps1`: those register a background `octos-serve`
-//! service (a `sudo` daemon on Unix, an `OctosServe` scheduled task on Windows),
-//! which a stdio client neither needs nor should trigger.
+//! protocols matched. Package managers are only used on platforms with no
+//! prebuilt bundle. We deliberately do NOT run octos's `install.sh` /
+//! `install.ps1`: those register a background service that stdio does not need.
 //!
-//! Two-channel note. octoscode itself now ships prereleases on channels separate
-//! from stable — npm's `next` dist-tag (`@octos-org/octoscode@next`) and a
-//! `octoscode-dev` Homebrew formula (stable stays `latest` / `octoscode`; see
-//! `dist-workspace.toml` and `cmd::update`). The octos SERVER installed HERE does
-//! NOT yet have that: its npm/brew publish only to `latest` / the stable formula,
-//! so a package manager can only ever fetch a stable server. That's another
-//! reason we pin the EXACT [`REQUIRED_OCTOS_RELEASE`] binary here rather than
-//! trusting `brew`/`npm` `latest`. Giving the server matching `@next` /
-//! `octos-serve-dev` channels (in the octos repo) is a tracked follow-up.
+//! The client's npm package is `@octos-org/octoscode`. The legacy npm fallback
+//! installs the separate Core server package, `@octos-org/octos`, which no
+//! longer receives new releases.
 //!
 //! We resolve octos against BOTH `PATH` and the installer dir `~/.octos/bin`.
 //! When it's usable only in that dir (not on `PATH`): on Unix we rewrite the
@@ -71,12 +62,9 @@ const OPT_OUT_ENV: &str = "OCTOSCODE_NO_AUTO_INSTALL";
 /// and drop it a release or two after the rename has settled.
 const OPT_OUT_ENV_LEGACY: &str = "OCTOS_TUI_NO_AUTO_INSTALL";
 
-/// Default Homebrew formula for the octos server, as `<user>/<tap>/<formula>`.
-/// This MUST reference the PUBLIC tap `octos-org/tap` (→ `github.com/octos-org/
-/// homebrew-tap`). The shorthand `octos-org/octos` instead makes brew auto-tap
-/// the PRIVATE `octos-org/homebrew-octos`, whose non-interactive clone dies with
-/// `could not read Username`. Override with [`BREW_FORMULA_ENV`].
-const DEFAULT_BREW_FORMULA: &str = "octos-org/tap/octos";
+/// Core publishes its formula in the Core repository, not in a homebrew-* repository.
+const CORE_REPO: &str = "https://github.com/octos-org/octos";
+const DEFAULT_BREW_FORMULA: &str = "octos-org/octos/octos";
 /// Env var overriding the Homebrew formula (to install a fork or a local tap).
 const BREW_FORMULA_ENV: &str = "OCTOSCODE_BREW_FORMULA";
 
@@ -305,13 +293,11 @@ fn resolve_backend(program: &str) -> Result<Resolved> {
 
     // Missing everywhere → install (binary-only) unless opted out.
     if opted_out() {
-        return Err(eyre!(
-            "octos backend not found and auto-install is disabled ({OPT_OUT_ENV} is set). \
-             Install the octos server: `brew install {}` or `npm install -g {}`, or point \
-             --endpoint at a running server.",
-            brew_formula(),
-            npm_package()
-        ));
+        return Err(eyre!(t!(
+            "backend_install.disabled",
+            opt = OPT_OUT_ENV,
+            url = server_release_page()
+        )));
     }
     run_installer()?;
 
@@ -326,23 +312,24 @@ fn resolve_backend(program: &str) -> Result<Resolved> {
             return Ok(Resolved::AtPath(dir));
         }
     }
-    Err(eyre!(
-        "installed octos, but no working octos >= {MIN_OCTOS_VERSION} is on PATH or in {}. \
-         Open a new terminal so PATH picks it up, then relaunch octoscode.",
-        install_dir_octos()
-            .and_then(|p| p.parent().map(|d| d.display().to_string()))
-            .unwrap_or_else(|| "~/.octos/bin".to_owned())
-    ))
+    let dir = install_dir_octos()
+        .and_then(|p| p.parent().map(|d| d.display().to_string()))
+        .unwrap_or_else(|| "~/.octos/bin".to_owned());
+    Err(eyre!(t!(
+        "backend_install.not_found_after_install",
+        version = MIN_OCTOS_VERSION,
+        dir = dir,
+        url = server_release_page()
+    )))
 }
 
 fn outdated_error(found: &str) -> eyre::Report {
-    eyre!(
-        "octos {found} is older than the {MIN_OCTOS_VERSION} this octoscode needs. \
-         Update the octos server (`brew upgrade {}` or `npm install -g {}@latest`), \
-         then relaunch.",
-        brew_formula(),
-        npm_package()
-    )
+    eyre!(t!(
+        "backend_install.outdated",
+        found = found,
+        version = MIN_OCTOS_VERSION,
+        url = server_release_page()
+    ))
 }
 
 /// Run `<candidate> --version` and classify it. `octos` (bare) resolves through
@@ -557,93 +544,96 @@ fn version_lt(a: &str, b: &str) -> bool {
     false
 }
 
-/// A package-manager install command: `program` + `args`, with `how` naming the
-/// manager for user-facing messages.
-struct InstallPlan {
+struct InstallPlan<'a> {
     program: &'static str,
-    args: Vec<String>,
-    how: &'static str,
+    steps: Vec<Vec<&'a str>>,
 }
 
-/// Choose the install command from package-manager availability and the
-/// (possibly overridden) identifiers. Pure — takes availability + identifiers as
-/// args, reading no env and probing nothing — so tests can assert the exact
-/// command without brew/npm installed. `brew` is preferred; `None` means neither
-/// manager is available.
-fn installer_plan(
+fn installer_plan<'a>(
     has_brew: bool,
     has_npm: bool,
-    brew_formula: &str,
-    npm_package: &str,
-) -> Option<InstallPlan> {
+    brew_formula: &'a str,
+    npm_package: &'a str,
+) -> Option<InstallPlan<'a>> {
     if has_brew {
+        let mut steps = Vec::new();
+        if brew_formula == DEFAULT_BREW_FORMULA {
+            // Without the explicit URL, brew looks for octos-org/homebrew-octos.
+            steps.push(vec!["tap", "octos-org/octos", CORE_REPO]);
+        }
+        steps.push(vec!["install", brew_formula]);
         Some(InstallPlan {
             program: "brew",
-            args: vec!["install".to_owned(), brew_formula.to_owned()],
-            how: "brew",
+            steps,
         })
     } else if has_npm {
         Some(InstallPlan {
             program: "npm",
-            args: vec![
-                "install".to_owned(),
-                "-g".to_owned(),
-                npm_package.to_owned(),
-            ],
-            how: "npm",
+            steps: vec![vec!["install", "-g", npm_package]],
         })
     } else {
         None
     }
 }
 
-/// Install octos **binary-only** via a package manager (never `install.sh`,
-/// which sets up a system service). Prefers `brew` (the [`DEFAULT_BREW_FORMULA`]
-/// tap), then `npm` ([`DEFAULT_NPM_PACKAGE`]) — both env-overridable. Errors with
-/// actionable guidance when neither is available. Inherits stdio so progress
-/// prints (called pre-raw-mode).
+fn server_release_page() -> String {
+    let tag = env_or(OCTOS_RELEASE_ENV, REQUIRED_OCTOS_RELEASE);
+    format!("{CORE_REPO}/releases/tag/{tag}")
+}
+
 fn run_installer() -> Result<()> {
-    // Prefer the pinned, exact-version bundle download on every platform octos
-    // ships a prebuilt bundle for. `brew`/`npm` install whatever their `latest`
-    // tag is — for octos that's a weeks-old STABLE — which leaves the client on a
-    // server too old for its protocol. The bundle is the pinned matching version.
-    // Package managers are only a fallback for a platform with no prebuilt bundle.
+    // Use the release paired with this client whenever a bundle exists.
     if bundle_asset_for_target().is_some() {
         return install_octos_bundle();
     }
 
     let (brew, npm) = (brew_formula(), npm_package());
     let Some(plan) = installer_plan(have("brew"), have("npm"), &brew, &npm) else {
-        return Err(eyre!(
-            "octos server not found: no prebuilt bundle for this platform and no supported \
-             installer (brew or npm) is available. Install octos (binary only, no service) \
-             with one of:\n  brew install {brew}\n  npm install -g {npm}\n\
-             then relaunch octoscode (or set --endpoint to a running server)."
-        ));
+        return Err(eyre!(t!(
+            "backend_install.no_manager",
+            url = server_release_page()
+        )));
     };
     eprintln!(
         "octoscode: octos backend not found; installing the octos server via {} \
          (set {OPT_OUT_ENV}=1 to skip)...",
-        plan.how
+        plan.program
     );
-    // On Windows `brew`/`npm` are `.cmd` shims, which a direct spawn can't
-    // execute; run them through `cmd /C` like the stdio transport does (codex).
-    let status = if cfg!(windows) {
-        Command::new("cmd")
-            .arg("/C")
-            .arg(plan.program)
-            .args(&plan.args)
-            .status()
-    } else {
-        Command::new(plan.program).args(&plan.args).status()
+    if plan.program == "npm" && npm == DEFAULT_NPM_PACKAGE {
+        eprintln!(
+            "{}",
+            t!(
+                "backend_install.frozen_npm",
+                package = npm,
+                url = server_release_page()
+            )
+        );
     }
-    .map_err(|err| eyre!("failed to launch {}: {err}", plan.program))?;
-    if !status.success() {
-        return Err(eyre!(
-            "{} could not install octos ({status}). Install the octos server manually \
-             (https://github.com/octos-org/octos) and relaunch.",
-            plan.program
-        ));
+    for args in plan.steps {
+        // On Windows the package manager may be a .cmd shim.
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", plan.program]);
+            cmd
+        } else {
+            Command::new(plan.program)
+        };
+        let failure = |reason: String| {
+            eyre!(t!(
+                "backend_install.command_failed",
+                program = plan.program,
+                action = args[0],
+                reason = reason,
+                url = server_release_page()
+            ))
+        };
+        let status = cmd
+            .args(&args)
+            .status()
+            .map_err(|err| failure(err.to_string()))?;
+        if !status.success() {
+            return Err(failure(status.to_string()));
+        }
     }
     Ok(())
 }
@@ -1281,40 +1271,38 @@ mod tests {
     }
 
     #[test]
-    fn installer_plan_brew_uses_the_public_tap_not_the_private_repo() {
-        // The default brew formula MUST be the PUBLIC octos-org/tap: the
-        // shorthand octos-org/octos auto-taps the PRIVATE homebrew-octos, whose
-        // non-interactive clone fails with `could not read Username`.
-        let plan = installer_plan(true, false, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE)
-            .expect("brew available → a plan");
-        assert_eq!(plan.program, "brew");
-        assert_eq!(plan.args, ["install", "octos-org/tap/octos"]);
-        assert_eq!(plan.how, "brew");
+    fn installer_plan_uses_the_core_tap_before_installing() {
+        let tap = [
+            "tap",
+            "octos-org/octos",
+            "https://github.com/octos-org/octos",
+        ];
+        let install = ["install", "octos-org/octos/octos"];
+        for has_npm in [false, true] {
+            let plan =
+                installer_plan(true, has_npm, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE).unwrap();
+            assert_eq!(plan.program, "brew");
+            assert_eq!(plan.steps, [tap.as_slice(), install.as_slice()]);
+        }
+        let custom = installer_plan(true, true, "acme/tap/octos", DEFAULT_NPM_PACKAGE).unwrap();
+        assert_eq!(custom.steps, [["install", "acme/tap/octos"]]);
     }
 
     #[test]
-    fn installer_plan_prefers_brew_then_npm_then_none() {
-        // npm fallback when brew is absent.
-        let plan = installer_plan(false, true, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE)
-            .expect("npm available → a plan");
-        assert_eq!(plan.program, "npm");
-        assert_eq!(plan.args, ["install", "-g", "@octos-org/octos"]);
-        assert_eq!(plan.how, "npm");
-        // brew wins when both are present.
-        let both = installer_plan(true, true, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE).unwrap();
-        assert_eq!(both.program, "brew");
-        // Neither manager → no plan (caller prints manual-install guidance).
+    fn installer_plan_preserves_npm_fallback_and_overrides() {
+        for package in [DEFAULT_NPM_PACKAGE, "@acme/octos"] {
+            let plan = installer_plan(false, true, DEFAULT_BREW_FORMULA, package).unwrap();
+            assert_eq!(plan.program, "npm");
+            assert_eq!(plan.steps, [["install", "-g", package]]);
+        }
+        assert_eq!(DEFAULT_NPM_PACKAGE, "@octos-org/octos");
         assert!(installer_plan(false, false, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE).is_none());
     }
 
     #[test]
-    fn installer_plan_threads_overridden_identifiers_into_the_command() {
-        // Decoupled identifiers flow straight into the command, so an operator
-        // can retarget a fork/local tap or registry without a rebuild.
-        let brew = installer_plan(true, false, "acme/tap/octos", "@acme/octos").unwrap();
-        assert_eq!(brew.args, ["install", "acme/tap/octos"]);
-        let npm = installer_plan(false, true, "acme/tap/octos", "@acme/octos").unwrap();
-        assert_eq!(npm.args, ["install", "-g", "@acme/octos"]);
+    fn outdated_backend_points_to_the_matching_core_release() {
+        let hint = outdated_error("0.9.0").to_string();
+        assert!(hint.contains(&server_release_page()));
     }
 
     #[test]

@@ -13,6 +13,7 @@ fn main() -> Result<()> {
     }
 
     let mut cli = Cli::parse()?;
+    rust_i18n::set_locale(cli.lang.code()); // Provisioning can report errors before the TUI starts.
     // Provision the `octos` server backend if a local stdio launch needs it and
     // it isn't installed — BEFORE the event loop claims the terminal, so the
     // installer's output prints cleanly. May rewrite `cli.stdio_command` to an
