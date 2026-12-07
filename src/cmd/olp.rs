@@ -678,6 +678,12 @@ const COMMANDS: &[Entry] = &[
         help: "互审:只读进度视图",
     },
     Entry {
+        group: "dashboard",
+        action: None,
+        target: Target::Rust(crate::olp::dashboard::run),
+        help: "只读全景监控台(HTTP/1.1 + SSE):卡、单元、事件流与交付指标",
+    },
+    Entry {
         group: "review",
         action: None,
         target: Target::Moved(
@@ -736,6 +742,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("log", Some("history")) => meta_of(Hub, no, no),
         ("log", Some("metrics")) => meta_of(Hub, no, no),
         ("log", Some("symptoms")) => meta_of(Hub, None, no),
+        ("dashboard", None) => meta_of(Hub, no, no),
         ("tune", None) => meta_of(Hub, None, None),
         ("relay", None) => meta_of(Hub, None, None),
         ("unit", None) | ("keepalive", None) | ("ask", None) => meta_of(Any, None, None),
@@ -780,7 +787,10 @@ fn describe(e: &Entry) -> serde_json::Value {
         "route": route,
         "summary": e.help,
         // The next word is the tool's own subcommand; its --help lists them.
-        "subcommands": e.action.is_none() && e.group != "init" && e.group != "doctor",
+        "subcommands": e.action.is_none()
+            && e.group != "init"
+            && e.group != "doctor"
+            && e.group != "dashboard",
         "runs_on": runs_on,
         "writes": m.as_ref().and_then(|m| m.writes),
         "needs_lease": m.as_ref().and_then(|m| m.needs_lease),

@@ -318,6 +318,17 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 | `olp review cargo …` | Rust(`src/olp/reviewcargo.rs`),原 `olp-review-evidence-cargo.py` | 任意 |
 | `olp review monitor …` | Rust(`src/olp/reviewmonitor.rs`),原 `olp-review-monitor.py` | 任意 |
 
+### 2.13 只读全景监控台(dashboard)
+
+| 新命令 | 现在的入口 | 在哪运行 |
+|---|---|---|
+| `olp dashboard --log <目录> [--units-dir <目录>] [--bind <host:port>] [--interval <秒>] [--stale-after <秒>] [--duty-project <目录>] [--auth <user:pass>]` | Rust(`src/olp/dashboard.rs`),零额外依赖纯 tokio HTTP/1.1 + SSE | hub |
+
+- **严格只读**:直接无锁读事件日志与单元登记/心跳文件,绝不写入 `--log`、`--units-dir`、任何锁文件,也不调用 `herdr`。
+- **路由**:`GET /`(内置面板 HTML)、`GET /api/snapshot`(完整 JSON 快照)、`GET /api/stream`(SSE 实时推送 `event: snapshot` + 每 15 秒 `: ping`)。
+- **鉴权**:`--auth <user:pass>` 或环境变量 `OLP_DASHBOARD_AUTH` 启用 HTTP Basic Auth(覆盖所有路由,未通过返回 `401` + `WWW-Authenticate: Basic realm="OctoLoop"`);绑定非回环地址且未配鉴权时在 stderr 给出告警。
+- **端口**:默认 `127.0.0.1:7788`,支持 `:0` / `127.0.0.1:0` 随机端口,启动后向 stdout 输出实际 `http://<addr>/`。
+
 ## 3. 写进系统里的命令
 
 git 钩子、单元工作仓库的 receivepack/uploadpack、保活任务、ssh 强制命令里写着一条

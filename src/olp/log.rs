@@ -803,6 +803,44 @@ impl Log {
         drop(lock);
         Ok(events)
     }
+
+    /// Lockless read-only full history: archive segments then active segments.
+    /// Never creates or opens the lock file, so it is safe on a strictly
+    /// read-only `--log` directory. Retries briefly if a concurrent compaction
+    /// retires a segment between directory listing and open.
+    pub fn history_readonly(&self) -> Result<Vec<Event>, LogError> {
+        for attempt in 0..3 {
+            let archive = self.dir.join(ARCHIVE_DIR);
+            let mut paths: std::collections::BTreeMap<u32, PathBuf> = segments_in(&archive)?
+                .into_iter()
+                .map(|index| (index, archive.join(segment_name(index))))
+                .collect();
+            for index in self.segments()? {
+                paths.insert(index, self.dir.join(segment_name(index)));
+            }
+            let mut events = Vec::new();
+            let mut head = 0u64;
+            let count = paths.len();
+            let mut retry = false;
+            for (position, path) in paths.values().enumerate() {
+                let active = position + 1 == count;
+                match read_segment(path, 0, 0, active, &mut head, |event| events.push(event)) {
+                    Ok(_) => {}
+                    Err(LogError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound && attempt < 2 =>
+                    {
+                        retry = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !retry {
+                return Ok(events);
+            }
+        }
+        Ok(Vec::new())
+    }
 }
 
 /// How many of the file's `len` bytes are whole lines: the end of its last

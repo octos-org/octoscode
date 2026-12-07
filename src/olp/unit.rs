@@ -156,9 +156,9 @@ fn check_unit_name(unit: &str) -> Result<&str, Fail> {
     }
 }
 
-fn load_registry() -> BTreeMap<String, Row> {
+fn load_registry_at(dir: &Path) -> BTreeMap<String, Row> {
     let mut rows = BTreeMap::new();
-    let Ok(text) = std::fs::read_to_string(registry_path()) else {
+    let Ok(text) = std::fs::read_to_string(dir.join("registry.tsv")) else {
         return rows;
     };
     for line in text.lines() {
@@ -176,6 +176,10 @@ fn load_registry() -> BTreeMap<String, Row> {
         }
     }
     rows
+}
+
+fn load_registry() -> BTreeMap<String, Row> {
+    load_registry_at(&units_dir())
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -1944,8 +1948,9 @@ pub struct Health {
     pub beat: Option<Value>,
 }
 
-fn evaluate(row: &Row, now: f64, stale_after: u64) -> Health {
-    let beat = std::fs::read_to_string(heartbeat_path(&row["unit"]))
+fn evaluate_at(dir: &Path, row: &Row, now: f64, stale_after: u64) -> Health {
+    let hb_path = dir.join("heartbeat").join(format!("{}.json", row["unit"]));
+    let beat = std::fs::read_to_string(hb_path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(|b| b.is_object() && b.get("received_at").is_some_and(Value::is_number));
@@ -2062,6 +2067,10 @@ fn evaluate(row: &Row, now: f64, stale_after: u64) -> Health {
     verdict(state, reasons, Some(beat))
 }
 
+fn evaluate(row: &Row, now: f64, stale_after: u64) -> Health {
+    evaluate_at(&units_dir(), row, now, stale_after)
+}
+
 /// The health of a registered unit; `None` when it is not registered.
 pub fn health(unit: &str, stale_after: u64) -> Option<Health> {
     load_registry()
@@ -2113,13 +2122,14 @@ fn reviewers_text(beat: &Value) -> String {
     }
 }
 
-/// One record per registered unit, as `status --json` lists them.
-pub fn report(stale_after: u64) -> Vec<Value> {
+/// One record per registered unit in `dir`, as `status --json` lists them.
+/// Strictly read-only: never creates files or locks.
+pub fn report_at(dir: &Path, stale_after: u64) -> Vec<Value> {
     let now = now_seconds();
-    load_registry()
+    load_registry_at(dir)
         .iter()
         .map(|(unit, row)| {
-            let h = evaluate(row, now, stale_after);
+            let h = evaluate_at(dir, row, now, stale_after);
             let beat = h.beat.as_ref();
             let of = |key: &str| {
                 beat.and_then(|b| b.get(key))
@@ -2151,6 +2161,11 @@ pub fn report(stale_after: u64) -> Vec<Value> {
             record
         })
         .collect()
+}
+
+/// One record per registered unit, as `status --json` lists them.
+pub fn report(stale_after: u64) -> Vec<Value> {
+    report_at(&units_dir(), stale_after)
 }
 
 /// The inner-loop kinds in a unit record, sorted, or `-`.
