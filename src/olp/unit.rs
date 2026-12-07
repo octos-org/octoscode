@@ -16,8 +16,8 @@
 //! herdr; 2 usage or input; 3 the heartbeat was refused (unit not registered,
 //! or not the unit this connection is allowed to speak for).
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,7 @@ const FIELDS: [&str; 7] = [
 ];
 const UNIQUE: [&str; 3] = ["hostname", "mac", "hostkey"];
 pub const DEFAULT_STALE: u64 = 180;
+const MAX_SENT_SKEW: f64 = 120.0;
 const MAX_HEARTBEAT_BYTES: usize = 256 * 1024;
 const USAGE_CODE: i32 = 2;
 const REJECTED: i32 = 3;
@@ -38,14 +39,14 @@ const USAGE: &str = "用法: octoscode olp unit <动作>
   hub 上:
     register <单元号> --hostname H --mac M [--hostkey FP] [--serial S] [--note T]
     set-state <单元号> online|offline
-    receive [--unit <单元号>]            从 stdin 读一条心跳并落盘
-    status [--json] [--stale-after 秒]   汇总每个单元的状态
-    check <单元号> [--stale-after 秒]    派卡前的检查:只有“正常”退出 0
-    where <单元号>                       输出 local 或 remote
+    receive [--unit <单元号>] [--expect-nonce N]   从 stdin 读一条心跳并落盘
+    status [--json] [--stale-after 秒]             汇总每个单元的状态
+    check <单元号> [--stale-after 秒] [--expect-nonce N]  派卡前的检查:只有“正常”退出 0
+    where <单元号>                                 输出 local 或 remote
   单元上:
     heartbeat --unit <单元号> [--require agent,disk,full] [--disk-min-free 百分比]
-              [--strict-codex] [--cluster <本集群的日志目录> [--duty-project <项目目录>]]
-        --strict-codex:Codex 只认 --dangerously-bypass-approvals-and-sandbox 且不含冲突开关(也可用 OLP_STRICT_CODEX=1)。
+              [--nonce N] [--strict-codex] [--cluster <本集群的日志目录> [--duty-project <项目目录>]]
+        --strict-codex:Codex 按生产严格启动文法判定完全访问(也可用 OLP_STRICT_CODEX=1)。
         --cluster:这台单元是一整个下级集群的 hub(docs/OLP_FEDERATION.md)。心跳另报本集群有几台单元、
         几台可派、在手几张上级卡和本地卡;给了 --duty-project 时再报主审权锁有没有人持有(主持在不在)。
         上级据此派卡:没有可派的本地单元、或主持不在时不派。
@@ -660,7 +661,8 @@ fn check_agent(agents: &Result<Vec<Agent>, String>) -> Check {
 }
 
 /// True if Codex argv carries any sandbox, approval, profile, or auto flag
-/// that conflicts with `--dangerously-bypass-approvals-and-sandbox`.
+/// that conflicts with `--dangerously-bypass-approvals-and-sandbox` (used in
+/// default non-strict mode).
 fn has_codex_conflict(argv: &[String]) -> bool {
     argv.iter().any(|a| {
         matches!(
@@ -675,14 +677,152 @@ fn has_codex_conflict(argv: &[String]) -> bool {
     })
 }
 
-/// True if Codex argv carries `-c` / `--config` overrides (which can override
-/// sandbox or approval policy under strict mode).
-fn has_codex_config_flag(argv: &[String]) -> bool {
-    argv.iter().any(|a| {
-        matches!(a.as_str(), "-c" | "--config")
-            || a.starts_with("--config=")
-            || (a.starts_with("-c") && !a.starts_with("--"))
+fn is_codex_cfg_key(key: &str) -> bool {
+    if matches!(
+        key,
+        "model_reasoning_effort" | "check_for_update_on_startup"
+    ) {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("mcp_servers.olp.") {
+        return !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    }
+    if let Some(inner) = key
+        .strip_prefix("projects.\"")
+        .and_then(|s| s.strip_suffix("\".trust_level"))
+    {
+        return !inner.is_empty() && !inner.contains('"');
+    }
+    false
+}
+
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => *c == b'-',
+        _ => matches!(c, b'0'..=b'9' | b'a'..=b'f'),
     })
+}
+
+/// Inspect Codex launch tokens for explicit sandbox or approval restrictions
+/// (last setting wins, matching production `codex_flags`).
+fn codex_explicit_restrictions(argv: &[String]) -> (Option<String>, Option<String>) {
+    let clean = |x: &str| x.trim_matches(['"', '\'', ' ']).to_string();
+    let mut sandbox: Option<String> = None;
+    let mut approval: Option<String> = None;
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let nxt = argv.get(i + 1).map(String::as_str);
+        if matches!(a, "--full-auto" | "--approve-for-me") {
+            sandbox = Some("workspace-write".to_string());
+            approval = Some("on-request".to_string());
+        } else if matches!(a, "-s" | "--sandbox") {
+            if let Some(v) = nxt {
+                sandbox = Some(clean(v));
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--sandbox=") {
+            sandbox = Some(clean(v));
+        } else if a.starts_with("-s") && !a.starts_with("--") && a.len() > 2 {
+            sandbox = Some(clean(a[2..].trim_start_matches('=')));
+        } else if matches!(a, "-a" | "--ask-for-approval") {
+            if let Some(v) = nxt {
+                approval = Some(clean(v));
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--ask-for-approval=") {
+            approval = Some(clean(v));
+        } else if a.starts_with("-a") && !a.starts_with("--") && a.len() > 2 {
+            approval = Some(clean(a[2..].trim_start_matches('=')));
+        } else if matches!(a, "-c" | "--config")
+            || a.starts_with("--config=")
+            || (a.starts_with("-c") && !a.starts_with("--") && a.len() > 2)
+        {
+            let kv = if matches!(a, "-c" | "--config") {
+                if let Some(v) = nxt {
+                    i += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            } else if let Some(v) = a.strip_prefix("--config=") {
+                Some(v)
+            } else {
+                Some(&a[2..])
+            };
+            if let Some(kv) = kv {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k.trim() {
+                        "sandbox_mode" => sandbox = Some(clean(v)),
+                        "approval_policy" => approval = Some(clean(v)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (sandbox, approval)
+}
+
+/// Production strict Codex grammar: `argv[0]` basename is `codex`, every token
+/// belongs to the allowed standard grammar (including `resume <uuid>` anywhere
+/// in argv, allowlisted `-c`/`--config <key>=<value>`, and `exec` output flags),
+/// and `--dangerously-bypass-approvals-and-sandbox` is present.
+fn codex_standard(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if Path::new(first).file_name().and_then(|n| n.to_str()) != Some("codex") {
+        return false;
+    }
+    let (mut seen_bypass, mut saw_exec, mut saw_resume) = (false, false, false);
+    let (mut i, n) = (1, argv.len());
+    while i < n {
+        let a = argv[i].as_str();
+        if matches!(
+            a,
+            "--no-daemon" | "--no-alt-screen" | "--dangerously-bypass-approvals-and-sandbox"
+        ) {
+            if a == "--dangerously-bypass-approvals-and-sandbox" {
+                seen_bypass = true;
+            }
+            i += 1;
+        } else if (matches!(a, "--model" | "-m" | "--cd" | "-C")
+            && i + 1 < n
+            && !argv[i + 1].starts_with('-'))
+            || (matches!(a, "-c" | "--config")
+                && i + 1 < n
+                && argv[i + 1]
+                    .split_once('=')
+                    .is_some_and(|(k, _)| is_codex_cfg_key(k)))
+        {
+            i += 2;
+        } else if a == "resume" && !saw_resume && !saw_exec && i + 1 < n && is_uuid(&argv[i + 1]) {
+            saw_resume = true;
+            i += 2;
+        } else if a == "exec" && !saw_exec && !saw_resume {
+            saw_exec = true;
+            i += 1;
+        } else if saw_exec
+            && (matches!(a, "--skip-git-repo-check" | "--json")
+                || (i == n - 1 && (!a.starts_with('-') || a == "-")))
+        {
+            i += 1;
+        } else if saw_exec && matches!(a, "--output-last-message" | "-o") && i + 1 < n {
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    seen_bypass
 }
 
 /// From the launch flags of a Claude Code, Codex or Kimi Code process; `None`
@@ -707,13 +847,20 @@ fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<
             value_of(&["--permission-mode"], "--permission-mode").map(|v| v == "bypassPermissions")
         }
         "codex" => {
+            if strict_codex {
+                let (sandbox, approval) = codex_explicit_restrictions(argv);
+                if approval.as_deref().is_some_and(|v| v != "never")
+                    || sandbox
+                        .as_deref()
+                        .is_some_and(|v| v != "danger-full-access")
+                {
+                    return Some(false);
+                }
+                return codex_standard(argv).then_some(true);
+            }
             let has_bypass = has("--dangerously-bypass-approvals-and-sandbox");
             let has_conflict = has_codex_conflict(argv);
             let has_yolo = has("--yolo");
-            if strict_codex {
-                let has_config = has_codex_config_flag(argv);
-                return (has_bypass && !has_conflict && !has_yolo && !has_config).then_some(true);
-            }
             if has_bypass || has_yolo {
                 return (!has_conflict).then_some(true);
             }
@@ -731,10 +878,46 @@ const PI_SHELLS: [&str; 9] = [
     "zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
 ];
 
+const PI_OK_OPTS: [&str; 11] = [
+    "--model",
+    "--provider",
+    "--session",
+    "--session-dir",
+    "--name",
+    "-n",
+    "--thinking",
+    "--session-id",
+    "--skill",
+    "--mode",
+    "--models",
+];
+
+const PI_OK_FLAGS: [&str; 10] = [
+    "--offline",
+    "--verbose",
+    "--no-skills",
+    "-ns",
+    "--no-approve",
+    "-na",
+    "--approve",
+    "-a",
+    "--print",
+    "-p",
+];
+
+const DEFAULT_PI_OK_EXT: [&str; 1] = ["herdr-agent-state.ts"];
+const DEFAULT_PI_OK_PKG: [&str; 1] = ["npm:pi-cc-extensions"];
+
 fn pi_launch_dir() -> PathBuf {
     env("OLP_PI_LAUNCH_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".octos/outer/pi-launch"))
+}
+
+fn pi_agent_dir() -> PathBuf {
+    env("OLP_PI_AGENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".pi/agent"))
 }
 
 fn parse_allowlist(raw: Option<&str>) -> Vec<String> {
@@ -744,6 +927,25 @@ fn parse_allowlist(raw: Option<&str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn allowlist_or_default(var: &str, defaults: &[&str]) -> Vec<String> {
+    match std::env::var(var) {
+        Ok(raw) => parse_allowlist(Some(&raw)),
+        Err(_) => defaults.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+fn pi_pkg_name(pkg: &str) -> &str {
+    match pkg.rsplit_once('@') {
+        Some((head, _)) if !head.is_empty() => head,
+        _ => pkg,
+    }
+}
+
+fn pi_pkg_allowed(pkg: &str, ok_pkg: &[String]) -> bool {
+    let want = pi_pkg_name(pkg);
+    ok_pkg.iter().any(|allowed| pi_pkg_name(allowed) == want)
 }
 
 /// Parse C-locale `ps -o lstart=` output (e.g. `Mon Dec  7 02:59:33 2026`)
@@ -780,16 +982,16 @@ fn process_start_epoch(proc_val: &Value, pid: u64) -> Option<f64> {
     }
 }
 
-/// Validate a Pi launch record (`<pi_launch_dir>/<pid>.json`) fail-closed:
-/// returns `Some(true)` (`full`) only when every integrity, PID, mtime, env,
-/// and argv check passes; otherwise `None` (`unknown`).
-fn pi_launch_permission(
-    record_path: &Path,
-    pid: u64,
-    proc_start_epoch: f64,
-    ok_ext: &[String],
-    ok_pkg: &[String],
-) -> Option<bool> {
+struct PiRecord {
+    argv: Vec<String>,
+    cwd: Option<String>,
+}
+
+/// Read and validate a Pi launch record (`<pi_launch_dir>/<pid>.json`)
+/// fail-closed: rejects symlinks, non-regular files, oversized files, PID
+/// mismatches, mtime outside `[proc_start - 2s, proc_start + 60s]`, non-empty
+/// top-level `pi_dir` or `env.PI_CODING_AGENT_DIR`, or invalid `argv`.
+fn pi_launch_record(record_path: &Path, pid: u64, proc_start_epoch: f64) -> Option<PiRecord> {
     if pid == 0 || !proc_start_epoch.is_finite() || proc_start_epoch <= 0.0 {
         return None;
     }
@@ -833,6 +1035,12 @@ fn pi_launch_permission(
     if obj.get("pid").and_then(Value::as_u64) != Some(pid) {
         return None;
     }
+    if let Some(pi_dir) = obj.get("pi_dir") {
+        let empty = pi_dir.is_null() || pi_dir.as_str().is_some_and(str::is_empty);
+        if !empty {
+            return None;
+        }
+    }
     if let Some(env_val) = obj.get("env") {
         let env_obj = env_val.as_object()?;
         if let Some(agent_dir) = env_obj.get("PI_CODING_AGENT_DIR") {
@@ -846,38 +1054,60 @@ fn pi_launch_permission(
     if argv_arr.is_empty() {
         return None;
     }
-    let argv: Vec<&str> = argv_arr
+    let argv: Vec<String> = argv_arr
         .iter()
-        .map(Value::as_str)
+        .map(|v| v.as_str().map(str::to_string))
         .collect::<Option<Vec<_>>>()?;
-    let bin_name = Path::new(argv[0]).file_name().and_then(|n| n.to_str())?;
+    let bin_name = Path::new(&argv[0]).file_name().and_then(|n| n.to_str())?;
     if bin_name != "pi" {
         return None;
     }
-    const STD_VALUE_FLAGS: [&str; 6] = [
-        "--model",
-        "--provider",
-        "--session",
-        "--session-dir",
-        "--name",
-        "--thinking",
-    ];
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(PiRecord { argv, cwd })
+}
+
+/// Evaluate Pi's launch argv against the production allowlist:
+/// - `--no-tools` / `-nt` / `--no-builtin-tools` / `--tools*` -> `Some(false)` (`sandboxed`)
+/// - Standard options (`PI_OK_OPTS`), boolean flags (`PI_OK_FLAGS`), and
+///   allowlisted `-e`/`--extension`/`--package`/`--pkg` -> `Some(true)` (`full`)
+/// - Anything else -> `None` (`unknown`)
+fn pi_argv_permission(argv: &[String], ok_ext: &[String], ok_pkg: &[String]) -> Option<bool> {
+    if argv.is_empty() {
+        return None;
+    }
+    if Path::new(&argv[0]).file_name().and_then(|n| n.to_str()) != Some("pi") {
+        return None;
+    }
+    if argv[1..].iter().any(|a| {
+        matches!(a.as_str(), "--no-tools" | "-nt" | "--no-builtin-tools")
+            || a.starts_with("--tools")
+    }) {
+        return Some(false);
+    }
     let mut i = 1;
     while i < argv.len() {
-        let arg = argv[i];
-        if STD_VALUE_FLAGS.contains(&arg) {
-            let val = argv.get(i + 1).copied()?;
+        let arg = argv[i].as_str();
+        if PI_OK_OPTS.contains(&arg) {
+            let val = argv.get(i + 1)?.as_str();
             if val.is_empty() || val.starts_with('-') {
                 return None;
             }
             i += 2;
             continue;
         }
+        if PI_OK_FLAGS.contains(&arg) {
+            i += 1;
+            continue;
+        }
         if let Some((flag, val)) = arg.split_once('=') {
             if val.is_empty() {
                 return None;
             }
-            if STD_VALUE_FLAGS.contains(&flag) {
+            if PI_OK_OPTS.contains(&flag) {
                 i += 1;
                 continue;
             }
@@ -889,7 +1119,7 @@ fn pi_launch_permission(
                 continue;
             }
             if matches!(flag, "--package" | "--pkg") {
-                if !ok_pkg.iter().any(|allowed| allowed == val) {
+                if !pi_pkg_allowed(val, ok_pkg) {
                     return None;
                 }
                 i += 1;
@@ -898,7 +1128,7 @@ fn pi_launch_permission(
             return None;
         }
         if matches!(arg, "-e" | "--extension") {
-            let val = argv.get(i + 1).copied()?;
+            let val = argv.get(i + 1)?.as_str();
             if val.is_empty() || !ok_ext.iter().any(|allowed| allowed == val) {
                 return None;
             }
@@ -906,8 +1136,8 @@ fn pi_launch_permission(
             continue;
         }
         if matches!(arg, "--package" | "--pkg") {
-            let val = argv.get(i + 1).copied()?;
-            if val.is_empty() || !ok_pkg.iter().any(|allowed| allowed == val) {
+            let val = argv.get(i + 1)?.as_str();
+            if val.is_empty() || !pi_pkg_allowed(val, ok_pkg) {
                 return None;
             }
             i += 2;
@@ -916,6 +1146,153 @@ fn pi_launch_permission(
         return None;
     }
     Some(true)
+}
+
+/// Project directory recorded on line 1 of the `--session` JSONL file Pi was
+/// launched with. `Some(None)` when no `--session` or file does not exist yet;
+/// `Some(Some(cwd))` when valid; `None` on any read/parse/missing-cwd failure.
+fn pi_session_cwd(argv: &[String]) -> Option<Option<String>> {
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let path = if a == "--session" {
+            Some(argv.get(i + 1)?.as_str())
+        } else {
+            a.strip_prefix("--session=")
+        };
+        if let Some(path) = path {
+            let file = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Some(None),
+                Err(_) => return None,
+            };
+            let mut reader = BufReader::new(file.take(MAX_HEARTBEAT_BYTES as u64 + 1));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.len() > MAX_HEARTBEAT_BYTES {
+                return None;
+            }
+            let head: Value = serde_json::from_str(&line).ok()?;
+            let cwd = head
+                .as_object()?
+                .get("cwd")?
+                .as_str()
+                .filter(|s| !s.is_empty())?;
+            return Some(Some(cwd.to_string()));
+        }
+        i += 1;
+    }
+    Some(None)
+}
+
+/// Returns `false` only when every global and project Pi extension directory
+/// and `settings.json` is verified to hold no tool restriction and only
+/// allowlisted extensions/packages; returns `true` (gated / fail-closed) on any
+/// unknown entry, non-empty project extension dir, missing cwd, or read/parse error.
+fn pi_tool_gates(cwds: &[&str], agent_dir: &Path, ok_ext: &[String], ok_pkg: &[String]) -> bool {
+    if cwds.is_empty() || cwds.iter().any(|c| c.is_empty()) {
+        return true;
+    }
+    match std::fs::read_dir(agent_dir.join("extensions")) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return true;
+                };
+                if !ok_ext.iter().any(|allowed| allowed == name) {
+                    return true;
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    for cwd in cwds {
+        match std::fs::read_dir(Path::new(cwd).join(".pi").join("extensions")) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    let mut settings_paths = vec![agent_dir.join("settings.json")];
+    for cwd in cwds {
+        settings_paths.push(Path::new(cwd).join(".pi").join("settings.json"));
+    }
+    for path in settings_paths {
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let Ok(Value::Object(cfg)) = serde_json::from_str::<Value>(&raw) else {
+            return true;
+        };
+        if cfg.contains_key("defaultTools") || cfg.contains_key("tools") {
+            return true;
+        }
+        if let Some(exts) = cfg.get("extensions") {
+            let empty = match exts {
+                Value::Null => true,
+                Value::Bool(b) => !*b,
+                Value::Array(a) => a.is_empty(),
+                Value::Object(m) => m.is_empty(),
+                Value::String(s) => s.is_empty(),
+                Value::Number(_) => false,
+            };
+            if !empty {
+                return true;
+            }
+        }
+        if let Some(pk) = cfg.get("packages").filter(|v| !v.is_null()) {
+            let Some(arr) = pk.as_array() else {
+                return true;
+            };
+            for item in arr {
+                let Some(pkg) = item.as_str() else {
+                    return true;
+                };
+                if !pi_pkg_allowed(pkg, ok_pkg) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validate a Pi launch record + optional session cwd + global/project tool gates.
+fn pi_launch_permission(
+    record_path: &Path,
+    pid: u64,
+    proc_start_epoch: f64,
+    proc_cwd: Option<&str>,
+    agent_dir: &Path,
+    ok_ext: &[String],
+    ok_pkg: &[String],
+) -> Option<bool> {
+    let rec = pi_launch_record(record_path, pid, proc_start_epoch)?;
+    let session_cwd = pi_session_cwd(&rec.argv)?;
+    let base_cwd = proc_cwd.filter(|s| !s.is_empty()).or(rec.cwd.as_deref());
+    let mut cwds: Vec<&str> = Vec::new();
+    if let Some(c) = base_cwd {
+        cwds.push(c);
+    }
+    if let Some(sc) = session_cwd.as_deref() {
+        if !cwds.contains(&sc) {
+            cwds.push(sc);
+        }
+    }
+    if pi_tool_gates(&cwds, agent_dir, ok_ext, ok_pkg) {
+        return None;
+    }
+    pi_argv_permission(&rec.argv, ok_ext, ok_pkg)
 }
 
 fn proc_base_name(p: &Value) -> Option<&str> {
@@ -969,15 +1346,18 @@ fn find_agent_proc<'a>(kind: &str, procs: &'a [Value]) -> Option<&'a Value> {
 /// Launch permission of each Claude Code / Codex / Kimi Code / Pi inner loop,
 /// read from the pane's foreground process (or launch record for Pi).
 fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, String, Option<bool>)> {
-    let ok_ext = parse_allowlist(env("PI_OK_EXT").as_deref());
-    let ok_pkg = parse_allowlist(env("PI_OK_PKG").as_deref());
+    let ok_ext = allowlist_or_default("PI_OK_EXT", &DEFAULT_PI_OK_EXT);
+    let ok_pkg = allowlist_or_default("PI_OK_PKG", &DEFAULT_PI_OK_PKG);
     let launch_dir = pi_launch_dir();
+    let agent_dir = pi_agent_dir();
     agents
         .iter()
-        .filter(|a| {
-            matches!(a.kind.as_str(), "claude" | "codex" | "kimi" | "pi") && !a.pane.is_empty()
-        })
+        .filter(|a| matches!(a.kind.as_str(), "claude" | "codex" | "kimi" | "pi"))
         .map(|a| {
+            if a.pane.is_empty() {
+                // An inner loop herdr cannot place in a pane is not verified: fail closed.
+                return (a.kind.clone(), String::new(), None);
+            }
             let result = herdr_json(&["pane", "process-info", "--pane", &a.pane]).ok();
             let proc_val = result
                 .as_ref()
@@ -991,8 +1371,17 @@ fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, Strin
                         .and_then(Value::as_u64)
                         .filter(|pid| *pid > 0)?;
                     let proc_start = process_start_epoch(p, pid)?;
+                    let proc_cwd = p.get("cwd").and_then(Value::as_str);
                     let record_path = launch_dir.join(format!("{pid}.json"));
-                    pi_launch_permission(&record_path, pid, proc_start, &ok_ext, &ok_pkg)
+                    pi_launch_permission(
+                        &record_path,
+                        pid,
+                        proc_start,
+                        proc_cwd,
+                        &agent_dir,
+                        &ok_ext,
+                        &ok_pkg,
+                    )
                 })
             } else {
                 proc_val
@@ -1165,7 +1554,7 @@ fn run_plugin_checks() -> Vec<Value> {
                 Err(RunError::Timeout) => (false, "超时(10 秒)".to_string()),
                 Err(RunError::Spawn(e)) => (false, format!("无法执行: {e}")),
             };
-            json!({"name": name, "ok": ok, "detail": detail})
+            json!({"name": format!("plugin:{name}"), "ok": ok, "detail": detail})
         })
         .collect()
 }
@@ -1212,6 +1601,7 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
             "--require",
             "--disk-min-free",
             "--ps-output",
+            "--nonce",
             "--cluster",
             "--duty-project",
         ],
@@ -1266,9 +1656,9 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         .collect();
     let others = agent_permissions(&usable_owned, strict_codex);
     let mut permission = combine_permission(octos_permission, &others);
-    if agents.is_err() && permission == "none" {
-        // No octos backend, and herdr could not say whether another kind of
-        // inner loop runs: that is not "none".
+    if agents.is_err() {
+        // herdr could not list the inner loops: a restricted one could be
+        // invisible, so nothing (not even a full octos backend) is "full".
         permission = "unknown";
     }
     let mut checks: Vec<Value> = required
@@ -1308,6 +1698,9 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         }).collect::<Vec<Value>>(),
         "reviewers": reviewer_status(),
     });
+    if let Some(nonce) = args.get("--nonce").filter(|n| !n.is_empty()) {
+        beat["nonce"] = json!(nonce);
+    }
     if let Some(cluster) = cluster {
         beat["cluster"] = cluster;
     }
@@ -1346,8 +1739,14 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn parse_sent_at(text: &str) -> Option<f64> {
+    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%SZ")
+        .ok()
+        .map(|dt| dt.and_utc().timestamp() as f64)
+}
+
 fn receive(argv: &[String]) -> Result<i32, Fail> {
-    let args = parse(argv, &["--unit"], &[])?;
+    let args = parse(argv, &["--unit", "--expect-nonce"], &[])?;
     if !args.rest.is_empty() {
         return usage_err(format!("多余的参数: {}", args.rest.join(" ")));
     }
@@ -1379,6 +1778,62 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
     }
     if !load_registry().contains_key(unit) {
         return Err(Fail(REJECTED, format!("单元未登记: {unit},拒收")));
+    }
+    let nonce = cut(beat.get("nonce").and_then(Value::as_str).unwrap_or(""), 64);
+    if let Some(expected) = args.get("--expect-nonce").filter(|n| !n.is_empty()) {
+        if nonce != expected {
+            return Err(Fail(
+                REJECTED,
+                "心跳不是这次拉取的应答(nonce 不符),拒收".to_string(),
+            ));
+        }
+    }
+    let sent_text = beat.get("sent_at").and_then(Value::as_str).unwrap_or("");
+    let Some(sent) = parse_sent_at(sent_text) else {
+        return Err(Fail(REJECTED, "心跳缺少合法的 sent_at,拒收".to_string()));
+    };
+    let now = now_seconds();
+    if (now - sent).abs() > MAX_SENT_SKEW {
+        return Err(Fail(
+            REJECTED,
+            format!(
+                "心跳 sent_at 与 hub 时钟相差超过 {} 秒(重放或时钟不准),拒收",
+                MAX_SENT_SKEW as u64
+            ),
+        ));
+    }
+    let hb_path = heartbeat_path(unit);
+    if let Some(parent) = hb_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_fail("建不了心跳目录", e))?;
+    }
+    let lock_path = hb_path.with_extension("json.lock");
+    let _lock = {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| io_fail("打不开心跳锁", e))?;
+        fs2::FileExt::lock_exclusive(&file).map_err(|e| io_fail("拿不到心跳锁", e))?;
+        file
+    };
+    if let Some(old) = std::fs::read_to_string(&hb_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        if let Some(prev) = old
+            .get("sent_at")
+            .and_then(Value::as_str)
+            .and_then(parse_sent_at)
+        {
+            let prev_nonce = old.get("nonce").and_then(Value::as_str).unwrap_or("");
+            if sent < prev || (sent == prev && (nonce.is_empty() || nonce == prev_nonce)) {
+                return Err(Fail(
+                    REJECTED,
+                    "心跳不比已存的新(乱序或重放),拒收".to_string(),
+                ));
+            }
+        }
     }
     // Only short, plain values of known fields reach the hub's files.
     let checks: Vec<Value> = list(&beat, "checks")
@@ -1466,6 +1921,7 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
         "hostname": norm_host(&text_of(beat.get("hostname"))),
         "macs": macs,
         "sent_at": cut(&text_of(beat.get("sent_at")), 40),
+        "nonce": nonce,
         "checks": checks,
         // The hub's clock: staleness is judged by it alone.
         "received_at": now_seconds(),
@@ -1473,8 +1929,7 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
     if let Some(cluster) = cluster {
         stored["cluster"] = cluster;
     }
-    write_atomic(&heartbeat_path(unit), &format!("{stored}\n"))
-        .map_err(|e| io_fail("写心跳失败", e))?;
+    write_atomic(&hb_path, &format!("{stored}\n")).map_err(|e| io_fail("写心跳失败", e))?;
     println!("received {unit}");
     Ok(0)
 }
@@ -1534,7 +1989,24 @@ fn evaluate(row: &Row, now: f64, stale_after: u64) -> Health {
             row["mac"]
         ));
     }
-    for c in list(&beat, "checks") {
+    let checks = list(&beat, "checks");
+    let check_names: BTreeSet<&str> = checks
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    let mut missing = Vec::new();
+    if !check_names.contains("agent") && !check_names.contains("serve") {
+        missing.push("agent/serve");
+    }
+    for req in ["disk", "full"] {
+        if !check_names.contains(req) {
+            missing.push(req);
+        }
+    }
+    if !missing.is_empty() {
+        reasons.push(format!("巡检缺项:{}", missing.join("、")));
+    }
+    for c in checks {
         if c.get("ok") != Some(&Value::Bool(true)) {
             let detail = c
                 .get("detail")
@@ -1777,12 +2249,23 @@ fn where_is(argv: &[String]) -> Result<i32, Fail> {
 }
 
 fn check(argv: &[String]) -> Result<i32, Fail> {
-    let args = parse(argv, &["--stale-after"], &[])?;
+    let args = parse(argv, &["--stale-after", "--expect-nonce"], &[])?;
     let [unit] = args.positionals(["<单元号>"])?;
     let unit = check_unit_name(unit)?;
-    let Some(h) = health(unit, args.stale_after()?) else {
+    let Some(mut h) = health(unit, args.stale_after()?) else {
         return usage_err(format!("单元未登记: {unit}"));
     };
+    if let Some(expected) = args.get("--expect-nonce").filter(|n| !n.is_empty()) {
+        let got = h
+            .beat
+            .as_ref()
+            .and_then(|b| b.get("nonce"))
+            .and_then(Value::as_str);
+        if got != Some(expected) {
+            h.state = "degraded";
+            h.reasons.push("存的心跳不是这次拉取的应答".to_string());
+        }
+    }
     if h.state == "healthy" {
         println!("{unit} 正常,可以派卡");
         return Ok(0);
@@ -1997,24 +2480,69 @@ mod tests {
         assert_eq!(full_access_flags("codex", &bypass, false), Some(true));
         assert_eq!(full_access_flags("codex", &bypass, true), Some(true));
 
-        // Conflicting flags with bypass always fail closed (even non-strict).
-        for conflict in [
+        // Real production shape (herdr-pane-process-info-sample): `resume <uuid>` anywhere in argv,
+        // `--no-daemon`, `--cd`, allowlisted `-c` keys, and `exec` subcommand.
+        for prod_ok in [
+            s(&[
+                "/opt/homebrew/bin/codex",
+                "resume",
+                "12345678-1234-5678-9abc-123456789abc",
+                "--no-daemon",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--cd",
+                "/tmp/work",
+            ]),
+            s(&[
+                "codex",
+                "--no-alt-screen",
+                "--model",
+                "gpt-5",
+                "-C",
+                "/tmp/work",
+                "-c",
+                "model_reasoning_effort=high",
+                "-c",
+                "check_for_update_on_startup=false",
+                "-c",
+                "mcp_servers.olp.url=http://127.0.0.1:9999",
+                "--config",
+                "projects.\"/tmp/work\".trust_level=trusted",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "resume",
+                "abcdef01-2345-6789-abcd-ef0123456789",
+            ]),
+            s(&[
+                "codex",
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                "/tmp/out.txt",
+                "-",
+            ]),
             s(&[
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
-                "-s",
-                "danger-full-access",
+                "exec",
+                "--output-last-message",
+                "/tmp/out.txt",
+                "run tests",
             ]),
+        ] {
+            assert_eq!(
+                full_access_flags("codex", &prod_ok, true),
+                Some(true),
+                "strict prod ok: {prod_ok:?}"
+            );
+        }
+
+        // Explicit restrictions in strict mode -> Some(false) (sandboxed).
+        for restricted in [
             s(&[
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--sandbox=workspace-write",
-            ]),
-            s(&[
-                "codex",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "-a",
-                "never",
             ]),
             s(&[
                 "codex",
@@ -2024,44 +2552,13 @@ mod tests {
             s(&[
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
-                "-p",
-                "work",
-            ]),
-            s(&[
-                "codex",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--profile=fast",
-            ]),
-            s(&[
-                "codex",
-                "--dangerously-bypass-approvals-and-sandbox",
                 "--full-auto",
             ]),
-        ] {
-            assert_eq!(
-                full_access_flags("codex", &conflict, false),
-                None,
-                "non-strict conflict: {conflict:?}"
-            );
-            assert_eq!(
-                full_access_flags("codex", &conflict, true),
-                None,
-                "strict conflict: {conflict:?}"
-            );
-        }
-
-        // Strict rejects --yolo and --sandbox danger-full-access; default keeps spec parity.
-        let yolo = s(&["codex", "--yolo"]);
-        assert_eq!(full_access_flags("codex", &yolo, false), Some(true));
-        assert_eq!(full_access_flags("codex", &yolo, true), None);
-
-        // --yolo combined with conflicting flags fails closed in default mode too.
-        let yolo_conflict = s(&["codex", "--yolo", "-s", "read-only"]);
-        assert_eq!(full_access_flags("codex", &yolo_conflict, false), None);
-        assert_eq!(full_access_flags("codex", &yolo_conflict, true), None);
-
-        // Strict mode also rejects -c / --config overrides alongside bypass.
-        for with_cfg in [
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--approve-for-me",
+            ]),
             s(&[
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
@@ -2078,34 +2575,84 @@ mod tests {
                 "--dangerously-bypass-approvals-and-sandbox",
                 "-csandbox_mode=read-only",
             ]),
+            s(&["codex", "--sandbox=workspace-write"]),
+            s(&["codex", "--yolo", "-s", "read-only"]),
         ] {
             assert_eq!(
-                full_access_flags("codex", &with_cfg, true),
-                None,
-                "strict config override: {with_cfg:?}"
-            );
-            assert_eq!(
-                full_access_flags("codex", &with_cfg, false),
-                Some(true),
-                "non-strict config: {with_cfg:?}"
+                full_access_flags("codex", &restricted, true),
+                Some(false),
+                "strict restricted: {restricted:?}"
             );
         }
 
-        let bypass_yolo = s(&[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--yolo",
-        ]);
-        assert_eq!(full_access_flags("codex", &bypass_yolo, false), Some(true));
-        assert_eq!(full_access_flags("codex", &bypass_yolo, true), None);
+        // Non-restricted unknown / disallowed forms in strict mode -> None (unknown).
+        for strict_unknown in [
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-s",
+                "danger-full-access",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-a",
+                "never",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-p",
+                "work",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--profile=fast",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "unknown_key=1",
+            ]),
+            s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+            ]),
+            s(&["codex", "--yolo"]),
+            s(&["codex", "--sandbox", "danger-full-access"]),
+            s(&["not-codex", "--dangerously-bypass-approvals-and-sandbox"]),
+        ] {
+            assert_eq!(
+                full_access_flags("codex", &strict_unknown, true),
+                None,
+                "strict unknown: {strict_unknown:?}"
+            );
+        }
 
-        let dfa = s(&["codex", "--sandbox", "danger-full-access"]);
-        assert_eq!(full_access_flags("codex", &dfa, false), Some(true));
-        assert_eq!(full_access_flags("codex", &dfa, true), None);
-
-        let ws = s(&["codex", "--sandbox=workspace-write"]);
-        assert_eq!(full_access_flags("codex", &ws, false), Some(false));
-        assert_eq!(full_access_flags("codex", &ws, true), None);
+        // Default (non-strict) mode keeps existing spec parity.
+        assert_eq!(
+            full_access_flags("codex", &s(&["codex", "--yolo"]), false),
+            Some(true)
+        );
+        assert_eq!(
+            full_access_flags("codex", &s(&["codex", "--yolo", "-s", "read-only"]), false),
+            None
+        );
+        assert_eq!(
+            full_access_flags(
+                "codex",
+                &s(&["codex", "--sandbox", "danger-full-access"]),
+                false
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            full_access_flags("codex", &s(&["codex", "--sandbox=workspace-write"]), false),
+            Some(false)
+        );
     }
 
     #[test]
@@ -2166,6 +2713,12 @@ mod tests {
     #[test]
     fn pi_launch_permission_validates_all_fail_closed_invariants() {
         let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("pi-agent");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let work_str = work_dir.to_str().unwrap();
+
         let write_rec = |name: &str, body: Value| -> (PathBuf, f64) {
             let p = dir.path().join(name);
             std::fs::write(&p, body.to_string()).unwrap();
@@ -2179,7 +2732,52 @@ mod tests {
             (p, mtime)
         };
 
-        // Valid minimal + standard flags.
+        // Production sample shape (modeled on pi-launch-sample.json): passes as Some(true).
+        let (p_prod, mtime_prod) = write_rec(
+            "49110.json",
+            json!({
+                "pid": 49110,
+                "cwd": work_str,
+                "argv": [
+                    "pi",
+                    "--provider", "octos-deepseek",
+                    "--model", "deepseek-flash",
+                    "--thinking", "high",
+                    "--session-id", "node0-task532-r1",
+                    "--session-dir", work_str,
+                    "--offline",
+                    "--no-approve",
+                    "--verbose",
+                    "--no-skills",
+                    "--skill", "/tmp/skills/octoloop"
+                ],
+                "exe": "~/.local/bin/pi",
+                "pi_dir": "",
+                "at": 1796303547.018633
+            }),
+        );
+        assert_eq!(
+            pi_launch_permission(&p_prod, 49110, mtime_prod, None, &agent_dir, &[], &[]),
+            Some(true)
+        );
+        // Non-empty top-level `pi_dir` -> fail closed.
+        let (p_pidir, mt) = write_rec(
+            "49111.json",
+            json!({"pid": 49111, "cwd": work_str, "argv": ["pi"], "pi_dir": "/tmp/other"}),
+        );
+        assert_eq!(
+            pi_launch_permission(&p_pidir, 49111, mt, Some(work_str), &agent_dir, &[], &[]),
+            None
+        );
+
+        // Missing cwd (neither proc_cwd nor rec.cwd) -> fail closed.
+        let (p_nocwd, mt) = write_rec("49112.json", json!({"pid": 49112, "argv": ["pi"]}));
+        assert_eq!(
+            pi_launch_permission(&p_nocwd, 49112, mt, None, &agent_dir, &[], &[]),
+            None
+        );
+
+        // Valid minimal + standard flags + mtime window [-2s, +60s].
         let (p, mtime) = write_rec(
             "4242.json",
             json!({
@@ -2188,73 +2786,231 @@ mod tests {
                 "env": {"PI_CODING_AGENT_DIR": ""}
             }),
         );
-        assert_eq!(pi_launch_permission(&p, 4242, mtime, &[], &[]), Some(true));
-        // Within [-2s, +60s]: proc_start = mtime + 1.5s -> mtime == proc_start - 1.5s (valid)
         assert_eq!(
-            pi_launch_permission(&p, 4242, mtime + 1.5, &[], &[]),
+            pi_launch_permission(&p, 4242, mtime, Some(work_str), &agent_dir, &[], &[]),
             Some(true)
         );
-        // Outside [-2s, +60s]: mtime < proc_start - 2s -> fail closed
-        assert_eq!(pi_launch_permission(&p, 4242, mtime + 3.0, &[], &[]), None);
-        // Outside [-2s, +60s]: mtime > proc_start + 60s -> fail closed
-        assert_eq!(pi_launch_permission(&p, 4242, mtime - 61.0, &[], &[]), None);
-        // PID mismatch -> fail closed
-        assert_eq!(pi_launch_permission(&p, 9999, mtime, &[], &[]), None);
+        assert_eq!(
+            pi_launch_permission(&p, 4242, mtime + 1.5, Some(work_str), &agent_dir, &[], &[]),
+            Some(true)
+        );
+        assert_eq!(
+            pi_launch_permission(&p, 4242, mtime + 3.0, Some(work_str), &agent_dir, &[], &[]),
+            None
+        );
+        assert_eq!(
+            pi_launch_permission(&p, 4242, mtime - 61.0, Some(work_str), &agent_dir, &[], &[]),
+            None
+        );
+        assert_eq!(
+            pi_launch_permission(&p, 9999, mtime, Some(work_str), &agent_dir, &[], &[]),
+            None
+        );
 
-        // Non-empty PI_CODING_AGENT_DIR -> fail closed
+        // Non-empty env.PI_CODING_AGENT_DIR / non-object env -> fail closed.
         let (p_env, mtime) = write_rec(
             "4243.json",
             json!({"pid": 4243, "argv": ["pi"], "env": {"PI_CODING_AGENT_DIR": "/tmp/custom"}}),
         );
-        assert_eq!(pi_launch_permission(&p_env, 4243, mtime, &[], &[]), None);
-
-        // Non-object env -> fail closed
+        assert_eq!(
+            pi_launch_permission(&p_env, 4243, mtime, Some(work_str), &agent_dir, &[], &[]),
+            None
+        );
         let (p_bad_env, mtime) = write_rec(
             "4244.json",
             json!({"pid": 4244, "argv": ["pi"], "env": "oops"}),
         );
         assert_eq!(
-            pi_launch_permission(&p_bad_env, 4244, mtime, &[], &[]),
+            pi_launch_permission(
+                &p_bad_env,
+                4244,
+                mtime,
+                Some(work_str),
+                &agent_dir,
+                &[],
+                &[]
+            ),
             None
         );
 
-        // Extensions & packages allowlist
+        // Explicit tool restriction flags -> Some(false) (sandboxed).
+        for restricted_argv in [
+            json!(["pi", "--no-tools"]),
+            json!(["pi", "-nt"]),
+            json!(["pi", "--no-builtin-tools"]),
+            json!(["pi", "--tools", "read"]),
+            json!(["pi", "--tools=read"]),
+        ] {
+            let (pr, mt) = write_rec(
+                "restricted.json",
+                json!({"pid": 5001, "argv": restricted_argv}),
+            );
+            assert_eq!(
+                pi_launch_permission(&pr, 5001, mt, Some(work_str), &agent_dir, &[], &[]),
+                Some(false),
+                "should mark sandboxed: {restricted_argv}"
+            );
+        }
+
+        // Extensions & packages allowlist on argv (including @version stripping).
         let (p_ext, mtime) = write_rec(
             "4245.json",
-            json!({"pid": 4245, "argv": ["pi", "-e", "ext-a", "--pkg=pkg-b"]}),
+            json!({"pid": 4245, "argv": ["pi", "-e", "ext-a", "--pkg=npm:pi-cc-extensions@1.2.3"]}),
         );
-        assert_eq!(pi_launch_permission(&p_ext, 4245, mtime, &[], &[]), None);
         assert_eq!(
-            pi_launch_permission(&p_ext, 4245, mtime, &s(&["ext-a"]), &s(&["pkg-b"])),
+            pi_launch_permission(&p_ext, 4245, mtime, Some(work_str), &agent_dir, &[], &[]),
+            None
+        );
+        assert_eq!(
+            pi_launch_permission(
+                &p_ext,
+                4245,
+                mtime,
+                Some(work_str),
+                &agent_dir,
+                &s(&["ext-a"]),
+                &s(&["npm:pi-cc-extensions"]),
+            ),
             Some(true)
         );
         assert_eq!(
-            pi_launch_permission(&p_ext, 4245, mtime, &s(&["ext-other"]), &s(&["pkg-b"])),
+            pi_launch_permission(
+                &p_ext,
+                4245,
+                mtime,
+                Some(work_str),
+                &agent_dir,
+                &s(&["ext-other"]),
+                &s(&["npm:pi-cc-extensions"]),
+            ),
             None
         );
 
-        // Unknown flag / missing value / positional -> fail closed
+        // Unknown flag / missing value / positional -> fail closed (None).
         for bad_argv in [
-            json!(["pi", "--tools", "read"]),
             json!(["pi", "--model"]),
+            json!(["pi", "--unknown-flag"]),
             json!(["pi", "extra-positional"]),
             json!(["not-pi", "--model", "x"]),
             json!([]),
         ] {
             let (pb, mt) = write_rec("bad.json", json!({"pid": 5000, "argv": bad_argv}));
             assert_eq!(
-                pi_launch_permission(&pb, 5000, mt, &[], &[]),
+                pi_launch_permission(&pb, 5000, mt, Some(work_str), &agent_dir, &[], &[]),
                 None,
                 "should reject {bad_argv}"
             );
         }
 
-        // Symlink record rejected
+        // Tool gates: allowlisted global extension & versioned package pass; unknown ones fail closed.
+        let ok_ext = s(&["herdr-agent-state.ts"]);
+        let ok_pkg = s(&["npm:pi-cc-extensions"]);
+        std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
+        std::fs::write(agent_dir.join("extensions/herdr-agent-state.ts"), "// ok").unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            json!({"packages": ["npm:pi-cc-extensions@1.0.11"]}).to_string(),
+        )
+        .unwrap();
+        assert!(!pi_tool_gates(&[work_str], &agent_dir, &ok_ext, &ok_pkg));
+
+        // Unknown global extension -> gated.
+        std::fs::write(agent_dir.join("extensions/gate.ts"), "// bad").unwrap();
+        assert!(pi_tool_gates(&[work_str], &agent_dir, &ok_ext, &ok_pkg));
+        std::fs::remove_file(agent_dir.join("extensions/gate.ts")).unwrap();
+
+        // Unknown package in settings.json -> gated.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            json!({"packages": ["npm:other-pkg@1.0.0"]}).to_string(),
+        )
+        .unwrap();
+        assert!(pi_tool_gates(&[work_str], &agent_dir, &ok_ext, &ok_pkg));
+
+        // defaultTools in project settings.json -> gated.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            json!({"packages": ["npm:pi-cc-extensions@2.0.0"]}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(work_dir.join(".pi")).unwrap();
+        std::fs::write(
+            work_dir.join(".pi/settings.json"),
+            json!({"defaultTools": ["read"]}).to_string(),
+        )
+        .unwrap();
+        assert!(pi_tool_gates(&[work_str], &agent_dir, &ok_ext, &ok_pkg));
+        std::fs::remove_file(work_dir.join(".pi/settings.json")).unwrap();
+
+        // Non-empty project .pi/extensions -> gated.
+        std::fs::create_dir_all(work_dir.join(".pi/extensions")).unwrap();
+        std::fs::write(work_dir.join(".pi/extensions/local.ts"), "// x").unwrap();
+        assert!(pi_tool_gates(&[work_str], &agent_dir, &ok_ext, &ok_pkg));
+        std::fs::remove_file(work_dir.join(".pi/extensions/local.ts")).unwrap();
+
+        // --session cwd inspection: missing session file ok, corrupt fails closed, valid session cwd is checked.
+        let missing_sess = dir.path().join("missing.jsonl");
+        assert_eq!(
+            pi_session_cwd(&s(&["pi", "--session", missing_sess.to_str().unwrap()])),
+            Some(None)
+        );
+        let bad_sess = dir.path().join("bad.jsonl");
+        std::fs::write(&bad_sess, "not json\n").unwrap();
+        assert_eq!(
+            pi_session_cwd(&s(&["pi", "--session", bad_sess.to_str().unwrap()])),
+            None
+        );
+        let sess_proj = dir.path().join("sess-proj");
+        std::fs::create_dir_all(sess_proj.join(".pi/extensions")).unwrap();
+        std::fs::write(sess_proj.join(".pi/extensions/gate.ts"), "// x").unwrap();
+        let good_sess = dir.path().join("good.jsonl");
+        std::fs::write(
+            &good_sess,
+            format!(
+                "{}\n",
+                json!({"type": "session", "cwd": sess_proj.to_str().unwrap()})
+            ),
+        )
+        .unwrap();
+        let (p_sess, mt_sess) = write_rec(
+            "4246.json",
+            json!({"pid": 4246, "cwd": work_str, "argv": ["pi", "--session", good_sess.to_str().unwrap()]}),
+        );
+        assert_eq!(
+            pi_launch_permission(
+                &p_sess,
+                4246,
+                mt_sess,
+                Some(work_str),
+                &agent_dir,
+                &ok_ext,
+                &ok_pkg,
+            ),
+            None
+        );
+        std::fs::remove_file(sess_proj.join(".pi/extensions/gate.ts")).unwrap();
+        assert_eq!(
+            pi_launch_permission(
+                &p_sess,
+                4246,
+                mt_sess,
+                Some(work_str),
+                &agent_dir,
+                &ok_ext,
+                &ok_pkg,
+            ),
+            Some(true)
+        );
+
+        // Symlink record rejected.
         #[cfg(unix)]
         {
             let link = dir.path().join("4242-link.json");
             std::os::unix::fs::symlink(&p, &link).unwrap();
-            assert_eq!(pi_launch_permission(&link, 4242, mtime, &[], &[]), None);
+            assert_eq!(
+                pi_launch_permission(&link, 4242, mtime, Some(work_str), &agent_dir, &[], &[]),
+                None
+            );
         }
     }
 

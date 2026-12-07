@@ -64,8 +64,21 @@ impl Hub {
             &["unit", "register", unit, "--hostname", &host, "--mac", &mac],
             "",
         );
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nonce = format!(
+            "n{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let beat = serde_json::json!({
-            "v": 1, "unit": unit, "hostname": host, "macs": [mac], "checks": [],
+            "v": 1, "unit": unit, "hostname": host, "macs": [mac],
+            "sent_at": sent_at,
+            "nonce": nonce,
+            "checks": [
+                {"name": "agent", "ok": true},
+                {"name": "disk", "ok": true},
+                {"name": "full", "ok": true},
+            ],
             "agents": [{"kind": "octoscode", "status": status, "pane": "w1:p1"}],
         });
         self.ok(&["unit", "receive"], &beat.to_string());

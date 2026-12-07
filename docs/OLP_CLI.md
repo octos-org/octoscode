@@ -180,9 +180,9 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 
 | 新命令 | 现在的入口 | 在哪运行 |
 |---|---|---|
-| `olp unit register\|set-state\|status\|check\|where …` | Rust(`src/olp/unit.rs`),原 `olp-unit.py` 同名子命令 | hub |
-| `olp unit receive [--unit U]` | Rust,原 `olp-unit.py receive` | hub(ssh 强制命令) |
-| `olp unit heartbeat --unit U [--require …] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
+| `olp unit register\|set-state\|status\|check [--expect-nonce N]\|where …` | Rust(`src/olp/unit.rs`),原 `olp-unit.py` 同名子命令 | hub |
+| `olp unit receive [--unit U] [--expect-nonce N]` | Rust,原 `olp-unit.py receive`(校验 `sent_at` ≤ 120s 偏差与防重放) | hub(ssh 强制命令) |
+| `olp unit heartbeat --unit U [--require …] [--nonce N] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
 | `olp unit panes [--json] [--strict-codex]` | Rust(`src/olp/unit.rs`):只读列出本机 herdr 内环窗格(状态、权限、是否需关注) | 单元 |
 | `olp unit host --pane <窗格> \| --label <标签> … -- <主持的启动命令>` | Rust(`src/olp/unithost.rs`,新增):主持的窗格里没有程序时重新启动它并送接班提示 | 单元 |
 
@@ -191,8 +191,10 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 汇总本机内环窗格数量(`total`/`working`/`idle`/`done`/`blocked`/`other`)与逐窗格的
 `pane`/`kind`/`status`/`permission`/`attention`(`idle`/`done`/`blocked` 或禁用的 `agy` 窗格标为需关注,其中 `agy` 的 `permission` 标为 `disallowed`);0 个窗格也退出 0,参数错误退出 2,`herdr agent list` 失败退出 1。
 心跳的 `full` 权限检查同时支持 Pi 执行器(从 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json`
-读取启动记录,配合 `PI_OK_EXT` / `PI_OK_PKG` 白名单 fail-closed 校验)与 Codex 严格模式
-(`--strict-codex` 或 `OLP_STRICT_CODEX=1`,仅认不含冲突或 `-c`/`--config` 参数的 `--dangerously-bypass-approvals-and-sandbox`)。
+读取启动记录,校验 `pi_dir`/`PI_CODING_AGENT_DIR`、生产白名单参数、`--session` 首行 `cwd` 与
+`${OLP_PI_AGENT_DIR:-~/.pi/agent}` / 项目 `.pi/` 工具门控,配合 `PI_OK_EXT` / `PI_OK_PKG` 放行)与 Codex 严格模式
+(`--strict-codex` 或 `OLP_STRICT_CODEX=1`,按生产严格启动文法支持 `--no-daemon`/`--cd`/任意位置 `resume <uuid>`/`exec`
+与白名单 `-c` 键,显式沙箱/审批限制判 `sandboxed`,其余判 `unknown`)。心跳插件巡检名一律带 `plugin:` 前缀,hub 要求必选内置项 `disk`、`full` 与 `agent`/`serve` 齐备,`receive` 在每单元锁内按 `sent_at`(±120s)与 `nonce` 防乱序与重放。
 **禁止将 `agy` / `antigravity` / `antigravity-cli` 作为 OctoLoop 内环或复验方**(违反 Google Antigravity
 消费级服务条款):心跳排除 `agy`(仅有 `agy` 时巡检失败)、hub 拒收旧节点仅含 `agy` 的心跳、`card dispatch`
 拒绝 `--impl`/`--review` 传 `agy`(退出 2)、`remote watch` 在启动和投递前均拒绝向 `agy` 窗格打字。

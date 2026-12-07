@@ -73,9 +73,21 @@ impl Hub {
             "",
         );
         assert!(out.status.success(), "{}", stderr(&out));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nonce = format!(
+            "n{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let mut beat = serde_json::json!({
             "v": 1, "unit": unit, "hostname": host, "macs": [mac],
-            "checks": [{"name": "disk", "ok": checks_ok, "detail": "空闲 3%"}],
+            "sent_at": sent_at,
+            "nonce": nonce,
+            "checks": [
+                {"name": "agent", "ok": true, "detail": "ok"},
+                {"name": "disk", "ok": checks_ok, "detail": "空闲 3%"},
+                {"name": "full", "ok": true, "detail": "ok"},
+            ],
             "reviewers": reviewers.iter().map(|(kind, installed, logged_in)| {
                 serde_json::json!({"kind": kind, "installed": installed, "logged_in": logged_in})
             }).collect::<Vec<_>>(),

@@ -108,8 +108,9 @@ impl Hub {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
+        let sent_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
         let beat = format!(
-            "{{\"v\":1,\"unit\":\"{unit}\",\"hostname\":\"{unit}\",\"macs\":[\"{mac}\"],\"checks\":[{{\"name\":\"disk\",\"ok\":true}}]}}"
+            "{{\"v\":1,\"unit\":\"{unit}\",\"hostname\":\"{unit}\",\"macs\":[\"{mac}\"],\"sent_at\":\"{sent_at}\",\"checks\":[{{\"name\":\"agent\",\"ok\":true}},{{\"name\":\"disk\",\"ok\":true}},{{\"name\":\"full\",\"ok\":true}}]}}"
         );
         let mut child = self
             .python("olp-unit.py")

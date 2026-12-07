@@ -32,32 +32,33 @@ estimate: 1d
 - 巡检项:内置 `agent`(herdr 里至少有一个内环,任何一种:octoscode、Claude Code、
   Codex;以 `herdr agent list` 为准,`OLP_HERDR` 可指定 herdr)、`serve`(有 `octos serve`
   进程,只适用于 octos 内环)与 `disk`(HOME 所在磁盘空闲比例 ≥ `--disk-min-free`,默认
-  10%),由 `--require` 选择,默认 `agent,disk`。按进程名找 Claude Code、Codex 不可靠——
+  10%)、`full`(免沙箱启动),由 `--require` 选择,默认 `agent,disk,full`。hub 的状态判定要求心跳里
+  必须同时带内置的 `disk`、`full` 以及 `agent` 或 `serve`,缺任一项判 `degraded`(`巡检缺项:…`)。按进程名找 Claude Code、Codex 不可靠——
   开发机上常有别的 claude/codex 进程(外环自己、Codex 的后台服务)——所以以 herdr 报告的
   窗格为准。心跳带 `agents`(每项只有 kind、status、pane);`receive` 只保留三个字段都是
   短的纯 token 的项。扩展检查为
   `${OLP_UNIT_CHECKS_DIR:-~/.octos/outer/unit-checks.d}` 下的可执行文件,退出 0 为通过,
-  stdout 第一行为说明,10 秒超时。集群方案里"循环是否暂停、双哨是否在位、fallbacks 是否已
+  stdout 第一行为说明,10 秒超时,落盘名一律加 `plugin:` 前缀防止冒充内置项。集群方案里"循环是否暂停、双哨是否在位、fallbacks 是否已
   快照"这几项要读会话内的权威状态面,脚本读不到,留给扩展检查,本任务不实现。
 - 启动权限:心跳带 `permission` 与 `backends`。读进程表(`ps -axo pid=,command=`),只算
   argv[0] 的文件名是 `octos` 或 `octos-<后缀>` 且 argv[1] 是 `serve` 的进程——TUI 把同样的
   字样放在一个参数里,不算后端。每个后端只取 `--danger-full-access` 与 `--solo` 两个开关,
   命令行的其余部分不进心跳。只有带 `--solo` 的后端参与权限判定:不带 `--solo` 的 serve
-  拿不到权限档,是机器上别的常驻服务,照样列进 `backends`,但不算内环。Claude Code 与 Codex 内环的启动参数取自 `herdr pane
+  拿不到权限档,是机器上别的常驻服务,照样列进 `backends`,但不算内环。若 `herdr` 读取失败,
+  `permission` 一律为 `unknown`(即使存在满权限 octos 后端);若 `claude`/`codex`/`kimi`/`pi` 内环
+  上报空 `pane`,同样 fail-closed 判 `unknown`。Claude Code 与 Codex 内环的启动参数取自 `herdr pane
   process-info`(窗格前台进程的 argv):Claude Code 的 `--dangerously-skip-permissions`、
   `--permission-mode bypassPermissions`,Codex 默认的
-  `--dangerously-bypass-approvals-and-sandbox`、`--yolo`(若同时带冲突的 `-s`/`--sandbox`/`-a`/`--ask-for-approval`/`-p`/`--profile`/`--full-auto` 一律判为 `unknown`)、`--sandbox danger-full-access`(带 `--strict-codex` 或 `OLP_STRICT_CODEX=1` 时只认单独的 `--dangerously-bypass-approvals-and-sandbox` 且不含任何冲突、`-c`/`--config` 或 `--yolo` 开关,其余一律 `unknown`),
+  `--dangerously-bypass-approvals-and-sandbox`、`--yolo`(若同时带冲突的 `-s`/`--sandbox`/`-a`/`--ask-for-approval`/`-p`/`--profile`/`--full-auto` 一律判为 `unknown`)、`--sandbox danger-full-access`;带 `--strict-codex` 或 `OLP_STRICT_CODEX=1` 时按生产严格启动文法判定:显式沙箱/审批限制(`--full-auto`、`--approve-for-me`、非 `danger-full-access` 的 `-s`/`--sandbox`/`-c sandbox_mode=`、非 `never` 的 `-a`/`--ask-for-approval`/`-c approval_policy=`)判 `sandboxed`,仅 `argv[0]` 为 `codex`、带 `--dangerously-bypass-approvals-and-sandbox` 且全部参数均属白名单文法(`--no-daemon`、`--no-alt-screen`、`--model`/`-m`、`--cd`/`-C`、白名单 `-c`/`--config` 键 `model_reasoning_effort`/`check_for_update_on_startup`/`mcp_servers.olp.*`/`projects."…".trust_level`、任意位置的 `resume <uuid>` 及 `exec` 输出子参数)时判 `full`,其余一律 `unknown`,
   Kimi Code 的 `-y`、`--yolo`、`--auto`(它没有沙箱,只有审批档;进程常被它自己改名为
-  `kimi-code` 且不带参数,那时读不到,按看不出来算),以及 Pi 执行器(`kind: "pi"`,因 Pi 会改写进程标题,改为读取 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json` 启动记录并 fail-closed 校验:拒绝符号链接/非常规文件、校验 `record.pid` 与前台进程 `pid` 一致、校验记录 `mtime` 落在 `[proc_start - 2s, proc_start + 60s]` 窗口内防 PID 复用、`record.env` 若存在须为对象且 `PI_CODING_AGENT_DIR` 不得非空、`record.argv` 须以 `pi` 开头且只含白名单标准参数以及经 `PI_OK_EXT` / `PI_OK_PKG` 放行的扩展/包,全部通过才判 `full`,否则 `unknown`)
+  `kimi-code` 且不带参数,那时读不到,按看不出来算),以及 Pi 执行器(`kind: "pi"`,因 Pi 会改写进程标题,改为读取 `${OLP_PI_LAUNCH_DIR:-~/.octos/outer/pi-launch}/<pid>.json` 启动记录并 fail-closed 校验:拒绝符号链接/非常规文件、校验 `record.pid` 与前台进程 `pid` 一致、校验记录 `mtime` 落在 `[proc_start - 2s, proc_start + 60s]` 窗口内防 PID 复用、顶层 `pi_dir` 与 `env.PI_CODING_AGENT_DIR` 均不得非空、显式工具限制参数 `--no-tools`/`-nt`/`--no-builtin-tools`/`--tools*` 判 `sandboxed`、`record.argv` 须以 `pi` 开头且只含白名单选项/标志以及经 `PI_OK_EXT`(默认 `herdr-agent-state.ts`) / `PI_OK_PKG`(默认 `npm:pi-cc-extensions`,按 `@version` 前的包名比对)放行的扩展/包,并递归检查 `--session` 首行 `cwd` 与全局(`${OLP_PI_AGENT_DIR:-~/.pi/agent}`)/项目 `.pi/extensions` 与 `settings.json` 不含未放行扩展/包或 `defaultTools`/`tools`,全部通过才判 `full`,否则 `unknown`)
   算完全访问;明确给了别的模式算沙箱;什么都没给算看不出来(权限可能在它们的配置文件里,
   本工具不读),整机记为 `unknown`。**禁止将 `agy` / `antigravity` / `antigravity-cli` 作为内环**(违反 Google Antigravity 消费级服务条款第 6 条):心跳排除 `agy`(绝不判为 `full` 也不写入 `agents`);若单元仅有 `agy` 无其他可用内环,`agent` 巡检失败并提示 `禁止将 agy 作为内环使用(违反 Antigravity 消费级服务条款);请改用其他内环或 API Key`;若与合法内环(如 `codex`/`pi`)共存则仅上报合法内环;hub 侧 `health()` 对仅含 `agy` 的旧版心跳同样判为 `degraded`(不可派卡)。`permission` 为 `full`(全带完全访问)、`sandboxed`
   (都不带)、`mixed`、`none`(没有内环)、`unknown`(读不到进程表或 herdr,或有看不出来
   的内环)。`receive` 只接受这五个值,其余或
   缺失记为 `unknown`;`backends` 逐项清洗,未知字段丢弃。`status` 的文本与 JSON 都带这一
   项。它是单元自报的告知信息:不参与健康判定,不是安全边界。
-- 接收:`receive` 从 stdin 读一条心跳(上限 256 KiB),单元必须已登记;带 `--unit` 时心跳
-  自报的单元号必须与它一致。字段逐个清洗后落盘到 `heartbeat/<单元号>.json`,并写入 hub
-  时钟的 `received_at`。`ok` 只有 JSON `true` 才算通过。
+- 接收与防重放:`receive [--unit U] [--expect-nonce N]` 从 stdin 读一条心跳(上限 256 KiB),单元必须已登记;带 `--unit` 时心跳自报的单元号必须与它一致;带 `--expect-nonce` 时心跳 `nonce` 必须一致。校验 `sent_at`(UTC `%Y-%m-%dT%H:%M:%SZ`)与 hub 时钟之差不超过 120 秒;在按单元独占锁(`heartbeat/<单元号>.json.lock`)下拒绝乱序或重放(`sent < prev` 或同秒且 `nonce` 为空或重复),清洗字段与 `nonce`(上限 64 字符)后落盘并写入 hub 时钟的 `received_at`。`heartbeat --nonce N` 生成带 nonce 的心跳,`check <U> --expect-nonce N` 核对已落盘心跳的 `nonce`。`ok` 只有 JSON `true` 才算通过。
 - 信任模型:信任锚是 ssh——hub 的 `authorized_keys` 给每个单元的密钥配强制命令
   `olp-unit.py receive --unit <U>`,一个单元无法冒充另一个。网卡地址与主机名的核对用来发现
   接错线、换了机器之类的问题,不是安全凭据。主机密钥指纹只登记并保证唯一,供 hub → 单元
@@ -190,3 +191,10 @@ Scenario: `olp unit panes` 只读巡检本机 herdr 内环窗格(汇总、权限
   Given 替身 herdr 先报告 0 个窗格,再报告含 working/idle/done/blocked/other 与不同启动参数的 5 个窗格,最后模拟 `herdr agent list` 失败
   When 分别以文本与 `--json` 模式执行 `olp unit panes`,并传入非法参数
   Then 0 窗格与 5 窗格均退出 0,汇总计数与逐窗格 `pane`/`kind`/`status`/`permission`/`attention` 准确,且只调用只读查询(`agent list` 与 `pane process-info`);非法参数退出 2,`herdr agent list` 失败退出 1
+
+### Rule: integrity — 防重放与完整性
+Scenario: 心跳防重放(nonce、sent_at 偏差)、插件前缀防冒充、必选内置项与 fail-closed 完整性
+  Test: unit_heartbeat_anti_replay_nonce_and_integrity
+  Given 已登记单元 m01
+  When 提交畸形或偏差超 120 秒的 `sent_at`、不匹配/匹配的 `--expect-nonce`、同秒重放与旧时间戳心跳、仅含 `plugin:` 冒充项的心跳,以及 herdr 不可达或空窗格时的 `heartbeat`
+  Then 非法/超偏差/错 nonce/重放心跳均以退出码 3 拒收,`check --expect-nonce` 错配退出 1,缺必选内置项判 `degraded`,herdr 失败或空窗格均 fail-closed 为 `unknown`

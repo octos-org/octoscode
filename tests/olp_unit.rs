@@ -98,6 +98,7 @@ impl Hub {
         cmd.args(["olp", "unit"])
             .env("OLP_UNITS_DIR", self.units_dir())
             .env("OLP_UNIT_CHECKS_DIR", self.checks_dir())
+            .env("OLP_PI_AGENT_DIR", self.dir.path().join("pi-agent"))
             .env("OLP_HERDR", self.dir.path().join("herdr"));
         cmd
     }
@@ -165,13 +166,26 @@ impl Hub {
     }
 }
 
+fn fresh_nonce() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "n{}",
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn now_utc_iso() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
 fn beat(unit: &str, hostname: &str, macs: &[&str], checks: &[(&str, bool)]) -> serde_json::Value {
     serde_json::json!({
         "v": 1,
         "unit": unit,
         "hostname": hostname,
         "macs": macs,
-        "sent_at": "2026-11-12T00:00:00Z",
+        "sent_at": now_utc_iso(),
+        "nonce": fresh_nonce(),
         "checks": checks
             .iter()
             .map(|(name, ok)| serde_json::json!({"name": name, "ok": ok, "detail": format!("{name} detail")}))
@@ -265,7 +279,7 @@ fn unit_status_classifies_healthy_degraded_stale_offline() {
             &format!("aa:bb:cc:dd:ee:0{n}"),
         );
     }
-    let ok = [("serve", true), ("disk", true)];
+    let ok = [("serve", true), ("disk", true), ("full", true)];
     let out = hub.receive(&beat(
         "m01",
         "m01",
@@ -273,7 +287,7 @@ fn unit_status_classifies_healthy_degraded_stale_offline() {
         &ok,
     ));
     assert!(out.status.success(), "{}", stderr(&out));
-    let failing = [("serve", false), ("disk", true)];
+    let failing = [("serve", false), ("disk", true), ("full", true)];
     assert!(
         hub.receive(&beat("m02", "m02", &["aa:bb:cc:dd:ee:02"], &failing))
             .status
@@ -324,7 +338,7 @@ fn unit_status_flags_identity_mismatch() {
     let hub = Hub::new();
     hub.register("m01", "m01", "aa:bb:cc:dd:ee:01");
     hub.register("m02", "m02", "aa:bb:cc:dd:ee:02");
-    let ok = [("disk", true)];
+    let ok = [("agent", true), ("disk", true), ("full", true)];
     // Right MAC, wrong host name (domain suffix and case are ignored).
     assert!(
         hub.receive(&beat(
@@ -400,6 +414,7 @@ fn unit_receive_rejects_malformed_input() {
     // Unexpected field types are tolerated and sanitised, not trusted.
     let odd = serde_json::json!({
         "unit": "m01", "hostname": 42, "macs": "aa:bb:cc:dd:ee:01",
+        "sent_at": now_utc_iso(), "nonce": fresh_nonce(),
         "checks": [{"name": "disk", "ok": "yes"}, "junk", {"ok": true}],
     });
     assert!(hub.receive(&odd).status.success());
@@ -416,9 +431,19 @@ fn unit_receive_rejects_malformed_input() {
 fn unit_stale_is_judged_by_hub_receive_time() {
     let hub = Hub::new();
     hub.register("m01", "m01", "aa:bb:cc:dd:ee:01");
-    // The unit's own clock is far in the future; it must not matter.
-    let mut b = beat("m01", "m01", &["aa:bb:cc:dd:ee:01"], &[("disk", true)]);
-    b["sent_at"] = serde_json::json!("2099-01-01T00:00:00Z");
+    // sent_at slightly ahead within the 120s skew window is accepted;
+    // staleness is still judged strictly by hub received_at.
+    let mut b = beat(
+        "m01",
+        "m01",
+        &["aa:bb:cc:dd:ee:01"],
+        &[("agent", true), ("disk", true), ("full", true)],
+    );
+    b["sent_at"] = serde_json::json!(
+        (chrono::Utc::now() + chrono::Duration::seconds(60))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    );
     assert!(hub.receive(&b).status.success());
     assert_eq!(hub.state_of("m01", &[]).0, "healthy");
 
@@ -475,7 +500,11 @@ fn unit_heartbeat_reports_builtin_and_plugin_checks() {
         .collect();
     assert_eq!(
         names,
-        vec![("disk", true), ("10-lanes", true), ("20-device", false)]
+        vec![
+            ("disk", true),
+            ("plugin:10-lanes", true),
+            ("plugin:20-device", false),
+        ]
     );
 
     // Register this very machine from what it reported, then feed the
@@ -577,6 +606,12 @@ fn unit_heartbeat_reports_launch_permission() {
     hub.register("m01", "m01", "aa:bb:cc:dd:ee:01");
     let mut reported = beat("m01", "m01", &["aa:bb:cc:dd:ee:01"], &[("disk", true)]);
     reported["permission"] = serde_json::json!("full");
+    reported["checks"] = serde_json::json!([
+        {"name": "serve", "ok": true, "detail": "ok"},
+        {"name": "disk", "ok": true, "detail": "ok"},
+        {"name": "full", "ok": true, "detail": "ok"},
+    ]);
+    reported["nonce"] = serde_json::json!(fresh_nonce());
     reported["backends"] = serde_json::json!([
         {"pid": 4101, "full_access": true, "solo": true, "argv": ["--api-key", "SECRET-TOKEN"]},
         {"pid": "x", "full_access": true},
@@ -599,7 +634,12 @@ fn unit_heartbeat_reports_launch_permission() {
     // A value outside the known set, or a heartbeat from an older tool
     // without the field, is shown as unknown rather than trusted or failed.
     for odd in [serde_json::json!("root"), serde_json::Value::Null] {
-        let mut b = beat("m01", "m01", &["aa:bb:cc:dd:ee:01"], &[("disk", true)]);
+        let mut b = beat(
+            "m01",
+            "m01",
+            &["aa:bb:cc:dd:ee:01"],
+            &[("agent", true), ("disk", true), ("full", true)],
+        );
         if !odd.is_null() {
             b["permission"] = odd;
         }
@@ -775,6 +815,8 @@ fn unit_heartbeat_recognises_any_kind_of_inner_loop() {
             "heartbeat",
             "--unit",
             "m01",
+            "--nonce",
+            "hb-1",
             "--disk-min-free",
             "0",
             "--ps-output",
@@ -805,6 +847,8 @@ fn unit_heartbeat_recognises_any_kind_of_inner_loop() {
             "heartbeat",
             "--unit",
             "m01",
+            "--nonce",
+            "hb-2",
             "--disk-min-free",
             "0",
             "--ps-output",
@@ -828,6 +872,8 @@ fn unit_heartbeat_recognises_any_kind_of_inner_loop() {
 
     // The hub keeps only well-formed kind/status/pane tokens.
     let mut forged = b.clone();
+    forged["sent_at"] = serde_json::json!(now_utc_iso());
+    forged["nonce"] = serde_json::json!("hb-3");
     forged["agents"] = serde_json::json!([
         {"kind": "codex", "status": "idle", "pane": "w2:p1", "argv": ["--api-key", "SECRET"]},
         {"kind": "claude; rm -rf /", "status": "idle", "pane": "w3:p1"},
@@ -905,6 +951,11 @@ fn unit_heartbeat_reports_reviewer_logins_without_judging_health() {
     let mut stamped = hb.clone();
     stamped["hostname"] = serde_json::json!("mini-01");
     stamped["macs"] = serde_json::json!(["aa:bb:cc:dd:ee:01"]);
+    stamped["checks"] = serde_json::json!([
+        {"name": "agent", "ok": true, "detail": "ok"},
+        {"name": "disk", "ok": true, "detail": "ok"},
+        {"name": "full", "ok": true, "detail": "ok"},
+    ]);
     assert!(hub.receive(&stamped).status.success());
     let status: serde_json::Value =
         serde_json::from_str(&stdout(&hub.run(&["status", "--json"]))).unwrap();
@@ -973,7 +1024,12 @@ fn a_lower_cluster_reports_itself_and_is_judged_as_a_whole() {
     };
     // What the upper hub makes of city-b when it says this about itself.
     let judged = |cluster: serde_json::Value| -> (String, String) {
-        let mut beat = beat("city-b", "hostb", &["aa:bb:cc:dd:ee:0b"], &[("disk", true)]);
+        let mut beat = beat(
+            "city-b",
+            "hostb",
+            &["aa:bb:cc:dd:ee:0b"],
+            &[("agent", true), ("disk", true), ("full", true)],
+        );
         beat["cluster"] = cluster;
         let out = up.receive(&beat);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -999,7 +1055,7 @@ fn a_lower_cluster_reports_itself_and_is_judged_as_a_whole() {
             "b1",
             "b1h",
             &["aa:bb:cc:dd:ee:b1"],
-            &[("disk", true)]
+            &[("agent", true), ("disk", true), ("full", true)]
         ))
         .status
         .success()
@@ -1154,25 +1210,35 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
         serde_json::from_str(&stdout(&out)).unwrap()
     };
 
-    // 1. Valid Pi launch record with standard flags -> full.
+    // 1. Valid Pi launch record with standard flags (including real pi-launch-sample shape) -> full.
+    let work_dir = hub.dir.path().join("pi-work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let work_str = work_dir.to_str().unwrap();
     let (_, mtime) = write_record(
         4242,
         serde_json::json!({
             "pid": 4242,
+            "cwd": work_str,
             "argv": [
-                "/opt/homebrew/bin/pi",
-                "--model", "claude-sonnet-4",
-                "--provider=anthropic",
-                "--session", "s1",
-                "--session-dir=/tmp/pi-sess",
-                "--name", "worker-1",
-                "--thinking=high"
+                "pi",
+                "--provider", "octos-deepseek",
+                "--model", "deepseek-flash",
+                "--thinking", "high",
+                "--session-id", "node0-task532-r1",
+                "--session-dir", work_str,
+                "--offline",
+                "--no-approve",
+                "--verbose",
+                "--no-skills",
+                "--skill", "/tmp/skills/octoloop"
             ],
-            "env": {}
+            "exe": "~/.local/bin/pi",
+            "pi_dir": "",
+            "at": mtime_now()
         }),
     );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4242, "started_at": mtime}
+        {"name": "pi", "argv0": "pi", "pid": 4242, "cwd": work_str, "started_at": mtime}
     ]));
     let b = run_beat(&[]);
     assert_eq!(b["permission"], "full", "{b}");
@@ -1181,10 +1247,20 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
         serde_json::json!([{"kind": "pi", "pane": "w1:p1", "full_access": true}])
     );
 
+    // 1b. Top-level non-empty `pi_dir` -> unknown.
+    let (_, mt_pidir) = write_record(
+        4241,
+        serde_json::json!({"pid": 4241, "cwd": work_str, "argv": ["pi"], "pi_dir": "/tmp/custom"}),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4241, "cwd": work_str, "started_at": mt_pidir}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+
     // 2. Rewritten process title (Pi changes argv0/name) still matches single non-shell proc.
     set_pi_pane(serde_json::json!([
         {"name": "zsh", "argv0": "-zsh", "pid": 100},
-        {"name": "pi-session-title", "argv0": "pi-session-title", "pid": 4242, "started_at": mtime}
+        {"name": "pi-session-title", "argv0": "pi-session-title", "pid": 4242, "cwd": work_str, "started_at": mtime}
     ]));
     assert_eq!(run_beat(&[])["permission"], "full");
 
@@ -1201,29 +1277,35 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
     let child_pid = child.0.id() as u64;
     let _ = write_record(
         child_pid,
-        serde_json::json!({"pid": child_pid, "argv": ["pi"]}),
+        serde_json::json!({"pid": child_pid, "cwd": work_str, "argv": ["pi"]}),
     );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": child_pid}
+        {"name": "pi", "argv0": "pi", "pid": child_pid, "cwd": work_str}
     ]));
     assert_eq!(run_beat(&[])["permission"], "full");
     drop(child);
 
     // 4. PID mismatch inside record -> unknown.
-    let (_, mtime) = write_record(4243, serde_json::json!({"pid": 9999, "argv": ["pi"]}));
+    let (_, mtime) = write_record(
+        4243,
+        serde_json::json!({"pid": 9999, "cwd": work_str, "argv": ["pi"]}),
+    );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4243, "started_at": mtime}
+        {"name": "pi", "argv0": "pi", "pid": 4243, "cwd": work_str, "started_at": mtime}
     ]));
     assert_eq!(run_beat(&[])["permission"], "unknown");
 
     // 5. mtime outside [proc_start - 2s, proc_start + 60s] -> unknown.
-    let (_, mtime) = write_record(4244, serde_json::json!({"pid": 4244, "argv": ["pi"]}));
+    let (_, mtime) = write_record(
+        4244,
+        serde_json::json!({"pid": 4244, "cwd": work_str, "argv": ["pi"]}),
+    );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4244, "started_at": mtime + 5.0}
+        {"name": "pi", "argv0": "pi", "pid": 4244, "cwd": work_str, "started_at": mtime + 5.0}
     ]));
     assert_eq!(run_beat(&[])["permission"], "unknown");
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4244, "started_at": mtime - 65.0}
+        {"name": "pi", "argv0": "pi", "pid": 4244, "cwd": work_str, "started_at": mtime - 65.0}
     ]));
     assert_eq!(run_beat(&[])["permission"], "unknown");
 
@@ -1231,7 +1313,7 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
     let real_target = hub.dir.path().join("real-4245.json");
     std::fs::write(
         &real_target,
-        serde_json::json!({"pid": 4245, "argv": ["pi"]}).to_string(),
+        serde_json::json!({"pid": 4245, "cwd": work_str, "argv": ["pi"]}).to_string(),
     )
     .unwrap();
     let link_path = launch_dir.join("4245.json");
@@ -1244,41 +1326,51 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
         .unwrap()
         .as_secs_f64();
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4245, "started_at": link_mtime}
+        {"name": "pi", "argv0": "pi", "pid": 4245, "cwd": work_str, "started_at": link_mtime}
     ]));
     assert_eq!(run_beat(&[])["permission"], "unknown");
 
-    // 7. Non-empty PI_CODING_AGENT_DIR -> unknown.
+    // 7. Non-empty env.PI_CODING_AGENT_DIR -> unknown.
     let (_, mtime) = write_record(
         4246,
         serde_json::json!({
             "pid": 4246,
+            "cwd": work_str,
             "argv": ["pi"],
             "env": {"PI_CODING_AGENT_DIR": "/tmp/custom-agent-dir"}
         }),
     );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4246, "started_at": mtime}
+        {"name": "pi", "argv0": "pi", "pid": 4246, "cwd": work_str, "started_at": mtime}
     ]));
     assert_eq!(run_beat(&[])["permission"], "unknown");
 
-    // 8. Unknown flag -> unknown.
+    // 8. Explicit tool restriction flags (`--tools`, `--no-tools`) -> sandboxed; unknown flag -> unknown.
     let (_, mtime) = write_record(
         4247,
-        serde_json::json!({"pid": 4247, "argv": ["pi", "--tools", "read"]}),
+        serde_json::json!({"pid": 4247, "cwd": work_str, "argv": ["pi", "--tools", "read"]}),
     );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4247, "started_at": mtime}
+        {"name": "pi", "argv0": "pi", "pid": 4247, "cwd": work_str, "started_at": mtime}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "sandboxed");
+
+    let (_, mtime) = write_record(
+        4249,
+        serde_json::json!({"pid": 4249, "cwd": work_str, "argv": ["pi", "--unknown-flag"]}),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4249, "cwd": work_str, "started_at": mtime}
     ]));
     assert_eq!(run_beat(&[])["permission"], "unknown");
 
-    // 9. PI_OK_EXT & PI_OK_PKG allow & deny.
+    // 9. PI_OK_EXT & PI_OK_PKG allow & deny on argv and in global/project settings + session cwd.
     let (_, mtime) = write_record(
         4248,
-        serde_json::json!({"pid": 4248, "argv": ["pi", "-e", "ext-a", "--package", "pkg-b"]}),
+        serde_json::json!({"pid": 4248, "cwd": work_str, "argv": ["pi", "-e", "ext-a", "--package", "pkg-b"]}),
     );
     set_pi_pane(serde_json::json!([
-        {"name": "pi", "argv0": "pi", "pid": 4248, "started_at": mtime}
+        {"name": "pi", "argv0": "pi", "pid": 4248, "cwd": work_str, "started_at": mtime}
     ]));
     // Unset allowlists -> denied (unknown).
     assert_eq!(run_beat(&[])["permission"], "unknown");
@@ -1297,6 +1389,53 @@ fn unit_heartbeat_validates_pi_launch_record_fail_closed() {
         run_beat(&[("PI_OK_EXT", "ext-a"), ("PI_OK_PKG", "pkg-other")])["permission"],
         "unknown"
     );
+
+    // 10. Global ~/.pi/agent extensions/settings & session cwd tool gates.
+    let agent_dir = hub.dir.path().join("pi-agent");
+    std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
+    std::fs::write(agent_dir.join("extensions/herdr-agent-state.ts"), "// ok").unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({"packages": ["npm:pi-cc-extensions@1.0.11"]}).to_string(),
+    )
+    .unwrap();
+    let sess_proj = hub.dir.path().join("sess-proj");
+    std::fs::create_dir_all(sess_proj.join(".pi")).unwrap();
+    let sess_file = hub.dir.path().join("sess.jsonl");
+    std::fs::write(
+        &sess_file,
+        format!(
+            "{}\n",
+            serde_json::json!({"cwd": sess_proj.to_str().unwrap()})
+        ),
+    )
+    .unwrap();
+    let (_, mt_s) = write_record(
+        4250,
+        serde_json::json!({
+            "pid": 4250,
+            "cwd": work_str,
+            "argv": ["pi", "--session", sess_file.to_str().unwrap()]
+        }),
+    );
+    set_pi_pane(serde_json::json!([
+        {"name": "pi", "argv0": "pi", "pid": 4250, "cwd": work_str, "started_at": mt_s}
+    ]));
+    assert_eq!(run_beat(&[])["permission"], "full");
+    // Adding defaultTools in the session project's .pi/settings.json gates the unit -> unknown.
+    std::fs::write(
+        sess_proj.join(".pi/settings.json"),
+        serde_json::json!({"defaultTools": ["read"]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(run_beat(&[])["permission"], "unknown");
+}
+
+fn mtime_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }
 
 /// Scenario: Codex 冲突参数一律 fail-closed,--strict-codex/OLP_STRICT_CODEX 仅认纯净 bypass 开关
@@ -1331,7 +1470,7 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
         doc["permission"].as_str().unwrap().to_string()
     };
 
-    // Pure bypass passes in both default and strict modes.
+    // Pure bypass + production resume/cd/exec/-c grammar passes in strict mode.
     let pure_bypass = &[
         "codex",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -1342,58 +1481,112 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
     assert_eq!(beat(pure_bypass, &["--strict-codex"], &[]), "full");
     assert_eq!(beat(pure_bypass, &[], &[("OLP_STRICT_CODEX", "1")]), "full");
 
-    // Conflicting flags with bypass always fail closed (even in default mode).
-    for conflicting in [
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "-s",
-            "danger-full-access",
-        ][..],
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--sandbox=workspace-write",
-        ][..],
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "-a",
-            "on-request",
-        ][..],
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--ask-for-approval=never",
-        ][..],
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "-p",
-            "work",
-        ][..],
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--profile=fast",
-        ][..],
-        &[
-            "codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--full-auto",
-        ][..],
-    ] {
-        assert_eq!(beat(conflicting, &[], &[]), "unknown", "{conflicting:?}");
-        assert_eq!(
-            beat(conflicting, &["--strict-codex"], &[]),
+    // Modeled on herdr-pane-process-info-sample.json: `resume <uuid>` mid-argv!
+    let prod_resume = &[
+        "/opt/homebrew/bin/codex",
+        "resume",
+        "12345678-1234-5678-9abc-123456789abc",
+        "--no-daemon",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--cd",
+        "/tmp/workspace",
+    ];
+    assert_eq!(beat(prod_resume, &["--strict-codex"], &[]), "full");
+    assert_eq!(
+        beat(
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "model_reasoning_effort=high",
+                "-c",
+                "mcp_servers.olp.url=http://127.0.0.1:9999",
+                "exec",
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                "/tmp/out.txt",
+                "-",
+            ],
+            &["--strict-codex"],
+            &[],
+        ),
+        "full"
+    );
+
+    // Explicit sandbox/approval restrictions in strict mode -> sandboxed;
+    // non-allowlisted flags/config keys -> unknown; default mode rejects conflicts as unknown.
+    for (argv, strict_expect) in [
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-s",
+                "danger-full-access",
+            ][..],
             "unknown",
-            "strict {conflicting:?}"
+        ),
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--sandbox=workspace-write",
+            ][..],
+            "sandboxed",
+        ),
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-a",
+                "on-request",
+            ][..],
+            "sandboxed",
+        ),
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--ask-for-approval=never",
+            ][..],
+            "unknown",
+        ),
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-p",
+                "work",
+            ][..],
+            "unknown",
+        ),
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--profile=fast",
+            ][..],
+            "unknown",
+        ),
+        (
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--full-auto",
+            ][..],
+            "sandboxed",
+        ),
+    ] {
+        assert_eq!(beat(argv, &[], &[]), "unknown", "{argv:?}");
+        assert_eq!(
+            beat(argv, &["--strict-codex"], &[]),
+            strict_expect,
+            "strict {argv:?}"
         );
     }
 
-    // Default keeps compatibility with --yolo and --sandbox danger-full-access,
-    // while --yolo with conflicts fails closed and strict mode rejects them
-    // (as well as bypass + --yolo and bypass + -c/--config).
+    // Default keeps compatibility with --yolo and --sandbox danger-full-access;
+    // strict mode rejects --yolo, non-allowlisted -c keys, and marks explicit -c restrictions sandboxed.
     assert_eq!(beat(&["codex", "--yolo"], &[], &[]), "full");
     assert_eq!(
         beat(&["codex", "--yolo", "-s", "read-only"], &[], &[]),
@@ -1430,7 +1623,7 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
             &["--strict-codex"],
             &[],
         ),
-        "unknown"
+        "sandboxed"
     );
     assert_eq!(
         beat(
@@ -1438,6 +1631,19 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--config=approval_policy=on-request"
+            ],
+            &["--strict-codex"],
+            &[],
+        ),
+        "sandboxed"
+    );
+    assert_eq!(
+        beat(
+            &[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "unknown_key=1"
             ],
             &["--strict-codex"],
             &[],
@@ -1466,7 +1672,7 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
             &["--strict-codex"],
             &[],
         ),
-        "unknown"
+        "sandboxed"
     );
 }
 
@@ -1756,4 +1962,157 @@ fn unit_panes_inspects_hygiene_read_only() {
             stderr(&out)
         );
     }
+}
+
+/// Scenario: 心跳防重放(nonce、sent_at 偏差)、插件前缀防冒充、必选内置项与 fail-closed 完整性
+#[test]
+fn unit_heartbeat_anti_replay_nonce_and_integrity() {
+    let hub = Hub::new();
+    hub.register("m01", "m01", "aa:bb:cc:dd:ee:01");
+
+    // 1. Missing or skewed (>120s) sent_at is rejected with exit 3.
+    let mut bad_sent = beat(
+        "m01",
+        "m01",
+        &["aa:bb:cc:dd:ee:01"],
+        &[("agent", true), ("disk", true), ("full", true)],
+    );
+    bad_sent["sent_at"] = serde_json::json!("not-a-timestamp");
+    assert_eq!(hub.receive(&bad_sent).status.code(), Some(3));
+
+    bad_sent["sent_at"] = serde_json::json!(
+        (chrono::Utc::now() - chrono::Duration::seconds(300))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    );
+    assert_eq!(hub.receive(&bad_sent).status.code(), Some(3));
+
+    // 2. Nonce round-trip + anti-replay: same timestamp + same/empty nonce rejected, new nonce accepted.
+    let t0 = now_utc_iso();
+    let mut b1 = beat(
+        "m01",
+        "m01",
+        &["aa:bb:cc:dd:ee:01"],
+        &[("agent", true), ("disk", true), ("full", true)],
+    );
+    b1["sent_at"] = serde_json::json!(t0);
+    b1["nonce"] = serde_json::json!("nonce-1");
+
+    // Mismatched --expect-nonce rejected on receive.
+    let out = hub.run_stdin(
+        &["receive", "--expect-nonce", "other"],
+        b1.to_string().as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+
+    // Matching --expect-nonce accepted.
+    let out = hub.run_stdin(
+        &["receive", "--expect-nonce", "nonce-1"],
+        b1.to_string().as_bytes(),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // `check --expect-nonce` passes on match and exits 1 on mismatch.
+    assert_eq!(
+        hub.run(&["check", "m01", "--expect-nonce", "nonce-1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let chk_bad = hub.run(&["check", "m01", "--expect-nonce", "wrong"]);
+    assert_eq!(chk_bad.status.code(), Some(1), "{}", stderr(&chk_bad));
+    assert!(
+        stderr(&chk_bad).contains("存的心跳不是这次拉取的应答"),
+        "{}",
+        stderr(&chk_bad)
+    );
+
+    // Replaying exact same heartbeat (same sent_at + same nonce) rejected.
+    assert_eq!(hub.receive(&b1).status.code(), Some(3));
+
+    // Same sent_at with empty nonce rejected.
+    let mut b_empty = b1.clone();
+    b_empty["nonce"] = serde_json::json!("");
+    assert_eq!(hub.receive(&b_empty).status.code(), Some(3));
+
+    // Older sent_at rejected even with new nonce.
+    let mut b_old = b1.clone();
+    b_old["sent_at"] = serde_json::json!(
+        (chrono::Utc::now() - chrono::Duration::seconds(10))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    );
+    b_old["nonce"] = serde_json::json!("nonce-older");
+    assert_eq!(hub.receive(&b_old).status.code(), Some(3));
+
+    // Same sent_at with a distinct new nonce is accepted.
+    let mut b2 = b1.clone();
+    b2["nonce"] = serde_json::json!("nonce-2");
+    assert!(hub.receive(&b2).status.success());
+
+    // 3. Missing required built-in checks (e.g. only disk, or spoofed plugin:full) -> degraded.
+    let spoof = beat(
+        "m01",
+        "m01",
+        &["aa:bb:cc:dd:ee:01"],
+        &[
+            ("disk", true),
+            ("plugin:full", true),
+            ("plugin:agent", true),
+        ],
+    );
+    assert!(hub.receive(&spoof).status.success());
+    let (state, why) = hub.state_of("m01", &[]);
+    assert_eq!(state, "degraded", "{why}");
+    assert!(
+        why.contains("巡检缺项:") && why.contains("agent/serve") && why.contains("full"),
+        "{why}"
+    );
+
+    // 4. `heartbeat --nonce` writes nonce; herdr failure forces permission="unknown" even with full octos serve.
+    let ps_full = hub.dir.path().join("ps-full.txt");
+    std::fs::write(
+        &ps_full,
+        "101 /usr/local/bin/octos serve --solo --danger-full-access\n",
+    )
+    .unwrap();
+    let out = hub
+        .cmd()
+        .args([
+            "heartbeat",
+            "--unit",
+            "m01",
+            "--nonce",
+            "pull-42",
+            "--require",
+            "agent,disk,full",
+            "--disk-min-free",
+            "0",
+            "--ps-output",
+            ps_full.to_str().unwrap(),
+        ])
+        .env("OLP_HERDR", hub.dir.path().join("no-herdr"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["nonce"], "pull-42");
+    assert_eq!(doc["permission"], "unknown", "{doc}");
+
+    // 5. Empty pane for a PERMISSION_KINDS agent fails closed to permission="unknown".
+    hub.set_agents(&[("cx", "codex", "idle", "")], &[]);
+    let out = hub.run(&[
+        "heartbeat",
+        "--unit",
+        "m01",
+        "--require",
+        "agent,full",
+        "--disk-min-free",
+        "0",
+        "--ps-output",
+        ps_full.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["permission"], "unknown", "{doc}");
 }
