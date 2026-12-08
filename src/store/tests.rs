@@ -32892,3 +32892,173 @@ fn bare_research_add_gates_sets_intent_and_prefetches_conditionally() {
     );
     assert!(!store.active_menu_id_is(crate::menu::registry::MENU_ONBOARD));
 }
+
+#[test]
+fn interrupt_ack_settles_the_turn_and_drains_the_staged_prompt() {
+    let mut store = store_with_two_sessions("local:test", "local:other");
+    let session_id = SessionKey("local:test".into());
+    let turn_id = TurnId::new();
+    store.state.sessions[0].live_reply = Some(LiveReply {
+        turn_id: turn_id.clone(),
+        text: "partial answer".into(),
+    });
+    store.state.set_run_state_in_progress();
+    store.state.pending_messages.push("follow-up".into());
+    store.state.set_composer_text("");
+    let outcome = store.apply_autonomy_result(crate::client_event::AutonomyClientEvent {
+        result: crate::client_event::AutonomyResult::TurnInterruptAck(
+            crate::model::TurnInterruptAckResult {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                interrupted: true,
+                reason: None,
+                terminal_state: None,
+                ack_timeout: false,
+            },
+        ),
+    });
+    assert!(outcome.is_some(), "the staged prompt drains at the ack");
+    assert!(
+        store.state.sessions[0].live_reply.is_none(),
+        "the interrupted turn is settled"
+    );
+    assert!(
+        store.state.sessions[0]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("partial answer")),
+        "the partial answer is committed, not lost"
+    );
+    assert!(store.state.pending_messages.is_empty(), "queue drained");
+    assert!(
+        matches!(
+            store.state.run_state,
+            crate::model::SessionRunState::InProgress
+        ),
+        "the drained prompt's turn is starting, got {:?}",
+        store.state.run_state
+    );
+    assert!(
+        store.state.composer.is_empty(),
+        "the staged prompt owns the turn slot; the old prompt is not restored over it"
+    );
+}
+
+/// #526: every settled ack form serves the drain — an ack-timeout (the
+/// wire terminal is lost) and an already-terminal report.
+#[test]
+fn interrupt_ack_timeout_and_terminal_state_also_settle() {
+    for (interrupted, terminal_state, ack_timeout) in [
+        (true, None, true),
+        (false, Some("interrupted".to_string()), false),
+    ] {
+        let mut store = store_with_two_sessions("local:test", "local:other");
+        let session_id = SessionKey("local:test".into());
+        let turn_id = TurnId::new();
+        store.state.sessions[0].live_reply = Some(LiveReply {
+            turn_id: turn_id.clone(),
+            text: "partial".into(),
+        });
+        store.state.set_run_state_in_progress();
+        store.state.pending_messages.push("follow-up".into());
+        let outcome = store.apply_autonomy_result(crate::client_event::AutonomyClientEvent {
+            result: crate::client_event::AutonomyResult::TurnInterruptAck(
+                crate::model::TurnInterruptAckResult {
+                    session_id,
+                    turn_id,
+                    interrupted,
+                    reason: None,
+                    terminal_state,
+                    ack_timeout,
+                },
+            ),
+        });
+        assert!(outcome.is_some(), "the staged prompt drains");
+        assert!(store.state.sessions[0].live_reply.is_none());
+    }
+}
+
+/// #526: a refused interrupt (the turn was not running) settles nothing
+/// and drains nothing.
+#[test]
+fn a_refused_interrupt_ack_settles_nothing() {
+    let mut store = store_with_two_sessions("local:test", "local:other");
+    let session_id = SessionKey("local:test".into());
+    let turn_id = TurnId::new();
+    store.state.sessions[0].live_reply = Some(LiveReply {
+        turn_id: turn_id.clone(),
+        text: "partial".into(),
+    });
+    store.state.pending_messages.push("follow-up".into());
+    let outcome = store.apply_autonomy_result(crate::client_event::AutonomyClientEvent {
+        result: crate::client_event::AutonomyResult::TurnInterruptAck(
+            crate::model::TurnInterruptAckResult {
+                session_id,
+                turn_id: turn_id.clone(),
+                interrupted: false,
+                reason: Some("turn_id_mismatch".into()),
+                terminal_state: None,
+                ack_timeout: false,
+            },
+        ),
+    });
+    assert!(outcome.is_none());
+    assert!(store.state.sessions[0].live_reply.is_some());
+    assert_eq!(store.state.pending_messages, vec!["follow-up"]);
+    assert!(store.state.status.contains("refused"));
+}
+
+/// #526: whichever settle arrives second — the wire `TurnError` after the
+/// ack, or the ack after the wire event — pushes no duplicate note.
+#[test]
+fn interrupt_ack_and_wire_terminal_never_settle_twice() {
+    use octos_ui_protocol::ui_protocol::UiNotification;
+    let interrupted_note = || {
+        let note = t!("status.turn_interrupted").into_owned();
+        move |store: &Store| {
+            store.state.sessions[0]
+                .messages
+                .iter()
+                .filter(|message| message.content.contains(&note))
+                .count()
+        }
+    };
+    // Ack first, wire second.
+    let mut store = store_with_two_sessions("local:test", "local:other");
+    let session_id = SessionKey("local:test".into());
+    let turn_id = TurnId::new();
+    store.state.sessions[0].live_reply = Some(LiveReply {
+        turn_id: turn_id.clone(),
+        text: "partial".into(),
+    });
+    store.state.set_run_state_in_progress();
+    store.apply_autonomy_result(crate::client_event::AutonomyClientEvent {
+        result: crate::client_event::AutonomyResult::TurnInterruptAck(
+            crate::model::TurnInterruptAckResult {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                interrupted: true,
+                reason: None,
+                terminal_state: None,
+                ack_timeout: false,
+            },
+        ),
+    });
+    let notes_after_ack = interrupted_note()(&store);
+    store.apply_event(AppUiEvent::Protocol(UiNotification::TurnError(
+        TurnErrorEvent {
+            session_id: session_id.clone(),
+            topic: None,
+            turn_id: turn_id.clone(),
+            code: "interrupted".into(),
+            message: "interrupted".into(),
+            token_usage: None,
+            partial_result: None,
+        },
+    )));
+    assert_eq!(
+        interrupted_note()(&store),
+        notes_after_ack,
+        "the late wire terminal must not push a second interrupted note"
+    );
+}

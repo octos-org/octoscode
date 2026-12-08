@@ -19,9 +19,9 @@ use octos_ui_protocol::ui_protocol::{
     SessionHydrateResult, SessionListResult, SessionOpenParams, SessionOpenResult, SessionOpened,
     SessionRollbackResult, TaskArtifactReadResult, TaskOutputDeltaEvent, TaskOutputReadResult,
     TaskRuntimeState, TaskUpdatedEvent, ThreadGraphGetResult, ToolCompletedEvent,
-    ToolProgressEvent, ToolStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
-    TurnStateGetResult, UiCursor, UiMonitorRecord, UiNotification, UiPaneSnapshot,
-    UiProtocolCapabilities, WarningEvent, approval_kinds, methods, rpc_error_codes,
+    ToolProgressEvent, ToolStartedEvent, TurnCompletedEvent, TurnId, TurnInterruptResult,
+    TurnStartedEvent, TurnStateGetResult, UiCursor, UiMonitorRecord, UiNotification,
+    UiPaneSnapshot, UiProtocolCapabilities, WarningEvent, approval_kinds, methods, rpc_error_codes,
 };
 use octos_ui_protocol::ui_protocol::{
     JSON_RPC_VERSION, MAX_TEXT_FRAME_BYTES, RpcRequest, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
@@ -637,6 +637,9 @@ struct PendingRequest {
     /// Target session for session-scoped RPCs (`session/btw`, `turn/steer`,
     /// `diff/workspace/get`, etc.), carried into typed `RpcErrorClientEvent`.
     target_session: Option<SessionKey>,
+    /// For `turn/interrupt`: the turn the request interrupts (#526), so its
+    /// result settles exactly that turn.
+    interrupt_target: Option<(SessionKey, TurnId)>,
 }
 
 #[derive(Debug, Default)]
@@ -771,6 +774,12 @@ impl ProtocolExchange {
             _ => None,
         };
         let target_session = command_target_session(&command);
+        let interrupt_target = match &command {
+            AppUiCommand::InterruptTurn(params) => {
+                Some((params.session_id.clone(), params.turn_id.clone()))
+            }
+            _ => None,
+        };
         let request_id = match &command {
             AppUiCommand::GetWorkspaceDiff { request_id, .. } => request_id.clone(),
             _ => self.next_request_id(),
@@ -784,6 +793,7 @@ impl ProtocolExchange {
                 select_session,
                 hydrate_session,
                 target_session,
+                interrupt_target,
             },
         );
 
@@ -802,6 +812,7 @@ impl ProtocolExchange {
                 select_session: None,
                 hydrate_session: None,
                 target_session: None,
+                interrupt_target: None,
             },
         );
         RpcRequest::new(
@@ -4913,12 +4924,32 @@ fn success_response_to_app_event(
             Ok(result) => Ok(Some(ClientEvent::ReviewStart(result))),
             Err(err) => Ok(Some(autonomy_decode_error(methods::REVIEW_START, err))),
         },
-        methods::TURN_INTERRUPT => Ok(Some(
-            AppUiEvent::Status(AppUiStatus {
-                message: interrupt_ack_status(&result),
-            })
-            .into(),
-        )),
+        methods::TURN_INTERRUPT => match serde_json::from_value::<TurnInterruptResult>(result) {
+            Ok(result) => {
+                let Some((session_id, turn_id)) = pending_request.interrupt_target else {
+                    return Ok(Some(
+                        AppUiEvent::Status(AppUiStatus {
+                            message: match result.interrupted {
+                                true => "Interrupt acknowledged; active turn cancelled".into(),
+                                false => "Interrupt acknowledged; turn was already idle".into(),
+                            },
+                        })
+                        .into(),
+                    ));
+                };
+                Ok(Some(autonomy_event(AutonomyResult::TurnInterruptAck(
+                    crate::model::TurnInterruptAckResult {
+                        session_id,
+                        turn_id,
+                        interrupted: result.interrupted,
+                        reason: result.reason,
+                        terminal_state: result.terminal_state,
+                        ack_timeout: result.ack_timeout.unwrap_or(false),
+                    },
+                ))))
+            }
+            Err(err) => Ok(Some(autonomy_decode_error(methods::TURN_INTERRUPT, err))),
+        },
         methods::APPROVAL_RESPOND => Ok(Some(
             AppUiEvent::Status(AppUiStatus {
                 message: "Approval response acknowledged".into(),
@@ -5747,14 +5778,6 @@ fn append_metadata_section<'a>(
         text.push_str("- ");
         text.push_str(item);
         text.push('\n');
-    }
-}
-
-fn interrupt_ack_status(result: &Value) -> String {
-    match result.get("interrupted").and_then(Value::as_bool) {
-        Some(false) => "Interrupt acknowledged; turn was already idle".into(),
-        Some(true) => "Interrupt acknowledged; active turn cancelled".into(),
-        None => "Interrupt acknowledged".into(),
     }
 }
 
