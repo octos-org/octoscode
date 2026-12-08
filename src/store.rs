@@ -1050,13 +1050,25 @@ impl Store {
             }
             Ok(None) => return SlashDispatchOutcome::Rejected,
             Err(err) => {
-                self.state.status = err.to_string();
+                self.state.status = match err {
+                    crate::autonomy::AutonomyParseError::SpawnCountTooLarge { count, max } => {
+                        t!("status.spawn_count_too_large", count = count, max = max).into_owned()
+                    }
+                    other => other.to_string(),
+                };
+                // Keep the draft: one mistyped digit must not lose a long prompt.
+                self.state.set_composer_text(draft);
                 return SlashDispatchOutcome::Rejected;
             }
         };
         match produced {
             Some(command) => SlashDispatchOutcome::accepted(Some(command)),
-            None => SlashDispatchOutcome::Rejected,
+            None => {
+                // A refused command (read-only peer, cap, active turn, …)
+                // keeps the draft, like the plain-prompt peer guard does.
+                self.state.set_composer_text(draft);
+                SlashDispatchOutcome::Rejected
+            }
         }
     }
 
@@ -2242,7 +2254,7 @@ impl Store {
     /// read-only mode (the follow-up SubmitPrompt is blocked there like any
     /// other prompt, with the standard warning).
     pub(crate) fn dispatch_gather_slash(&mut self, draft: &str) -> SlashDispatchOutcome {
-        if !self.require_appui_method(crate::model::APPUI_METHOD_PEER_GATHER) {
+        if !self.require_mutating_appui_method(crate::model::APPUI_METHOD_PEER_GATHER) {
             return SlashDispatchOutcome::Rejected;
         }
         let rest = draft.trim();
@@ -2770,6 +2782,30 @@ impl Store {
                     return None;
                 }
                 if !self.require_mutating_appui_method(crate::model::APPUI_METHOD_AGENT_LIST) {
+                    return None;
+                }
+                // The server's cap is per PARENT and counts live children:
+                // check it here so a batch never poisons the parent.
+                let live = self
+                    .state
+                    .session_autonomy_for(&session_id)
+                    .map(|autonomy| {
+                        autonomy
+                            .agents
+                            .iter()
+                            .filter(|agent| !crate::model::agent_status_is_terminal(&agent.status))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let max = crate::autonomy::max_children_per_parent() as usize;
+                if live.saturating_add(count as usize) > max {
+                    self.state.status = t!(
+                        "status.spawn_cap_exceeded",
+                        live = live,
+                        requested = count,
+                        max = max
+                    )
+                    .into_owned();
                     return None;
                 }
                 let text =
@@ -6253,6 +6289,13 @@ impl Store {
     }
 
     fn require_mutating_appui_method(&mut self, method: &'static str) -> bool {
+        // #488: a focused peer is a read-only WATCH surface — every
+        // server-mutating command (`/agents spawn`, `/review`, `/goal`,
+        // `/loop`, `/gather`, …) is refused with the same message.
+        if self.state.focused_session_is_peer() {
+            self.state.status = t!("status.peer_session_read_only").into_owned();
+            return false;
+        }
         if self.state.readonly {
             self.state.status = t!("status.readonly_method_disabled", method = method).into_owned();
             return false;
