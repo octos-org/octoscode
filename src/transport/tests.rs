@@ -2006,6 +2006,7 @@ fn profile_skill_results_decode_to_client_events() {
             method: crate::model::APPUI_METHOD_PROFILE_SKILLS_LIST.into(),
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -2076,6 +2077,7 @@ fn peer_prepare_request_encodes_and_result_decodes_to_client_event() {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -2144,6 +2146,7 @@ fn peer_prepare_fleet_n_encodes_and_peers_decode() {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -2238,6 +2241,7 @@ fn turn_steer_request_encodes_and_result_decodes_to_client_event() {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -2265,6 +2269,7 @@ fn turn_steer_request_encodes_and_result_decodes_to_client_event() {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -2649,6 +2654,7 @@ fn peer_gather_request_encodes_and_result_decodes_to_client_event() {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -2757,6 +2763,7 @@ fn decode_status_read_frame(result: Value) -> ClientEvent {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = json!({
@@ -4416,6 +4423,7 @@ fn protocol_exchange_tracks_requests_without_transport() {
             method: methods::APPROVAL_SCOPES_LIST.into(),
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         })
     );
 
@@ -4842,6 +4850,7 @@ fn hydrate_pending_cap_refusal_emits_attributed_error() {
                 method: methods::APPROVAL_SCOPES_LIST.into(),
                 hydrate_session: None,
                 target_session: None,
+                interrupt_target: None,
             },
         );
     }
@@ -5009,6 +5018,7 @@ fn hydrate_response_error_emits_attributed_error() {
             select_session: None,
             hydrate_session: Some(SessionKey("local:hydrate-b".into())),
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = serde_json::json!({
@@ -5037,6 +5047,7 @@ fn hydrate_response_error_emits_attributed_error() {
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let frame = serde_json::json!({
@@ -5235,6 +5246,7 @@ fn protocol_backend_bounds_pending_requests_before_transport_send() {
                 method: methods::APPROVAL_SCOPES_LIST.into(),
                 hydrate_session: None,
                 target_session: None,
+                interrupt_target: None,
             },
         );
     }
@@ -5318,6 +5330,7 @@ fn protocol_backend_tracks_requests_and_clears_success_acks() {
             method: methods::TURN_START.into(),
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         })
     );
 
@@ -6007,15 +6020,17 @@ fn protocol_backend_maps_interrupt_success_to_cancel_status() {
         .decode_rpc_text(&frame)
         .expect("interrupt response decodes")
         .expect("status event");
-    let event = unwrap_app_event(event);
-
-    let AppUiEvent::Status(status) = event else {
-        panic!("expected interrupt status event");
-    };
-    assert_eq!(
-        status.message,
-        "Interrupt acknowledged; active turn cancelled"
-    );
+    // #526: the interrupt result is correlated to its turn and handed to
+    // the store as a typed ack, not flattened to a status line.
+    match &event {
+        crate::client_event::ClientEvent::Autonomy(crate::client_event::AutonomyClientEvent {
+            result: crate::client_event::AutonomyResult::TurnInterruptAck(ack),
+        }) => {
+            assert_eq!(ack.session_id, SessionKey("local:test".into()));
+            assert!(ack.interrupted);
+        }
+        other => panic!("expected a typed interrupt ack, got {other:?}"),
+    }
     assert!(backend.protocol.pending_requests.is_empty());
 }
 
@@ -8764,6 +8779,7 @@ fn m5_transport_readonly_allows_schedule_lists_and_extracts_nested_cron_job_id()
             select_session: None,
             hydrate_session: None,
             target_session: None,
+            interrupt_target: None,
         },
     );
     let ev = exchange
