@@ -2002,3 +2002,11 @@ question_header:
   sending: "发送中"
   expand: " F2 · 完整问题 "
   close: " ↑↓/PgUp/PgDn 滚动 · Esc/F2 关闭 "
+
+backend_install:
+  disabled: "未找到 octos 服务端，%{opt} 已禁用自动安装。请从 %{url} 安装服务端，或通过 --endpoint 连接正在运行的服务端。"
+  not_found_after_install: "安装后，在 PATH 和 %{dir} 中都找不到可用的 octos %{version} 或更高版本。请检查 PATH，或从 %{url} 安装配套服务端，再启动 octoscode。"
+  outdated: "当前 octos %{found} 低于此客户端要求的 %{version}。请从 %{url} 安装配套服务端后重新启动。"
+  no_manager: "未找到 octos 服务端。此平台没有预编译包，brew 和 npm 均不可用。请用 %{url} 提供的源码构建服务端，或通过 --endpoint 连接正在运行的服务端。"
+  frozen_npm: "octoscode：%{package} 已停止发布 Core 更新。配套服务端请见 %{url}。"
+  command_failed: "%{program} %{action} 执行失败（%{reason}）。请从 %{url} 安装 octos 服务端后重新启动。"

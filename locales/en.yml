@@ -2055,3 +2055,11 @@ question_header:
   sending: "Sending"
   expand: " F2 · Full question "
   close: " ↑↓/PgUp/PgDn scroll · Esc/F2 close "
+
+backend_install:
+  disabled: "octos backend not found and auto-install is disabled (%{opt} is set). Install the server from %{url} or point --endpoint at a running server."
+  not_found_after_install: "After installation, no working octos >= %{version} is on PATH or in %{dir}. Check PATH or install the matching server from %{url}, then relaunch octoscode."
+  outdated: "octos %{found} is older than the %{version} this octoscode needs. Install the matching server from %{url}, then relaunch."
+  no_manager: "octos server not found: no prebuilt bundle for this platform and neither brew nor npm is available. Build the server from %{url} or point --endpoint at a running server."
+  frozen_npm: "octoscode: %{package} no longer receives Core updates. The matching server release is at %{url}."
+  command_failed: "%{program} %{action} failed (%{reason}). Install the octos server from %{url} and relaunch."
