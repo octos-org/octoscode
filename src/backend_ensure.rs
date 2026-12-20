@@ -159,17 +159,46 @@ pub fn ensure_octos_backend(cli: &mut Cli) -> Result<()> {
 }
 
 /// Older auto-provisioned releases must keep launching until the shared-server
-/// backend is published. Probe only implicit launches; explicit transports are
-/// user choices and must never silently become private stdio.
+/// backend is published, and Octos 3.0+ (`octos-ui/v2`) removed `--shared` in
+/// favor of stdio/WS `--solo`. Probe only implicit launches; explicit
+/// transports are user choices and must never silently become private stdio.
 fn select_implicit_local_transport(cli: &mut Cli, candidate: &Path) {
     if !cli.implicit_local_transport || supports_shared_server(candidate) {
         return;
     }
     cli.stdio_command = Some("octos serve --stdio --solo".to_owned());
-    eprintln!(
-        "octoscode: this backend does not advertise shared workspace sessions; \
-         using private stdio. Update Octos to enable multiple sessions in one folder."
-    );
+    if should_warn_missing_shared_server(probe_version(candidate).as_deref()) {
+        eprintln!(
+            "octoscode: this backend does not advertise shared workspace sessions; \
+             using private stdio. Update Octos to enable multiple sessions in one folder."
+        );
+    }
+}
+
+fn should_warn_missing_shared_server(version: Option<&str>) -> bool {
+    !version.is_some_and(|found| !version_lt(found, "3.0.0"))
+}
+
+fn probe_version(candidate: &Path) -> Option<String> {
+    let is_bare = {
+        let s = candidate.to_string_lossy();
+        !s.contains('/') && !s.contains('\\')
+    };
+    let output = if cfg!(windows) && is_bare {
+        let shim = where_first(candidate)?;
+        Command::new("cmd")
+            .arg("/C")
+            .arg(shim)
+            .arg("--version")
+            .output()
+            .ok()?
+    } else {
+        Command::new(candidate).arg("--version").output().ok()?
+    };
+    if !output.status.success() {
+        return None;
+    }
+    parse_octos_version(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn supports_shared_server(candidate: &Path) -> bool {
@@ -517,7 +546,11 @@ fn rewrite_program(command: &str, octos_path: &Path) -> Option<String> {
 /// `octos 1.1.0 (79c19f6d4 2026-07-11)` → `1.1.0`.
 fn parse_octos_version(output: &str) -> Option<String> {
     output.split_whitespace().find_map(|tok| {
-        let core = tok.trim_start_matches('v');
+        let core = tok
+            .trim_start_matches('v')
+            .split('-')
+            .next()
+            .unwrap_or_default();
         let mut parts = core.split('.');
         let ok = [parts.next(), parts.next(), parts.next()]
             .iter()
@@ -1256,8 +1289,25 @@ mod tests {
             parse_octos_version("octos v2.10.3\n").as_deref(),
             Some("2.10.3")
         );
+        assert_eq!(
+            parse_octos_version("octos 3.0.0\n").as_deref(),
+            Some("3.0.0")
+        );
+        assert_eq!(
+            parse_octos_version("octos 3.0.0-rc.1\n").as_deref(),
+            Some("3.0.0")
+        );
         assert_eq!(parse_octos_version("no version here"), None);
         assert_eq!(parse_octos_version("octos 1.2.3.4"), None); // 4-part isn't X.Y.Z
+    }
+
+    #[test]
+    fn missing_shared_server_warning_suppressed_for_octos_v3_and_newer() {
+        assert!(!should_warn_missing_shared_server(Some("3.0.0")));
+        assert!(!should_warn_missing_shared_server(Some("3.1.2")));
+        assert!(should_warn_missing_shared_server(Some("2.0.3")));
+        assert!(should_warn_missing_shared_server(Some("1.9.0")));
+        assert!(should_warn_missing_shared_server(None));
     }
 
     #[test]

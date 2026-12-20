@@ -1466,37 +1466,55 @@ fn protocol_skew_check() -> Check {
     }
 }
 
+/// Octos 3.0 OUP v2 protocol identifier and minimum schema version supported
+/// via the transport v2 wire translator.
+const UI_PROTOCOL_V2: &str = "octos-ui/v2";
+const UI_PROTOCOL_V2_SCHEMA_VERSION: u32 = 2;
+
+/// Core features required from an OUP v2 server (`octos-ui/v2`).
+const TUI_REQUIRED_V2_FEATURES: &[&str] = &[
+    UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
+    UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
+    UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
+    UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
+];
+
 /// Compare the TUI's compiled-in protocol against a live server's advertised
 /// capabilities. Reusable by a future live WS/stdio probe.
 ///
-/// - `[✗]` when the protocol string differs or the server's schema version is
-///   *older* than the TUI's compiled-in schema (incompatible).
+/// Accepts both OUP v1 (`octos-ui/v1alpha1`) and OUP v2 (`octos-ui/v2`).
+///
+/// - `[✗]` when the protocol string is unsupported or the server's schema
+///   version is *older* than the required schema for that protocol family.
 /// - `[!]` when the server is missing a feature the TUI requires.
 /// - `[✓]` otherwise.
 pub fn compare_against_server(server: &UiProtocolCapabilities) -> Check {
-    if server.version.protocol != UI_PROTOCOL_V1 {
+    let (min_schema, required_features) = match server.version.protocol.as_str() {
+        UI_PROTOCOL_V1 => (UI_PROTOCOL_SCHEMA_VERSION, TUI_REQUIRED_FEATURES),
+        UI_PROTOCOL_V2 => (UI_PROTOCOL_V2_SCHEMA_VERSION, TUI_REQUIRED_V2_FEATURES),
+        other => {
+            return Check::fail(
+                CAT_BACKEND,
+                "protocol skew",
+                format!(
+                    "server speaks `{other}` but the TUI speaks `{UI_PROTOCOL_V1}` or `{UI_PROTOCOL_V2}`"
+                ),
+                "upgrade whichever side is on the wrong protocol family",
+            );
+        }
+    };
+    if server.version.schema_version < min_schema {
         return Check::fail(
             CAT_BACKEND,
             "protocol skew",
             format!(
-                "server speaks `{}` but the TUI speaks `{UI_PROTOCOL_V1}`",
-                server.version.protocol
-            ),
-            "upgrade whichever side is on the wrong protocol family",
-        );
-    }
-    if server.version.schema_version < UI_PROTOCOL_SCHEMA_VERSION {
-        return Check::fail(
-            CAT_BACKEND,
-            "protocol skew",
-            format!(
-                "server schema v{} is older than the TUI's v{UI_PROTOCOL_SCHEMA_VERSION}",
+                "server schema v{} is older than the TUI's v{min_schema}",
                 server.version.schema_version
             ),
             "upgrade the octos server (`octos update`) so its schema ≥ the client's",
         );
     }
-    let missing: Vec<&str> = TUI_REQUIRED_FEATURES
+    let missing: Vec<&str> = required_features
         .iter()
         .copied()
         .filter(|f| !server.supported_features.iter().any(|s| s == f))
@@ -1506,8 +1524,8 @@ pub fn compare_against_server(server: &UiProtocolCapabilities) -> Check {
             CAT_BACKEND,
             "protocol skew",
             format!(
-                "compatible (server schema v{}, all required features present)",
-                server.version.schema_version
+                "compatible ({} schema v{}, all required features present)",
+                server.version.protocol, server.version.schema_version
             ),
         )
     } else {
@@ -2131,6 +2149,56 @@ mod tests {
         caps.version.protocol = "octos-ui/v2alpha".into();
         let check = compare_against_server(&caps);
         assert_eq!(check.status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn compare_against_server_accepts_oup_v2_capabilities() {
+        let raw = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": WS_PROBE_ID,
+            "result": {
+                "capabilities": {
+                    "protocol": "octos-ui/v2",
+                    "schema_version": 2,
+                    "version": {
+                        "protocol": "octos-ui/v2",
+                        "schema_version": 2,
+                        "jsonrpc": "2.0"
+                    },
+                    "capabilities_schema_version": 2,
+                    "supported_methods": ["config/capabilities/list", "session/open"],
+                    "supported_notifications": ["turn/started", "message/delta"],
+                    "supported_features": [
+                        "approval.typed.v1",
+                        "session.workspace_cwd.v1",
+                        "state.session_hydrate.v1",
+                        "state.turn_state_get.v1",
+                        "user_question.v1",
+                        "plan.todos.v1"
+                    ]
+                }
+            }
+        });
+        let caps = decode_matching_capabilities_response(&raw.to_string())
+            .expect("v2 capabilities frame decodes")
+            .expect("matching id");
+        let check = compare_against_server(&caps);
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("octos-ui/v2"));
+
+        let mut missing_feature = caps.clone();
+        missing_feature
+            .supported_features
+            .retain(|f| f != UI_PROTOCOL_FEATURE_USER_QUESTION_V1);
+        let warn = compare_against_server(&missing_feature);
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert!(warn.detail.contains(UI_PROTOCOL_FEATURE_USER_QUESTION_V1));
+
+        let mut old_schema = caps;
+        old_schema.version.schema_version = 1;
+        let fail = compare_against_server(&old_schema);
+        assert_eq!(fail.status, CheckStatus::Fail);
+        assert!(fail.detail.contains("older"));
     }
 
     #[test]
