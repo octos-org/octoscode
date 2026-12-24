@@ -450,6 +450,7 @@ pub struct CapabilitySet {
     methods: Vec<String>,
     features: Vec<String>,
     unsupported_methods: Vec<(String, String)>,
+    oup_v2: bool,
 }
 
 impl CapabilitySet {
@@ -466,6 +467,7 @@ impl CapabilitySet {
             methods: methods.into_iter().map(Into::into).collect(),
             features: Vec::new(),
             unsupported_methods: Vec::new(),
+            oup_v2: false,
         }
     }
 
@@ -480,6 +482,7 @@ impl CapabilitySet {
             methods: methods.into_iter().map(Into::into).collect(),
             features: features.into_iter().map(Into::into).collect(),
             unsupported_methods: Vec::new(),
+            oup_v2: false,
         }
     }
 
@@ -509,6 +512,10 @@ impl CapabilitySet {
     pub fn unsupported_methods(&self) -> &[(String, String)] {
         &self.unsupported_methods
     }
+
+    pub fn is_oup_v2(&self) -> bool {
+        self.oup_v2
+    }
 }
 
 impl From<&UiProtocolCapabilities> for CapabilitySet {
@@ -521,6 +528,7 @@ impl From<&UiProtocolCapabilities> for CapabilitySet {
                 .iter()
                 .map(|report| (report.method.clone(), report.reason.clone()))
                 .collect(),
+            oup_v2: value.version.schema_version >= 2,
         }
     }
 }

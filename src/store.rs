@@ -3587,10 +3587,14 @@ impl Store {
     }
 
     /// `Some(true)` means the locally-visible profile registry definitively
-    /// lacks `profile_id`; `None` means this is a remote launch, where the
-    /// client must not infer server-side profile existence from an empty local
-    /// list.
+    /// lacks `profile_id`; `None` means this is a remote launch or an OUP v2
+    /// server (which owns profiles in SQLite rather than legacy disk JSON),
+    /// where the client must not infer server-side profile existence from an
+    /// empty local list.
     fn local_profile_is_missing(&self, profile_id: &str) -> Option<bool> {
+        if self.is_oup_v2_server() {
+            return None;
+        }
         self.state.onboarding.profiles_data_dir.as_ref()?;
         Some(
             !self
@@ -3600,6 +3604,13 @@ impl Store {
                 .iter()
                 .any(|candidate| candidate.trim() == profile_id.trim()),
         )
+    }
+
+    fn is_oup_v2_server(&self) -> bool {
+        self.state
+            .capabilities
+            .as_ref()
+            .is_some_and(crate::menu::CapabilitySet::is_oup_v2)
     }
 
     fn server_supports_method(&self, method: &str) -> bool {
@@ -5498,10 +5509,13 @@ impl Store {
     }
 
     /// Hydrate the wizard's saved-provider view from server truth: when a
-    /// profile is resolved but `profile_llm_state` is missing (or belongs to a
-    /// different profile), fetch `profile/llm/list` so the provider-setup step
-    /// shows what is already saved instead of "not set". Quiet and idempotent —
-    /// no status noise, no re-request once the state matches.
+    /// profile is resolved (or on an OUP v2 server whose solo profile lives in
+    /// SQLite) and `profile_llm_state` is missing (or belongs to a different
+    /// profile), fetch `profile/llm/list` so the provider-setup step shows
+    /// what is already saved instead of "not set" — and so OUP v2 first-launch
+    /// can auto-open a session when a primary provider is already configured.
+    /// Quiet and idempotent — no status noise, no re-request once the state
+    /// matches.
     fn onboarding_hydrate_saved_provider_command(&self) -> Option<AppUiCommand> {
         let supported = self
             .state
@@ -5511,15 +5525,48 @@ impl Store {
         if !supported {
             return None;
         }
-        let profile_id = self.current_profile_for_onboarding()?;
-        let stale = self
-            .state
-            .profile_llm_state
-            .as_ref()
-            .is_none_or(|llm| llm.profile_id.as_deref() != Some(profile_id.as_str()));
+        let profile_id = match self.current_profile_for_onboarding() {
+            Some(profile_id) => Some(profile_id),
+            None if self.is_oup_v2_server() => None,
+            None => return None,
+        };
+        let stale = match profile_id.as_deref() {
+            Some(profile_id) => self
+                .state
+                .profile_llm_state
+                .as_ref()
+                .is_none_or(|llm| llm.profile_id.as_deref() != Some(profile_id)),
+            None => self.state.profile_llm_state.is_none(),
+        };
         stale.then_some(AppUiCommand::ProfileLlmList(ProfileLlmListParams {
-            profile_id: Some(profile_id),
+            profile_id,
         }))
+    }
+
+    /// On OUP v2 (`octos 3.0`), `launch/resolve` is absent and profiles/routes
+    /// live in server-owned SQLite (`octos.db`). When first-launch onboarding
+    /// hydrates `profile/llm/list` and discovers an already-configured primary
+    /// provider, leave onboarding and open the profile's workspace session
+    /// directly instead of trapping the user in the setup wizard.
+    fn maybe_open_oup_v2_session_after_provider_hydration(&mut self) -> Option<AppUiCommand> {
+        if !self.is_oup_v2_server()
+            || !self.state.sessions.is_empty()
+            || !self.active_menu_is_onboarding()
+            || self.state.onboarding.creating_new_profile
+            || self.state.onboarding.research_lane_intent
+        {
+            return None;
+        }
+        let llm_state = self.state.profile_llm_state.as_ref()?;
+        llm_state.primary_provider()?;
+        let profile_id = self
+            .state
+            .onboarding
+            .effective_profile_id(None)
+            .or_else(|| llm_state.profile_id.clone())?;
+        self.close_all_menus();
+        self.state.focus = FocusPane::Composer;
+        self.open_resolved_launch_session(profile_id)
     }
 
     fn onboarding_fetch_models_command(&mut self) -> Option<AppUiCommand> {
@@ -9796,6 +9843,9 @@ impl Store {
             }
             ClientEvent::ProfileLlmList(event) => {
                 self.apply_profile_llm_list_event(event);
+                if let Some(command) = self.maybe_open_oup_v2_session_after_provider_hydration() {
+                    return Some(command);
+                }
                 self.refresh_active_menu_if_open();
                 None
             }
@@ -11161,13 +11211,19 @@ impl Store {
             return;
         }
 
-        // Phase 3 startup picker. Only a local-solo backend has nameable
-        // on-disk profiles to attach, so the picker/attach branches are gated on
-        // that; a pinned `--profile-id`, a first-ever run, or a legacy-auth
-        // server all fall through to the pre-existing single onboarding entry.
+        // Phase 3 startup picker. Only a legacy local-solo backend has nameable
+        // on-disk profiles to attach (OUP v2 servers own profiles in SQLite, so
+        // ignore any leftover legacy `profiles/*.json` files on disk); a pinned
+        // `--profile-id`, a first-ever run, or a legacy-auth server all fall
+        // through to the pre-existing single onboarding entry.
+        let disk_profiles: &[String] = if self.is_oup_v2_server() {
+            &[]
+        } else {
+            &self.state.onboarding.available_profiles
+        };
         let decision = crate::model::StartupProfileDecision::decide(
             self.state.onboarding.launch_profile_id.as_deref(),
-            &self.state.onboarding.available_profiles,
+            disk_profiles,
         );
         match decision {
             // >1 profile, nothing pinned: let the user choose which to attach.

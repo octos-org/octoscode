@@ -94,6 +94,10 @@ const SESSION_OPEN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `client_hello` is a compatibility negotiation. A server that predates it
 /// falls back to its stdio defaults after this bounded wait.
 const CLIENT_HELLO_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// `config/capabilities/list` detects whether the server speaks OUP v1 or OUP
+/// v2 before follow-up bootstrap RPCs are serialized. A legacy/mock server that
+/// never answers falls back to OUP v1 after this bounded wait.
+const CAPABILITIES_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A freshly spawned stdio child serves nothing until its bootstrap finishes
 /// (profile store, plugin verification, ledger recovery: ~10-15 s on a cold
 /// instance dir). Until the child has produced its FIRST frame, the hello and
@@ -478,6 +482,7 @@ pub struct ProtocolAppUiBackend {
     /// subscription switches to the scoped stream.
     backend_relaunch_reconcile_pending: bool,
     client_hello_barrier: Option<RequestBarrier>,
+    capabilities_barrier: Option<RequestBarrier>,
     refresh_capabilities_on_reconnect: bool,
     /// The current stdio child has written at least one frame, i.e. its
     /// bootstrap is over and the steady-state barrier deadlines apply.
@@ -645,12 +650,16 @@ struct PendingRequest {
 #[derive(Debug, Default)]
 struct ProtocolExchange {
     pending_requests: HashMap<String, PendingRequest>,
+    v2_pending_meta: HashMap<String, oup_v2::V2PendingMeta>,
     session_cursors: HashMap<SessionKey, UiCursor>,
     /// Server-confirmed `workspace_root` per session, captured from
     /// `session/opened` (see [`Self::record_event_state`]). Used by the
     /// reconnect/launch reopen to scope to the session's real workspace, not
     /// `launch.cwd` (#476).
     session_workspace_roots: HashMap<SessionKey, String>,
+    wire: oup_v2::WireProtocol,
+    v2: oup_v2::OupV2State,
+    pending_followups: VecDeque<RpcRequest<Value>>,
     next_request_id: u64,
 }
 
@@ -784,8 +793,16 @@ impl ProtocolExchange {
             AppUiCommand::GetWorkspaceDiff { request_id, .. } => request_id.clone(),
             _ => self.next_request_id(),
         };
-        let request = rpc_request_from_command(request_id.clone(), command)?;
+        let (request, v2_meta) = if self.wire == oup_v2::WireProtocol::V2 {
+            let translated = self.v2.translate_request(request_id.clone(), command)?;
+            (translated.request, translated.meta)
+        } else {
+            (rpc_request_from_command(request_id.clone(), command)?, None)
+        };
 
+        if let Some(meta) = v2_meta {
+            self.v2_pending_meta.insert(request_id.clone(), meta);
+        }
         self.pending_requests.insert(
             request_id,
             PendingRequest {
@@ -798,6 +815,13 @@ impl ProtocolExchange {
         );
 
         Ok(request)
+    }
+
+    fn remove_pending_request(&mut self, request_id: &str) -> Option<PendingRequest> {
+        if let Some(meta) = self.v2_pending_meta.remove(request_id) {
+            self.v2.on_request_failed(Some(&meta));
+        }
+        self.pending_requests.remove(request_id)
     }
 
     fn build_client_hello_request(
@@ -826,6 +850,10 @@ impl ProtocolExchange {
         )
     }
 
+    fn take_followup_requests(&mut self) -> Vec<RpcRequest<Value>> {
+        self.pending_followups.drain(..).collect()
+    }
+
     fn command_with_resume_cursor(&self, command: AppUiCommand) -> AppUiCommand {
         let AppUiCommand::OpenSession(mut params) = command else {
             return command;
@@ -839,13 +867,276 @@ impl ProtocolExchange {
     }
 
     fn decode_rpc_text(&mut self, text: &str) -> Result<Option<ClientEvent>> {
-        let event = rpc_text_to_app_event_with_pending(text, &mut self.pending_requests)?;
+        let event = self.decode_rpc_text_inner(text)?;
         match &event {
             Some(ClientEvent::App(event)) => self.record_event_state(event),
             Some(ClientEvent::ContextLifecycle(event)) => self.record_event_state(&event.event),
             _ => {}
         }
         Ok(event)
+    }
+
+    fn decode_rpc_text_inner(&mut self, text: &str) -> Result<Option<ClientEvent>> {
+        if text.len() > MAX_TEXT_FRAME_BYTES {
+            return Ok(Some(
+                app_error(
+                    "frame_too_large",
+                    format!(
+                        "UI protocol frame is {} bytes; max is {MAX_TEXT_FRAME_BYTES}",
+                        text.len()
+                    ),
+                )
+                .into(),
+            ));
+        }
+
+        // Skip the v1 hot-notification fast path when speaking OUP v2 so every
+        // push notification flows through `oup_v2::translate_notification()`.
+        if self.wire != oup_v2::WireProtocol::V2
+            && let Ok(env) = serde_json::from_str::<RawRpcEnvelope<'_>>(text)
+            && env.jsonrpc.is_some_and(|v| v.get() == r#""2.0""#)
+            && let Some(raw_method) = env.method
+            && env.id.is_none()
+            && env.result.is_none()
+            && env.error.is_none()
+            && let Ok(method) = serde_json::from_str::<&str>(raw_method.get())
+        {
+            if method == "server/heartbeat" {
+                return Ok(None);
+            }
+            let raw_params = env.params.map(|p| p.get()).unwrap_or("null");
+            if let Some(event) = decode_hot_notification_fast_path(method, raw_params) {
+                return Ok(Some(event));
+            }
+        }
+
+        let value: Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(err) => {
+                let preview: String = text.chars().take(80).collect();
+                return Ok(Some(
+                    app_error(
+                        "malformed_json",
+                        format!("UI protocol frame is not JSON: {err}; preview={preview:?}"),
+                    )
+                    .into(),
+                ));
+            }
+        };
+
+        let Value::Object(mut frame) = value else {
+            return Ok(Some(
+                app_error("malformed_frame", "UI protocol frame must be a JSON object").into(),
+            ));
+        };
+
+        if let Some(error) = validate_jsonrpc_v2(&frame) {
+            return Ok(Some(error.into()));
+        }
+
+        let has_method = frame.contains_key("method");
+        let has_id = frame.contains_key("id");
+        let has_result = frame.contains_key("result");
+        let has_error = frame.contains_key("error");
+
+        if has_method {
+            if has_id || has_result || has_error {
+                return Ok(Some(
+                    app_error(
+                        "malformed_frame",
+                        "UI protocol notification must not include id, result, or error",
+                    )
+                    .into(),
+                ));
+            }
+            let Some(method) = frame.remove("method").and_then(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            }) else {
+                return Ok(Some(
+                    app_error(
+                        "malformed_frame",
+                        "UI protocol notification method must be a string",
+                    )
+                    .into(),
+                ));
+            };
+            let params = frame.remove("params").unwrap_or(Value::Null);
+            if method == "server/heartbeat" {
+                return Ok(None);
+            }
+            if self.wire == oup_v2::WireProtocol::V2 {
+                return match self.v2.translate_notification(&method, params) {
+                    Ok(event) => Ok(event),
+                    Err(err) => Ok(Some(app_error("invalid_params", format!("{err:#}")).into())),
+                };
+            }
+            if method == "peer/team/updated" {
+                return Ok(Some(match serde_json::from_value(params) {
+                    Ok(team) => ClientEvent::WorkspaceTeamUpdated(team),
+                    Err(error) => app_error(
+                        "invalid_params",
+                        format!("invalid workspace team update: {error}"),
+                    )
+                    .into(),
+                }));
+            }
+            if method == crate::model::APPUI_METHOD_PEER_STAGED {
+                return Ok(Some(peer_staged_notification_to_client_event(params)));
+            }
+            if method == crate::model::APPUI_METHOD_PEER_CLOSED {
+                return Ok(Some(peer_closed_notification_to_client_event(params)));
+            }
+            if method == crate::model::APPUI_METHOD_BACKGROUND_ACTIVITY {
+                return Ok(Some(background_activity_notification_to_client_event(
+                    params,
+                )));
+            }
+            if method == crate::model::APPUI_METHOD_JUDGE_DECISION {
+                return Ok(Some(judge_decision_notification_to_client_event(params)));
+            }
+            return Ok(Some(notification_to_client_event(&method, params)));
+        }
+
+        if has_result || has_error || has_id {
+            if !has_id {
+                return Ok(Some(
+                    app_error("malformed_frame", "UI protocol response is missing id").into(),
+                ));
+            }
+            if has_result == has_error {
+                return Ok(Some(
+                    app_error(
+                        "malformed_frame",
+                        "UI protocol response must include exactly one of result or error",
+                    )
+                    .into(),
+                ));
+            }
+
+            if has_error {
+                if let Ok(Some(req_id)) = response_id(&frame)
+                    && let Some(meta) = self.v2_pending_meta.remove(&req_id)
+                {
+                    self.v2.on_request_failed(Some(&meta));
+                }
+                return Ok(Some(error_response_to_app_event(
+                    &frame,
+                    &mut self.pending_requests,
+                )));
+            }
+
+            return self.decode_success_response(&mut frame);
+        }
+
+        Ok(Some(
+            app_error(
+                "malformed_frame",
+                "unsupported UI protocol frame: expected JSON-RPC notification or response",
+            )
+            .into(),
+        ))
+    }
+
+    fn decode_success_response(
+        &mut self,
+        frame: &mut serde_json::Map<String, Value>,
+    ) -> Result<Option<ClientEvent>> {
+        let id = match response_id(frame) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                return Ok(Some(
+                    app_error(
+                        "malformed_frame",
+                        "UI protocol success response id must not be null",
+                    )
+                    .into(),
+                ));
+            }
+            Err(event) => return Ok(Some((*event).into())),
+        };
+
+        let Some(result) = frame.remove("result") else {
+            return Ok(Some(
+                app_error(
+                    "malformed_frame",
+                    "UI protocol response is missing result field",
+                )
+                .into(),
+            ));
+        };
+
+        let v2_meta = self.v2_pending_meta.remove(&id);
+        let Some(pending_request) = self.pending_requests.remove(&id) else {
+            return Ok(None);
+        };
+
+        if matches!(
+            pending_request.method.as_str(),
+            crate::model::APPUI_METHOD_CONFIG_CAPABILITIES_LIST | APPUI_METHOD_CLIENT_HELLO
+        ) && let Some(detected) = oup_v2::detect_capabilities_wire_protocol(&result)
+        {
+            self.wire = detected;
+            if detected == oup_v2::WireProtocol::V2 {
+                return match self.v2.normalize_capabilities_result(result) {
+                    Ok(normalized) => decode_success_result(id, pending_request, normalized),
+                    Err(err) => Ok(Some(
+                        app_error(
+                            "invalid_result",
+                            format!(
+                                "failed to normalize OUP v2 capabilities for {}: {err:#}",
+                                pending_request.method
+                            ),
+                        )
+                        .into(),
+                    )),
+                };
+            }
+        }
+
+        if self.wire == oup_v2::WireProtocol::V2
+            && let Some(meta) = v2_meta
+        {
+            return match self.v2.translate_response(meta, result) {
+                Ok(oup_v2::TranslatedResponse::Value(v1_result)) => {
+                    decode_success_result(id, pending_request, v1_result)
+                }
+                Ok(oup_v2::TranslatedResponse::Silent) => Ok(None),
+                Ok(oup_v2::TranslatedResponse::FollowUp(followup)) => {
+                    let followup_id = self.next_request_id();
+                    self.v2_pending_meta
+                        .insert(followup_id.clone(), followup.meta);
+                    self.pending_requests.insert(
+                        followup_id.clone(),
+                        PendingRequest {
+                            method: followup.logical_method,
+                            select_session: None,
+                            hydrate_session: None,
+                            target_session: None,
+                            interrupt_target: None,
+                        },
+                    );
+                    self.pending_followups.push_back(RpcRequest::new(
+                        followup_id,
+                        followup.wire_method,
+                        followup.params,
+                    ));
+                    Ok(None)
+                }
+                Err(err) => Ok(Some(
+                    app_error(
+                        "invalid_result",
+                        format!(
+                            "failed to decode OUP v2 result for {}: {err:#}",
+                            pending_request.method
+                        ),
+                    )
+                    .into(),
+                )),
+            };
+        }
+
+        decode_success_result(id, pending_request, result)
     }
 
     fn record_event_state(&mut self, event: &AppUiEvent) {
@@ -884,6 +1175,9 @@ impl ProtocolExchange {
         pending_requests
             .into_iter()
             .map(|(id, request)| {
+                if let Some(meta) = self.v2_pending_meta.remove(&id) {
+                    self.v2.on_request_failed(Some(&meta));
+                }
                 let method = request.method;
                 let event = app_error(
                     "request_cancelled",
@@ -1442,6 +1736,14 @@ impl StdioTransportDriver {
                     crate::profiles::instance_data_dir_for_launch(Some(&self.command), &process_cwd)
                 {
                     command.env("OCTOS_INSTANCE_DATA_DIR", &instance_dir);
+                    let has_explicit_data_dir = std::env::var_os("OCTOS_DATA_DIR")
+                        .is_some_and(|value| !value.is_empty())
+                        || crate::profiles::command_tokens(&self.command)
+                            .iter()
+                            .any(|token| token.starts_with("OCTOS_DATA_DIR="));
+                    if !has_explicit_data_dir {
+                        command.env("OCTOS_DATA_DIR", &instance_dir);
+                    }
                 }
                 command
                     .stdin(Stdio::piped())
@@ -2050,6 +2352,7 @@ impl ProtocolAppUiBackend {
             sending_reconnect_open: false,
             backend_relaunch_reconcile_pending: false,
             client_hello_barrier: None,
+            capabilities_barrier: None,
             stdio_child_served_frame: false,
             ws_connect_in_flight: false,
             refresh_capabilities_on_reconnect: false,
@@ -2312,6 +2615,7 @@ impl ProtocolAppUiBackend {
         self.reconnect.record_disconnect(Instant::now());
         self.refresh_capabilities_on_reconnect = true;
         self.client_hello_barrier = None;
+        self.capabilities_barrier = None;
         self.reconnect_open_barrier = None;
         self.reconnect_session_scopes.clear();
         // A command deferred behind this connection's barriers never crosses
@@ -2601,6 +2905,19 @@ impl ProtocolAppUiBackend {
                 .map(|pending| (request_id, pending))
         });
         let event = self.protocol.decode_rpc_text(text)?;
+        for followup in self.protocol.take_followup_requests() {
+            let followup_id = followup.id.clone();
+            let followup_method = followup.method.clone();
+            let encoded = serde_json::to_string(&followup)
+                .wrap_err("failed to encode internal follow-up JSON-RPC request")?;
+            if let Err(err) = self.send_text(encoded) {
+                self.protocol.remove_pending_request(&followup_id);
+                self.mark_disconnected(format!(
+                    "UI protocol disconnected while sending {followup_method} follow-up: {err:#}"
+                ));
+                return Ok(self.queue.pop_front());
+            }
+        }
         let Some((request_id, pending)) = response_request else {
             return Ok(event);
         };
@@ -2631,6 +2948,19 @@ impl ProtocolAppUiBackend {
             };
         }
 
+        if pending.method == crate::model::APPUI_METHOD_CONFIG_CAPABILITIES_LIST
+            && self
+                .capabilities_barrier
+                .as_ref()
+                .is_some_and(|barrier| barrier.request_id == request_id)
+        {
+            self.capabilities_barrier = None;
+            if self.protocol.wire == oup_v2::WireProtocol::Unknown {
+                self.protocol.wire = oup_v2::WireProtocol::V1;
+            }
+            self.flush_deferred_after_protocol_barrier();
+        }
+
         if pending.method == methods::SESSION_OPEN
             && self
                 .reconnect_open_barrier
@@ -2642,7 +2972,17 @@ impl ProtocolAppUiBackend {
                 .as_ref()
                 .map(|barrier| barrier.session_id.clone());
             let opened_session = opened_session_from_client_event(event.as_ref());
-            if opened_session == expected_session {
+            let matches_expected = opened_session == expected_session
+                || (self.protocol.wire == oup_v2::WireProtocol::V2
+                    && expected_session.as_ref().is_some_and(SessionKey::is_empty)
+                    && opened_session.as_ref().is_some_and(|sid| !sid.is_empty()));
+            if matches_expected {
+                if expected_session.as_ref().is_some_and(SessionKey::is_empty)
+                    && let (Some(reopen), Some(assigned)) =
+                        (self.reopen_session.as_mut(), opened_session)
+                {
+                    reopen.session_id = assigned;
+                }
                 self.reconnect_open_barrier = None;
                 self.session_open_required = false;
                 // The server confirmed this scope: promote the candidate so a
@@ -2726,7 +3066,10 @@ impl ProtocolAppUiBackend {
                 );
                 break;
             }
-            if self.client_hello_barrier.is_some() || self.reconnect_open_barrier.is_some() {
+            if self.client_hello_barrier.is_some()
+                || self.capabilities_barrier.is_some()
+                || self.reconnect_open_barrier.is_some()
+            {
                 break;
             }
         }
@@ -2806,6 +3149,9 @@ impl ProtocolAppUiBackend {
         if let Some(barrier) = self.client_hello_barrier.as_mut() {
             barrier.started_at = now;
         }
+        if let Some(barrier) = self.capabilities_barrier.as_mut() {
+            barrier.started_at = now;
+        }
         if let Some(barrier) = self.reconnect_open_barrier.as_mut() {
             barrier.request.started_at = now;
         }
@@ -2832,6 +3178,11 @@ impl ProtocolAppUiBackend {
         } else {
             CLIENT_HELLO_RESPONSE_TIMEOUT
         };
+        let capabilities_deadline = if startup_pending {
+            STDIO_CHILD_STARTUP_GRACE
+        } else {
+            CAPABILITIES_RESPONSE_TIMEOUT
+        };
         let open_deadline = if startup_pending {
             STDIO_CHILD_STARTUP_GRACE
         } else {
@@ -2850,6 +3201,17 @@ impl ProtocolAppUiBackend {
                 })
                 .into(),
             );
+            self.flush_deferred_after_protocol_barrier();
+        }
+        if self.capabilities_barrier.as_ref().is_some_and(|barrier| {
+            now.saturating_duration_since(barrier.started_at) >= capabilities_deadline
+        }) {
+            if let Some(barrier) = self.capabilities_barrier.take() {
+                self.protocol.pending_requests.remove(&barrier.request_id);
+            }
+            if self.protocol.wire == oup_v2::WireProtocol::Unknown {
+                self.protocol.wire = oup_v2::WireProtocol::V1;
+            }
             self.flush_deferred_after_protocol_barrier();
         }
         if self.reconnect_open_barrier.as_ref().is_some_and(|barrier| {
@@ -2985,6 +3347,9 @@ impl ProtocolAppUiBackend {
                 let now = Instant::now();
                 self.reconnect.record_success(now);
                 if let Some(barrier) = &mut self.client_hello_barrier {
+                    barrier.started_at = now;
+                }
+                if let Some(barrier) = &mut self.capabilities_barrier {
                     barrier.started_at = now;
                 }
                 if let Some(barrier) = &mut self.reconnect_open_barrier {
@@ -3301,6 +3666,7 @@ impl AppUiBackend for ProtocolAppUiBackend {
         // double serialization.
         let needs_preflight = self.connection_state != ProtocolConnectionState::Connected
             || self.client_hello_barrier.is_some()
+            || self.capabilities_barrier.is_some()
             || self.reconnect_open_barrier.is_some();
         if needs_preflight {
             let preview_id = format!("tui-{}", self.protocol.next_request_id.saturating_add(1));
@@ -3327,6 +3693,16 @@ impl AppUiBackend for ProtocolAppUiBackend {
         self.ensure_connected()?;
         if self.client_hello_barrier.is_some() {
             self.defer_until_protocol_barrier(command, "stdio client feature negotiation")?;
+            return Ok(());
+        }
+
+        // Wait for the initial `config/capabilities/list` response before
+        // serializing follow-up bootstrap commands so OUP v2 servers receive
+        // translated wire payloads from the very first RPC.
+        if self.capabilities_barrier.is_some()
+            && !matches!(command, AppUiCommand::ListConfigCapabilities(_))
+        {
+            self.defer_until_protocol_barrier(command, "config/capabilities/list")?;
             return Ok(());
         }
 
@@ -3380,6 +3756,10 @@ impl AppUiBackend for ProtocolAppUiBackend {
             self.pending_launch_resolve = Some(params.clone());
         }
 
+        let arming_capabilities_barrier =
+            matches!(command, AppUiCommand::ListConfigCapabilities(_))
+                && self.protocol.wire == oup_v2::WireProtocol::Unknown
+                && self.capabilities_barrier.is_none();
         let opening_session = match &command {
             AppUiCommand::OpenSession(params) => Some(params.session_id.clone()),
             _ => None,
@@ -3391,7 +3771,7 @@ impl AppUiBackend for ProtocolAppUiBackend {
         if text.len() > MAX_TEXT_FRAME_BYTES {
             // #22b-r1: recover the hydrate session attribution before dropping
             // the pending entry.
-            let removed = self.protocol.pending_requests.remove(&request_id);
+            let removed = self.protocol.remove_pending_request(&request_id);
             let hydrate_session = removed.as_ref().and_then(|p| p.hydrate_session.clone());
             let target_session = removed.and_then(|p| p.target_session);
             let message = frame_too_large_message(method.as_str(), &request_id, text.len());
@@ -3420,6 +3800,12 @@ impl AppUiBackend for ProtocolAppUiBackend {
             return Ok(());
         }
 
+        if arming_capabilities_barrier {
+            self.capabilities_barrier = Some(RequestBarrier {
+                request_id: request_id.clone(),
+                started_at: Instant::now(),
+            });
+        }
         if let Some(session_id) = opening_session {
             self.reconnect_open_barrier = Some(SessionOpenBarrier {
                 request: RequestBarrier {
@@ -3437,8 +3823,7 @@ impl AppUiBackend for ProtocolAppUiBackend {
             // #22b-r1: recover the hydrate session attribution (see above).
             let hydrate_session = self
                 .protocol
-                .pending_requests
-                .remove(&request_id)
+                .remove_pending_request(&request_id)
                 .and_then(|pending| pending.hydrate_session);
             self.mark_disconnected(format!(
                 "UI protocol disconnected; reconnect will retry on next send/read: {err:#}"
@@ -4088,6 +4473,7 @@ fn decode_hot_notification_fast_path(method: &str, raw_params: &str) -> Option<C
     }
 }
 
+#[cfg(test)]
 fn rpc_text_to_app_event_with_pending(
     text: &str,
     pending_requests: &mut HashMap<String, PendingRequest>,
@@ -4142,6 +4528,7 @@ fn rpc_text_to_app_event_with_pending(
     rpc_value_to_app_event(value, pending_requests)
 }
 
+#[cfg(test)]
 fn rpc_value_to_app_event(
     value: Value,
     pending_requests: &mut HashMap<String, PendingRequest>,
@@ -4277,6 +4664,7 @@ fn validate_jsonrpc_v2(frame: &serde_json::Map<String, Value>) -> Option<AppUiEv
     }
 }
 
+#[cfg(test)]
 fn success_response_to_app_event(
     frame: &mut serde_json::Map<String, Value>,
     pending_requests: &mut HashMap<String, PendingRequest>,
@@ -4310,6 +4698,14 @@ fn success_response_to_app_event(
         return Ok(None);
     };
 
+    decode_success_result(id, pending_request, result)
+}
+
+fn decode_success_result(
+    id: String,
+    pending_request: PendingRequest,
+    result: Value,
+) -> Result<Option<ClientEvent>> {
     match pending_request.method.as_str() {
         APPUI_METHOD_CLIENT_HELLO => {
             match serde_json::from_value::<ConfigCapabilitiesListResult>(result) {
@@ -6118,6 +6514,9 @@ fn session_opened_compat(
     }))
     .expect("mock session/opened payload must match octos-core")
 }
+
+#[path = "transport/oup_v2.rs"]
+mod oup_v2;
 
 #[cfg(any(test, feature = "mock-backend"))]
 #[path = "transport/mock.rs"]

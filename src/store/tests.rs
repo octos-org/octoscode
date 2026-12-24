@@ -10510,6 +10510,177 @@ fn escape_keeps_startup_picker_open() {
     assert!(store.active_menu_id_is(crate::menu::registry::MENU_PROFILE_PICKER));
 }
 
+fn oup_v2_solo_capabilities_event() -> ClientEvent {
+    let mut capabilities = UiProtocolCapabilities::new(
+        &[
+            crate::model::APPUI_METHOD_PROFILE_LOCAL_CREATE,
+            crate::model::APPUI_METHOD_MODEL_LIST,
+            methods::SESSION_OPEN,
+        ],
+        &[],
+    );
+    capabilities.version.protocol = "octos-ui/v2".into();
+    capabilities.version.schema_version = 2;
+    capabilities.capabilities_schema_version = 2;
+    ClientEvent::Capabilities(CapabilitiesClientEvent {
+        result: crate::model::ConfigCapabilitiesListResult { capabilities },
+        message: "Octos UI v2 capabilities refreshed".into(),
+    })
+}
+
+fn sample_configured_primary_provider() -> crate::model::LlmConfiguredProvider {
+    crate::model::LlmConfiguredProvider {
+        provider: "oasp".into(),
+        model: "DeepSeek-V4.1-Flash".into(),
+        family_id: Some("oasp".into()),
+        model_id: Some("DeepSeek-V4.1-Flash".into()),
+        route: None,
+        route_id: Some("rte_1".into()),
+        base_url: Some("ws://127.0.0.1:8000/v1/oasp/ws".into()),
+        api_key_env: None,
+        has_api_key: true,
+        selected: true,
+        available: Some(true),
+        model_hints: None,
+        cost_per_m: None,
+        strong: None,
+    }
+}
+
+#[test]
+fn oup_v2_pinned_local_profile_ignores_empty_legacy_profiles_dir_and_opens_session() {
+    let mut store = protocol_store_without_sessions();
+    store.state.onboarding.profiles_data_dir = Some("/tmp/octos-3-data".into());
+    store.state.onboarding.available_profiles.clear();
+    store.state.onboarding.launch_profile_id = Some("local".into());
+    store.state.onboarding.workspace_candidate = Some("/tmp/deck-ws".into());
+
+    let cmd = store.apply_client_event(oup_v2_solo_capabilities_event());
+    assert!(
+        !store.state.onboarding.creating_new_profile,
+        "OUP v2 must not treat an empty legacy profiles/ dir as a missing server profile"
+    );
+    assert_eq!(store.state.onboarding.profile_id.as_deref(), Some("local"));
+    assert_eq!(
+        cmd,
+        Some(AppUiCommand::ProfileLlmList(ProfileLlmListParams {
+            profile_id: Some("local".into()),
+        }))
+    );
+
+    let open_cmd =
+        store.apply_client_event(ClientEvent::ProfileLlmList(ProfileLlmListClientEvent {
+            result: crate::model::ProfileLlmListResult {
+                profile_id: Some("local".into()),
+                primary: Some(sample_configured_primary_provider()),
+                fallbacks: Vec::new(),
+                llm: None,
+                runtime_policy_stamp: None,
+            },
+            message: "Loaded profile LLM settings".into(),
+        }));
+    assert!(
+        !store.active_menu_is_onboarding(),
+        "hydrated OUP v2 provider should leave onboarding"
+    );
+    assert_eq!(store.state.focus, FocusPane::Composer);
+    match open_cmd {
+        Some(AppUiCommand::OpenSession(params)) => {
+            assert_eq!(params.profile_id.as_deref(), Some("local"));
+            assert_eq!(params.cwd.as_deref(), Some("/tmp/deck-ws"));
+        }
+        other => panic!("expected OpenSession after OUP v2 provider hydration, got {other:?}"),
+    }
+}
+
+#[test]
+fn oup_v2_bare_first_launch_probes_saved_provider_and_opens_session() {
+    let mut store = protocol_store_without_sessions();
+    store.state.onboarding.profiles_data_dir = Some("/tmp/octos-3-data".into());
+    // Leftover Octos 2.x disk profiles must not hijack OUP v2 into the legacy picker.
+    store.state.onboarding.available_profiles = vec!["legacy-a".into(), "legacy-b".into()];
+    store.state.onboarding.workspace_candidate = Some("/tmp/deck-ws".into());
+
+    let cmd = store.apply_client_event(oup_v2_solo_capabilities_event());
+    assert!(store.active_menu_id_is(crate::menu::registry::MENU_ONBOARD));
+    assert_eq!(
+        cmd,
+        Some(AppUiCommand::ProfileLlmList(ProfileLlmListParams {
+            profile_id: None,
+        }))
+    );
+
+    let open_cmd =
+        store.apply_client_event(ClientEvent::ProfileLlmList(ProfileLlmListClientEvent {
+            result: crate::model::ProfileLlmListResult {
+                profile_id: Some("local".into()),
+                primary: Some(sample_configured_primary_provider()),
+                fallbacks: Vec::new(),
+                llm: None,
+                runtime_policy_stamp: None,
+            },
+            message: "Loaded profile LLM settings".into(),
+        }));
+    assert!(!store.active_menu_is_onboarding());
+    assert_eq!(store.state.focus, FocusPane::Composer);
+    match open_cmd {
+        Some(AppUiCommand::OpenSession(params)) => {
+            assert_eq!(params.profile_id.as_deref(), Some("local"));
+            assert_eq!(params.cwd.as_deref(), Some("/tmp/deck-ws"));
+        }
+        other => panic!("expected OpenSession for bare OUP v2 launch, got {other:?}"),
+    }
+}
+
+#[test]
+fn oup_v2_bare_first_launch_stays_in_onboarding_when_no_provider_configured() {
+    let mut store = protocol_store_without_sessions();
+    store.state.onboarding.profiles_data_dir = Some("/tmp/octos-3-fresh".into());
+
+    let cmd = store.apply_client_event(oup_v2_solo_capabilities_event());
+    assert_eq!(
+        cmd,
+        Some(AppUiCommand::ProfileLlmList(ProfileLlmListParams {
+            profile_id: None,
+        }))
+    );
+
+    let follow_up =
+        store.apply_client_event(ClientEvent::ProfileLlmList(ProfileLlmListClientEvent {
+            result: crate::model::ProfileLlmListResult {
+                profile_id: None,
+                primary: None,
+                fallbacks: Vec::new(),
+                llm: None,
+                runtime_policy_stamp: None,
+            },
+            message: "Loaded profile LLM settings".into(),
+        }));
+    assert!(follow_up.is_none());
+    assert!(store.active_menu_id_is(crate::menu::registry::MENU_ONBOARD));
+}
+
+#[test]
+fn oup_v2_profile_llm_list_does_not_close_onboarding_when_session_is_open() {
+    let mut store = store_with_empty_session();
+    store.apply_client_event(oup_v2_solo_capabilities_event());
+    store.open_menu(MenuId::from(crate::menu::registry::MENU_ONBOARD));
+
+    let follow_up =
+        store.apply_client_event(ClientEvent::ProfileLlmList(ProfileLlmListClientEvent {
+            result: crate::model::ProfileLlmListResult {
+                profile_id: Some("local".into()),
+                primary: Some(sample_configured_primary_provider()),
+                fallbacks: Vec::new(),
+                llm: None,
+                runtime_policy_stamp: None,
+            },
+            message: "Loaded profile LLM settings".into(),
+        }));
+    assert!(follow_up.is_none());
+    assert!(store.active_menu_id_is(crate::menu::registry::MENU_ONBOARD));
+}
+
 // ---- Phase 2: nameable-profiles create-command negotiation ----
 
 #[test]

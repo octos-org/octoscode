@@ -6394,6 +6394,11 @@ fn protocol_backend_readonly_bootstrap_connects_opens_and_reads_existing_session
         crate::model::APPUI_METHOD_CONFIG_CAPABILITIES_LIST
     );
 
+    let event = next_event_until(&mut backend);
+    let ClientEvent::Capabilities(_) = event else {
+        panic!("expected capabilities event");
+    };
+
     let llm_request = server.recv_json();
     assert_eq!(llm_request["method"], crate::model::APPUI_METHOD_MODEL_LIST);
     assert_eq!(llm_request["params"]["profile_id"], json!("coding"));
@@ -6402,11 +6407,6 @@ fn protocol_backend_readonly_bootstrap_connects_opens_and_reads_existing_session
     assert_eq!(open_request["method"], methods::SESSION_OPEN);
     assert_eq!(open_request["params"]["session_id"], json!("session-123"));
     assert_eq!(open_request["params"]["cwd"], json!("/repo"));
-
-    let event = next_event_until(&mut backend);
-    let ClientEvent::Capabilities(_) = event else {
-        panic!("expected capabilities event");
-    };
 
     let event = next_event_until(&mut backend);
     let event = unwrap_app_event(event);
