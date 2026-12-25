@@ -7,6 +7,11 @@ license = "Apache-2.0"
 repository = "https://github.com/octos-org/octoscode"
 description = "OctoLoop (OLP) orchestration CLI, MCP server, runtime guard, and outer-duty lock"
 
+# Octoscode includes OLP in the client. Its release tag only publishes
+# the client, while the standalone binary remains available to Cargo users.
+[package.metadata.dist]
+dist = false
+
 [[bin]]
 name = "octoloop"
 path = "src/main.rs"
