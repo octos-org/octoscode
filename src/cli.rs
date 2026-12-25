@@ -118,10 +118,8 @@ impl Lang {
     }
 }
 
-/// The local backend command a bare launch defaults to. The legacy field
-/// name is retained for config compatibility; --shared selects WebSocket
-/// discovery instead of a private stdio child.
-pub const DEFAULT_STDIO_COMMAND: &str = "octos serve --shared --solo";
+/// Octos 3 starts a private OUP server for a bare local launch.
+pub const DEFAULT_STDIO_COMMAND: &str = "octos serve --stdio --solo";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
@@ -129,9 +127,9 @@ pub struct Cli {
     pub config: Option<PathBuf>,
     /// Backend mode.
     pub mode: Mode,
-    /// UI Protocol v1 WebSocket endpoint.
+    /// Octos UI Protocol WebSocket endpoint.
     pub base_url: Option<String>,
-    /// UI Protocol v1 stdio child command.
+    /// Octos UI Protocol stdio child command.
     pub stdio_command: Option<String>,
     /// True only when no transport was provided by CLI or configuration.
     pub implicit_local_transport: bool,
@@ -207,7 +205,7 @@ fn version_string() -> &'static str {
 #[command(
     name = "octoscode",
     version = version_string(),
-    about = "Mock-backed Octoscode prototype on the Octos UI Protocol boundary",
+    about = "Terminal client for Octos",
     // These leading positionals are handled before clap (see `cmd::dispatch`),
     // so they don't appear as clap subcommands above. (Profiles are created in
     // the TUI — first-launch onboarding, or `/profiles` → "Create a new profile".)
@@ -227,7 +225,7 @@ struct CliArgs {
     #[arg(long, value_enum)]
     pub mode: Option<Mode>,
 
-    /// UI Protocol v1 WebSocket endpoint.
+    /// Octos UI Protocol WebSocket endpoint.
     #[arg(
         long = "endpoint",
         alias = "protocol-endpoint",
@@ -238,7 +236,7 @@ struct CliArgs {
     )]
     pub base_url: Option<String>,
 
-    /// UI Protocol v1 stdio child command.
+    /// Octos UI Protocol stdio child command.
     #[arg(
         long = "stdio-command",
         value_name = "CMD",
@@ -951,16 +949,14 @@ mod tests {
     }
 
     #[test]
-    fn should_default_bare_launch_to_shared_protocol() {
-        // A bare launch (no mode, no transport, no config) now connects to the
-        // shared local backend (auto-provisioned) instead of the mock demo.
+    fn should_default_bare_launch_to_octos_3_stdio() {
         let cli = Cli::try_parse_from(["octoscode"]).expect("cli parses");
-
         assert_eq!(cli.mode, Mode::Protocol);
+        assert!(cli.implicit_local_transport);
         assert!(cli.base_url.is_none());
         assert_eq!(
             cli.stdio_command.as_deref(),
-            Some(super::DEFAULT_STDIO_COMMAND)
+            Some("octos serve --stdio --solo")
         );
         assert_eq!(cli.theme, ThemeName::Codex);
     }

@@ -1,8 +1,18 @@
 #[test]
-fn workspace_default_launch_is_shared_and_explicit_transports_are_preserved() {
+fn workspace_default_launch_is_stdio_and_explicit_transports_are_preserved() {
     let local = Cli::try_parse_from(["octoscode"]).unwrap();
     assert!(matches!(
         endpoint_from_cli(&local, None),
+        Some(AppUiEndpoint::Stdio { .. })
+    ));
+    let shared = Cli::try_parse_from([
+        "octoscode",
+        "--stdio-command",
+        "octos serve --shared --solo",
+    ])
+    .unwrap();
+    assert!(matches!(
+        endpoint_from_cli(&shared, None),
         Some(AppUiEndpoint::SharedLocal { .. })
     ));
     let stdio = Cli::try_parse_from(["octoscode", "--stdio-command", "octos serve --stdio --solo"])
