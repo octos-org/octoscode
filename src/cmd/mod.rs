@@ -250,7 +250,7 @@ struct DoctorCli {
     /// Bearer token for UI Protocol authentication. Falls back to OCTOS_AUTH_TOKEN.
     #[arg(long = "auth-token", value_name = "TOKEN")]
     auth_token: Option<String>,
-    /// Data dir to check (defaults to ~/.octos).
+    /// Override the server data directory to check locally.
     #[arg(long = "data-dir", value_name = "DIR")]
     data_dir: Option<std::path::PathBuf>,
 }
