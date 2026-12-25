@@ -4,7 +4,7 @@
 //! profiles, so for the solo-local use case it discovers existing profiles
 //! straight from the server's on-disk layout: `<data_dir>/profiles/<id>.json`.
 //! The data dir is resolved from the launch command — an explicit
-//! `--data-dir <path>` flag or an `OCTOS_HOME=<path>` env prefix — falling back
+//! `--data-dir <path>` flag or an `OCTOS_DATA_DIR=<path>` or `OCTOS_HOME=<path>` env prefix — falling back
 //! to the conventional `~/.octos`.
 //!
 //! Every step is best-effort: any failure (no home dir, unreadable dir, a
@@ -24,7 +24,7 @@ pub fn discover_local_profile_ids(stdio_command: Option<&str>) -> Vec<String> {
 
 /// How a launch command resolves the server data dir.
 #[derive(Debug, PartialEq, Eq)]
-enum DataDirResolution {
+pub(crate) enum DataDirResolution {
     /// No `--data-dir` / `OCTOS_HOME=` override — the default `~/.octos` applies.
     None,
     /// An override we resolved to a concrete path.
@@ -36,7 +36,7 @@ enum DataDirResolution {
 }
 
 /// Resolve `<data_dir>/profiles` from the launch command. An explicit
-/// `--data-dir` wins over an `OCTOS_HOME=` prefix, which wins over the
+/// `--data-dir` wins over a data directory environment prefix, which wins over the
 /// inherited `OCTOS_HOME` or conventional `~/.octos`. Returns `None` (no profiles
 /// dir) when there is no launch command, or an override we cannot resolve —
 /// the latter degrades the picker to onboarding rather than offering profiles
@@ -55,11 +55,11 @@ pub fn solo_profiles_dir(stdio_command: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Parse the server data dir out of a launch command's tokens: `--data-dir
-/// <path>` / `--data-dir=<path>`, else a leading `OCTOS_HOME=<path>` env
+/// <path>` / `--data-dir=<path>`, else a leading `OCTOS_DATA_DIR=<path>` or `OCTOS_HOME=<path>` env
 /// assignment. Distinguishes "no override present" ([`DataDirResolution::None`])
 /// from "override present but unresolvable" ([`DataDirResolution::Unresolvable`])
 /// so the caller can default only in the former case.
-fn data_dir_from_command(command: &str) -> DataDirResolution {
+pub(crate) fn data_dir_from_command(command: &str) -> DataDirResolution {
     let tokens = command_tokens(command);
 
     // `--data-dir <path>` or `--data-dir=<path>` (explicit flag wins).
@@ -78,9 +78,12 @@ fn data_dir_from_command(command: &str) -> DataDirResolution {
         }
     }
 
-    // Leading `OCTOS_HOME=<path>` env assignment (before the program token).
+    // Leading data directory environment assignment (before the program token).
     for token in &tokens {
-        if let Some(rest) = token.strip_prefix("OCTOS_HOME=") {
+        if let Some(rest) = token
+            .strip_prefix("OCTOS_DATA_DIR=")
+            .or_else(|| token.strip_prefix("OCTOS_HOME="))
+        {
             return resolve_path_token(rest);
         }
         // Env assignments only precede the program; stop at the first plain

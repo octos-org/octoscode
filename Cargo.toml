@@ -19,9 +19,8 @@ path = "src/main.rs"
 # add a gitignored `.cargo/config.toml` (see `.cargo/config.toml.example`) that
 # patches it to a sibling path — no need to edit this file.
 [dependencies]
-# Pin the exact commit behind the matching octos release tag recorded in
-# `backend_ensure`, so source builds and auto-provisioned binaries share one
-# protocol revision.
+# These two crates supply the client's internal types. Keep them on one
+# revision. The transport maps Octos 3's OUP v2 to these types.
 octos-core = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
 octos-ui-protocol = { git = "https://github.com/octos-org/octos", rev = "fb963eb7bfa034e13597afb7e399249a859e2188" }
 # Startup splash animation engine (specs/task-startup-splash.spec). Git dep +

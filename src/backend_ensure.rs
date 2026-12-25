@@ -5,16 +5,11 @@
 //! child (`--stdio-command`). Before the TUI takes over the terminal, this
 //! module makes sure `octos` is available and, if it is missing, installs it —
 //! **binary-only** by downloading the prebuilt server bundle for the EXACT octos
-//! release this client is built against ([`REQUIRED_OCTOS_RELEASE`]) into
+//! release selected for this client ([`REQUIRED_OCTOS_RELEASE`]) into
 //! `~/.octos/bin`, on every platform octos ships a bundle for (Windows `.zip`,
-//! macOS/Linux `.tar.gz`). Pinning the exact release keeps client and server
-//! protocols matched. Package managers are only used on platforms with no
-//! prebuilt bundle. We deliberately do NOT run octos's `install.sh` /
-//! `install.ps1`: those register a background service that stdio does not need.
-//!
-//! The client's npm package is `@octos-org/octoscode`. The legacy npm fallback
-//! installs the separate Core server package, `@octos-org/octos`, which no
-//! longer receives new releases.
+//! macOS/Linux `.tar.gz`). A platform without a bundle needs a source build
+//! or a WebSocket endpoint. The server installers register a background
+//! service that a private stdio launch does not need.
 //!
 //! We resolve octos against BOTH `PATH` and the installer dir `~/.octos/bin`.
 //! When it's usable only in that dir (not on `PATH`): on Unix we rewrite the
@@ -41,11 +36,9 @@ use std::time::Duration;
 use crate::cli::{Cli, Mode};
 use eyre::{Result, WrapErr, eyre};
 
-/// The minimum `octos` server version this build is known to speak with.
-/// octoscode pins `octos-core` (the UI-Protocol crate) by git rev; this is the
-/// released server version carrying a compatible protocol. Bump it alongside
-/// the pinned `octos-core` rev whenever the protocol surface moves.
-pub(crate) const MIN_OCTOS_VERSION: &str = "1.1.0";
+/// Minimum numeric version for a locally managed Octos server.
+/// The CLI version probe strips the prerelease suffix.
+pub(crate) const MIN_OCTOS_VERSION: &str = "3.0.0";
 
 /// Set to any value to disable auto-install (a missing backend then errors).
 const OPT_OUT_ENV: &str = "OCTOSCODE_NO_AUTO_INSTALL";
@@ -62,26 +55,7 @@ const OPT_OUT_ENV: &str = "OCTOSCODE_NO_AUTO_INSTALL";
 /// and drop it a release or two after the rename has settled.
 const OPT_OUT_ENV_LEGACY: &str = "OCTOS_TUI_NO_AUTO_INSTALL";
 
-/// Core publishes its formula in the Core repository, not in a homebrew-* repository.
 const CORE_REPO: &str = "https://github.com/octos-org/octos";
-const DEFAULT_BREW_FORMULA: &str = "octos-org/octos/octos";
-/// Env var overriding the Homebrew formula (to install a fork or a local tap).
-const BREW_FORMULA_ENV: &str = "OCTOSCODE_BREW_FORMULA";
-
-/// Default npm package for the octos server. Override with [`NPM_PACKAGE_ENV`].
-const DEFAULT_NPM_PACKAGE: &str = "@octos-org/octos";
-/// Env var overriding the npm package (to install a fork or from a private registry).
-const NPM_PACKAGE_ENV: &str = "OCTOSCODE_NPM_PACKAGE";
-
-/// The Homebrew formula to install, from [`BREW_FORMULA_ENV`] or the default.
-fn brew_formula() -> String {
-    env_or(BREW_FORMULA_ENV, DEFAULT_BREW_FORMULA)
-}
-
-/// The npm package to install, from [`NPM_PACKAGE_ENV`] or the default.
-fn npm_package() -> String {
-    env_or(NPM_PACKAGE_ENV, DEFAULT_NPM_PACKAGE)
-}
 
 /// A trimmed, non-empty value of env var `key`, else `default`. Keeps the
 /// install source out of compiled-in string literals (decoupled) while a
@@ -114,13 +88,6 @@ pub fn ensure_octos_backend(cli: &mut Cli) -> Result<()> {
     };
 
     let resolved = resolve_backend(&program)?;
-    let candidate = match &resolved {
-        Resolved::OnPath => Path::new(&program),
-        Resolved::AtPath(path) => path.as_path(),
-    };
-    select_implicit_local_transport(cli, candidate);
-    let command = cli.stdio_command.clone().expect("local launch command");
-
     match resolved {
         // Already on PATH — the bare `octos serve` command works as-is.
         Resolved::OnPath => Ok(()),
@@ -156,71 +123,6 @@ pub fn ensure_octos_backend(cli: &mut Cli) -> Result<()> {
             Ok(())
         }
     }
-}
-
-/// Older auto-provisioned releases must keep launching until the shared-server
-/// backend is published, and Octos 3.0+ (`octos-ui/v2`) removed `--shared` in
-/// favor of stdio/WS `--solo`. Probe only implicit launches; explicit
-/// transports are user choices and must never silently become private stdio.
-fn select_implicit_local_transport(cli: &mut Cli, candidate: &Path) {
-    if !cli.implicit_local_transport || supports_shared_server(candidate) {
-        return;
-    }
-    cli.stdio_command = Some("octos serve --stdio --solo".to_owned());
-    if should_warn_missing_shared_server(probe_version(candidate).as_deref()) {
-        eprintln!(
-            "octoscode: this backend does not advertise shared workspace sessions; \
-             using private stdio. Update Octos to enable multiple sessions in one folder."
-        );
-    }
-}
-
-fn should_warn_missing_shared_server(version: Option<&str>) -> bool {
-    !version.is_some_and(|found| !version_lt(found, "3.0.0"))
-}
-
-fn probe_version(candidate: &Path) -> Option<String> {
-    let is_bare = {
-        let s = candidate.to_string_lossy();
-        !s.contains('/') && !s.contains('\\')
-    };
-    let output = if cfg!(windows) && is_bare {
-        let shim = where_first(candidate)?;
-        Command::new("cmd")
-            .arg("/C")
-            .arg(shim)
-            .arg("--version")
-            .output()
-            .ok()?
-    } else {
-        Command::new(candidate).arg("--version").output().ok()?
-    };
-    if !output.status.success() {
-        return None;
-    }
-    parse_octos_version(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn supports_shared_server(candidate: &Path) -> bool {
-    let is_bare = !candidate.to_string_lossy().contains(['/', '\\']);
-    let output = if cfg!(windows) && is_bare {
-        let Some(shim) = where_first(candidate) else {
-            return false;
-        };
-        Command::new("cmd")
-            .arg("/C")
-            .arg(shim)
-            .args(["serve", "--help"])
-            .output()
-    } else {
-        Command::new(candidate).args(["serve", "--help"]).output()
-    };
-    output.is_ok_and(|output| {
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .any(|word| word == "--shared")
-    })
 }
 
 /// A usable octos, either already on `PATH` or at an explicit path we must
@@ -328,11 +230,9 @@ fn resolve_backend(program: &str) -> Result<Resolved> {
             url = server_release_page()
         )));
     }
-    run_installer()?;
+    install_octos_bundle()?;
 
-    // Re-resolve. A brew/npm install lands on PATH; a pre-existing install.sh
-    // deployment lives in ~/.octos/bin. Require `Ready`, not merely present —
-    // an OLDER octos still first on PATH must not be accepted.
+    // An older executable on PATH must never shadow a newly installed server.
     if matches!(probe(Path::new(program)), Probe::Ready) {
         return Ok(Resolved::OnPath);
     }
@@ -480,12 +380,8 @@ fn bare_octos_program(command: &str) -> Option<String> {
     if program.contains('/') || program.contains('\\') {
         return None; // explicit path — user's own setup
     }
-    // Only a bare `octos` is our canonical, provisionable form. We deliberately
-    // do NOT accept `octos.exe`: it's never the canonical command (bare `octos`
-    // is, and Windows `cmd /C` resolves it to whatever `.exe`/`.cmd` exists),
-    // and npm — our Windows installer — ships an `octos.cmd` shim, never an
-    // `octos.exe`, so an `octos.exe` command isn't reliably provisionable
-    // anyway. Such a command is left to the user (codex).
+    // Provision the bare default command. An explicit executable name such as
+    // octos.exe is a user selection, just like a full path.
     (program == "octos").then(|| program.to_owned())
 }
 
@@ -577,162 +473,30 @@ fn version_lt(a: &str, b: &str) -> bool {
     false
 }
 
-struct InstallPlan<'a> {
-    program: &'static str,
-    steps: Vec<Vec<&'a str>>,
-}
-
-fn installer_plan<'a>(
-    has_brew: bool,
-    has_npm: bool,
-    brew_formula: &'a str,
-    npm_package: &'a str,
-) -> Option<InstallPlan<'a>> {
-    if has_brew {
-        let mut steps = Vec::new();
-        if brew_formula == DEFAULT_BREW_FORMULA {
-            // Without the explicit URL, brew looks for octos-org/homebrew-octos.
-            steps.push(vec!["tap", "octos-org/octos", CORE_REPO]);
-        }
-        steps.push(vec!["install", brew_formula]);
-        Some(InstallPlan {
-            program: "brew",
-            steps,
-        })
-    } else if has_npm {
-        Some(InstallPlan {
-            program: "npm",
-            steps: vec![vec!["install", "-g", npm_package]],
-        })
-    } else {
-        None
-    }
-}
-
 fn server_release_page() -> String {
     let tag = env_or(OCTOS_RELEASE_ENV, REQUIRED_OCTOS_RELEASE);
     format!("{CORE_REPO}/releases/tag/{tag}")
 }
 
-fn run_installer() -> Result<()> {
-    // Use the release paired with this client whenever a bundle exists.
-    if bundle_asset_for_target().is_some() {
-        return install_octos_bundle();
-    }
-
-    let (brew, npm) = (brew_formula(), npm_package());
-    let Some(plan) = installer_plan(have("brew"), have("npm"), &brew, &npm) else {
-        return Err(eyre!(t!(
-            "backend_install.no_manager",
-            url = server_release_page()
-        )));
-    };
-    eprintln!(
-        "octoscode: octos backend not found; installing the octos server via {} \
-         (set {OPT_OUT_ENV}=1 to skip)...",
-        plan.program
-    );
-    if plan.program == "npm" && npm == DEFAULT_NPM_PACKAGE {
-        eprintln!(
-            "{}",
-            t!(
-                "backend_install.frozen_npm",
-                package = npm,
-                url = server_release_page()
-            )
-        );
-    }
-    for args in plan.steps {
-        // On Windows the package manager may be a .cmd shim.
-        let mut cmd = if cfg!(windows) {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", plan.program]);
-            cmd
-        } else {
-            Command::new(plan.program)
-        };
-        let failure = |reason: String| {
-            eyre!(t!(
-                "backend_install.command_failed",
-                program = plan.program,
-                action = args[0],
-                reason = reason,
-                url = server_release_page()
-            ))
-        };
-        let status = cmd
-            .args(&args)
-            .status()
-            .map_err(|err| failure(err.to_string()))?;
-        if !status.success() {
-            return Err(failure(status.to_string()));
-        }
-    }
-    Ok(())
-}
-
-/// Whether `program` is available (a cheap presence check). On Windows, `brew`
-/// and `npm` ship as `PATHEXT` shims (`.cmd`/`.ps1`), so we resolve with `where`
-/// — mirroring the `cmd /C` we install through — since a direct `--version`
-/// spawn finds only `.exe` and would report a present npm as missing (codex).
-fn have(program: &str) -> bool {
-    if cfg!(windows) {
-        Command::new("where")
-            .arg(program)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    } else {
-        Command::new(program)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-}
-
-/// The octos **server release this octoscode is built against** — the tag whose
-/// bundle carries the exact `octos-core` protocol this client pins (see the
-/// `octos-core` rev in Cargo.toml). Each octoscode dictates its matching octos:
-/// the Windows auto-installer downloads THIS exact release, so client and server
-/// protocols always agree — no stale `releases/latest` (too old) and no "newest"
-/// moving target (which could drift ahead of the pinned protocol).
-///
-/// **BUMP THIS whenever you bump the `octos-core` rev in Cargo.toml**, to the
-/// octos release tag that contains that rev. Override for a fork / pinned test
-/// build with [`OCTOS_RELEASE_ENV`].
-///
-/// That instruction was followed by hand and drifted: the rev moved to
-/// v2.0.3-rc.1 while this stayed on v2.0.2, so a fresh install auto-provisioned
-/// a server whose protocol predated the client's. [`REQUIRED_OCTOS_CORE_REV`]
-/// and the test beside it now make the pair checkable instead of a comment.
-pub(crate) const REQUIRED_OCTOS_RELEASE: &str = "v2.1.0-rc.1";
-
-/// The `octos-core` rev that [`REQUIRED_OCTOS_RELEASE`] resolves to — i.e. the
-/// commit the release tag points at, and the rev Cargo.toml must pin.
-///
-/// These are two halves of one decision (which server protocol this client
-/// speaks) held in two files, with only a doc comment joining them. Recording
-/// the rev here lets `octos_release_pin_matches_cargo_core_rev` fail when they
-/// disagree, so bumping Cargo.toml without revisiting the release tag is caught
-/// at test time rather than by a user getting a mismatched auto-provision.
-///
-/// Test-only: its whole job is to be compared against Cargo.toml, so it would
-/// be dead weight in a real build.
-#[cfg(test)]
-pub(crate) const REQUIRED_OCTOS_CORE_REV: &str = "fb963eb7bfa034e13597afb7e399249a859e2188";
+/// Server bundle for fresh installs. Octos 3 serves OUP v2. The transport
+/// maps it to the client types pinned separately in Cargo.toml.
+pub(crate) const REQUIRED_OCTOS_RELEASE: &str = "v3.0.0-rc.1";
 /// Env var overriding the octos release tag to install (fork / pinned build).
 const OCTOS_RELEASE_ENV: &str = "OCTOSCODE_OCTOS_RELEASE";
-/// The octos server-bundle asset name for THIS build's target platform, or
-/// `None` if octos ships no prebuilt bundle for it (then we fall back to a
-/// package manager). Windows x64 is a `.zip`; macOS arm64 and Linux x64/arm64
-/// are `.tar.gz`. `std::env::consts` reflects the compile target, so this is
-/// effectively a compile-time constant that still type-checks on every host.
-fn bundle_asset_for_target() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("octos-bundle-x86_64-pc-windows-msvc.zip"),
-        ("macos", "aarch64") => Some("octos-bundle-aarch64-apple-darwin.tar.gz"),
-        ("linux", "x86_64") => Some("octos-bundle-x86_64-unknown-linux-gnu.tar.gz"),
-        ("linux", "aarch64") => Some("octos-bundle-aarch64-unknown-linux-gnu.tar.gz"),
-        _ => None,
+
+/// Only the versioned release bundles provide the server paired with this client.
+fn bundle_asset_for_target(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Ok("octos-bundle-x86_64-pc-windows-msvc.zip"),
+        ("macos", "aarch64") => Ok("octos-bundle-aarch64-apple-darwin.tar.gz"),
+        ("linux", "x86_64") => Ok("octos-bundle-x86_64-unknown-linux-gnu.tar.gz"),
+        ("linux", "aarch64") => Ok("octos-bundle-aarch64-unknown-linux-gnu.tar.gz"),
+        _ => Err(eyre!(t!(
+            "backend_install.no_bundle",
+            os = os,
+            arch = arch,
+            url = server_release_page()
+        ))),
     }
 }
 
@@ -752,9 +516,7 @@ fn bundle_urls(asset: &str) -> (String, String, String) {
 /// Download the prebuilt octos server bundle for [`REQUIRED_OCTOS_RELEASE`] and
 /// extract it into the install dir, **binary-only — never a service** (unlike
 /// `install.sh`/`install.ps1`, which register a background daemon / scheduled
-/// task). Downloads the EXACT pinned release so the client and server protocols
-/// match — package managers (`brew`/`npm`) install whatever their `latest` tag
-/// is, which for octos is a weeks-old STABLE that mismatches this client.
+/// task). The download includes Octos Office and its bundled skills.
 /// Verifies the published SHA-256 before extracting an executable we're about to
 /// run, then places the `octos` binary (+ its sibling bundled skills) under
 /// `~/.octos/bin` (or `OCTOS_PREFIX`). Called pre-raw-mode so progress prints.
@@ -767,8 +529,7 @@ fn install_octos_bundle() -> Result<()> {
         .ok_or_else(|| eyre!("octos install path {} has no parent", octos.display()))?
         .to_path_buf();
 
-    let asset = bundle_asset_for_target()
-        .ok_or_else(|| eyre!("no prebuilt octos bundle for this platform"))?;
+    let asset = bundle_asset_for_target(std::env::consts::OS, std::env::consts::ARCH)?;
     let (bundle_url, sha_url, tag) = bundle_urls(asset);
 
     eprintln!(
@@ -992,55 +753,36 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn implicit_launch_probes_shared_support_and_preserves_explicit_transport() {
-        use std::os::unix::fs::PermissionsExt;
+    fn configured_transport_takes_precedence_over_the_octos_3_default() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
-        std::fs::write(&config, "{}").unwrap();
-        let server = dir.path().join("octos");
-        let implicit =
-            || Cli::try_parse_from(["octoscode", "--config", config.to_str().unwrap()]).unwrap();
-        for (advertised, expected) in [
-            ("--stdio", "octos serve --stdio --solo"),
-            ("--shared-preview", "octos serve --stdio --solo"),
-            ("--shared", crate::cli::DEFAULT_STDIO_COMMAND),
-        ] {
-            std::fs::write(&server, format!(
-                "#!/bin/sh\n[ \"$1 $2\" = \"serve --help\" ] || exit 4\nprintf '%s\\n' '  {advertised}  Serve transport'\n"
-            )).unwrap();
-            std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut cli = implicit();
-            assert!(cli.implicit_local_transport);
-            select_implicit_local_transport(&mut cli, &server);
-            assert_eq!(cli.stdio_command.as_deref(), Some(expected));
-        }
+        std::fs::write(
+            &config,
+            r#"{"stdio-command":"octos serve --stdio --data-dir /custom"}"#,
+        )
+        .unwrap();
+        let configured =
+            Cli::try_parse_from(["octoscode", "--config", config.to_str().unwrap()]).unwrap();
+        assert!(!configured.implicit_local_transport);
+        assert_eq!(
+            configured.stdio_command.as_deref(),
+            Some("octos serve --stdio --data-dir /custom")
+        );
+
         let mut explicit = Cli::try_parse_from([
             "octoscode",
             "--config",
             config.to_str().unwrap(),
             "--stdio-command",
-            crate::cli::DEFAULT_STDIO_COMMAND,
+            "./octos serve --stdio",
         ])
         .unwrap();
+        ensure_octos_backend(&mut explicit).unwrap();
         assert!(!explicit.implicit_local_transport);
-        select_implicit_local_transport(&mut explicit, &dir.path().join("must-not-be-probed"));
         assert_eq!(
             explicit.stdio_command.as_deref(),
-            Some(crate::cli::DEFAULT_STDIO_COMMAND)
-        );
-        std::fs::write(
-            &config,
-            r#"{"stdio-command":"octos serve --shared --solo"}"#,
-        )
-        .unwrap();
-        let mut configured = implicit();
-        assert!(!configured.implicit_local_transport);
-        select_implicit_local_transport(&mut configured, &dir.path().join("must-not-be-probed"));
-        assert_eq!(
-            configured.stdio_command.as_deref(),
-            Some(crate::cli::DEFAULT_STDIO_COMMAND)
+            Some("./octos serve --stdio")
         );
     }
 
@@ -1059,12 +801,6 @@ mod tests {
         // Sanity: the pin is a concrete release tag, not a floating alias.
         assert!(REQUIRED_OCTOS_RELEASE.starts_with('v'));
         assert!(!REQUIRED_OCTOS_RELEASE.contains("latest"));
-        // This build's target maps to a concrete bundle asset (or none, then
-        // we fall back to brew/npm — never a wrong asset name).
-        if let Some(a) = bundle_asset_for_target() {
-            assert!(a.starts_with("octos-bundle-"));
-            assert!(a.ends_with(".zip") || a.ends_with(".tar.gz"));
-        }
     }
 
     #[test]
@@ -1214,7 +950,7 @@ mod tests {
             "./octos serve",                      // explicit path
             "my-custom-backend --stdio",          // not octos
             "env A=1 my-backend serve",           // not octos
-            "octos.exe serve --stdio",            // not canonical; npm can't provision .exe
+            "octos.exe serve --stdio",            // explicit executable name
             "env PATH=/custom/bin:$PATH octos serve", // PATH override — can't probe same octos
             "PATH=/opt/octos/bin octos serve",    // leading PATH override
         ] {
@@ -1302,15 +1038,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_shared_server_warning_suppressed_for_octos_v3_and_newer() {
-        assert!(!should_warn_missing_shared_server(Some("3.0.0")));
-        assert!(!should_warn_missing_shared_server(Some("3.1.2")));
-        assert!(should_warn_missing_shared_server(Some("2.0.3")));
-        assert!(should_warn_missing_shared_server(Some("1.9.0")));
-        assert!(should_warn_missing_shared_server(None));
-    }
-
-    #[test]
     fn version_lt_is_numeric_not_lexical() {
         assert!(version_lt("1.1.0", "1.2.0"));
         assert!(version_lt("1.2.0", "1.10.0")); // NOT lexical ("2" < "10")
@@ -1321,45 +1048,51 @@ mod tests {
     }
 
     #[test]
-    fn installer_plan_uses_the_core_tap_before_installing() {
-        let tap = [
-            "tap",
-            "octos-org/octos",
-            "https://github.com/octos-org/octos",
-        ];
-        let install = ["install", "octos-org/octos/octos"];
-        for has_npm in [false, true] {
-            let plan =
-                installer_plan(true, has_npm, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE).unwrap();
-            assert_eq!(plan.program, "brew");
-            assert_eq!(plan.steps, [tap.as_slice(), install.as_slice()]);
+    fn supported_targets_select_their_octos_3_bundles() {
+        for (os, arch, asset) in [
+            (
+                "macos",
+                "aarch64",
+                "octos-bundle-aarch64-apple-darwin.tar.gz",
+            ),
+            (
+                "windows",
+                "x86_64",
+                "octos-bundle-x86_64-pc-windows-msvc.zip",
+            ),
+            (
+                "linux",
+                "x86_64",
+                "octos-bundle-x86_64-unknown-linux-gnu.tar.gz",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "octos-bundle-aarch64-unknown-linux-gnu.tar.gz",
+            ),
+        ] {
+            assert_eq!(bundle_asset_for_target(os, arch).unwrap(), asset);
         }
-        let custom = installer_plan(true, true, "acme/tap/octos", DEFAULT_NPM_PACKAGE).unwrap();
-        assert_eq!(custom.steps, [["install", "acme/tap/octos"]]);
     }
 
     #[test]
-    fn installer_plan_preserves_npm_fallback_and_overrides() {
-        for package in [DEFAULT_NPM_PACKAGE, "@acme/octos"] {
-            let plan = installer_plan(false, true, DEFAULT_BREW_FORMULA, package).unwrap();
-            assert_eq!(plan.program, "npm");
-            assert_eq!(plan.steps, [["install", "-g", package]]);
-        }
-        assert_eq!(DEFAULT_NPM_PACKAGE, "@octos-org/octos");
-        assert!(installer_plan(false, false, DEFAULT_BREW_FORMULA, DEFAULT_NPM_PACKAGE).is_none());
+    fn unsupported_target_points_to_the_matching_server_source() {
+        let error = bundle_asset_for_target("linux", "riscv64")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("riscv64"));
+        assert!(error.contains(&server_release_page()));
+        assert!(error.contains("--endpoint"));
     }
 
     #[test]
     fn outdated_backend_points_to_the_matching_core_release() {
-        let hint = outdated_error("0.9.0").to_string();
+        let hint = outdated_error("2.1.0").to_string();
         assert!(hint.contains(&server_release_page()));
     }
 
     #[test]
     fn env_or_falls_back_to_default_when_unset() {
-        // An env var we never set → the baked-in default. (Read-only: octoscode
-        // forbids `unsafe`, so tests can't set_var to exercise the override; the
-        // override path is covered via installer_plan's identifier params above.)
         assert_eq!(
             env_or("OCTOSCODE_UNSET_ENV_XYZZY_12345", "the-default"),
             "the-default"
@@ -1402,49 +1135,21 @@ mod tests {
         );
     }
 
-    /// The octos-core rev in Cargo.toml and the release tag we auto-provision
-    /// are two halves of ONE decision — which server protocol this client
-    /// speaks — living in two files, joined only by a doc comment saying "bump
-    /// this too". That drifted: the rev reached v2.0.3-rc.1 while
-    /// REQUIRED_OCTOS_RELEASE stayed at v2.0.2, so a fresh install provisioned
-    /// a server older than the protocol the client had been built against.
-    ///
-    /// Reading Cargo.toml at test time turns the comment into a check.
     #[test]
-    fn octos_release_pin_matches_cargo_core_rev() {
-        let manifest = include_str!("../Cargo.toml");
-        let line = manifest
-            .lines()
-            .find(|l| l.trim_start().starts_with("octos-core"))
-            .expect("Cargo.toml declares an octos-core dependency");
-
-        let rev = line
-            .split("rev")
-            .nth(1)
-            .and_then(|rest| rest.split('"').nth(1))
-            .expect("the octos-core dependency pins an explicit rev");
-
-        assert_eq!(
-            rev, REQUIRED_OCTOS_CORE_REV,
-            "Cargo.toml pins octos-core at {rev}, but backend_ensure records \
-             {REQUIRED_OCTOS_CORE_REV} as the rev behind \
-             REQUIRED_OCTOS_RELEASE ({REQUIRED_OCTOS_RELEASE}).\n\
-             \n\
-             If you bumped the rev, also bump REQUIRED_OCTOS_RELEASE to the \
-             octos release tag containing it, and update \
-             REQUIRED_OCTOS_CORE_REV to match. Otherwise a fresh install \
-             auto-provisions a server whose protocol disagrees with this \
-             client."
-        );
+    fn client_protocol_dependencies_share_a_revision() {
+        let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+        let dependencies = &manifest["dependencies"];
+        let rev = dependencies["octos-core"]["rev"].as_str().unwrap();
+        assert!(!rev.is_empty());
+        assert_eq!(dependencies["octos-ui-protocol"]["rev"].as_str(), Some(rev));
     }
 
-    /// A release tag, not a bare version — the auto-installer builds download
-    /// URLs from it (`releases/download/<tag>/…`).
     #[test]
     fn octos_release_pin_is_a_tag() {
-        assert!(
-            REQUIRED_OCTOS_RELEASE.starts_with('v'),
-            "REQUIRED_OCTOS_RELEASE must be a tag like `v2.0.3-rc.1`, got {REQUIRED_OCTOS_RELEASE}"
-        );
+        let tag = REQUIRED_OCTOS_RELEASE.strip_prefix('v').unwrap();
+        let version = semver::Version::parse(tag).unwrap();
+        let probed = parse_octos_version(&format!("octos {version}")).unwrap();
+        assert!(!version_lt(&probed, MIN_OCTOS_VERSION));
+        assert!(version_lt("2.1.0", MIN_OCTOS_VERSION));
     }
 }

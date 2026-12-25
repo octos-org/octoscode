@@ -6,52 +6,76 @@ tags: [tui, oup, peers, workspace]
 
 ## Intent
 
-Independent local launches share an authenticated WebSocket server and keep
-separate conversations. `/agents` discovers members, changes coordinator and
-sends messages using server-owned peer state. Explicit stdio remains supported.
+A local Octos 3 launch uses private stdio. Clients can connect to a common
+WebSocket endpoint for separate conversations. When the server advertises
+workspace peers, `/agents` discovers members, changes coordinator and sends
+messages using server-owned peer state.
 
-## Acceptance
+## Acceptance Criteria
 
 Scenario: transport selection preserves explicit choices
-  Test: workspace_default_launch_is_shared_and_explicit_transports_are_preserved
-  Bare launch chooses shared discovery; explicit stdio and remote WS retain their transports.
+  Test: workspace_default_launch_is_stdio_and_explicit_transports_are_preserved
+  When a client selects a local command or a WebSocket endpoint
+  Then it uses the selected transport
+  And a bare launch uses private stdio
 
 Scenario: fresh launch versus reconnect identity
   Test: workspace_launches_are_distinct_but_bootstrap_retry_keeps_identity
-  New clients get different session IDs; bootstrap retry reuses its ID; older servers keep legacy behavior.
+  When new clients connect to a server with workspace peers
+  Then their session IDs are distinct
+  And a bootstrap retry reuses its ID
 
 Scenario: coordinator and messages are capability gated
   Test: workspace_agent_controls_require_capability_revision_and_mutable_client
-  Missing snapshots cannot elect; read-only clients may list but cannot elect or broadcast.
+  When a client has no workspace snapshot
+  Then it cannot elect a coordinator
+  And a read-only client can list peers but cannot elect or broadcast
 
 Scenario: picker uses authoritative state
   Test: workspace_picker_leader_action_uses_displayed_revision_and_readonly_has_no_mutations
-  Election sends the displayed revision and read-only pickers expose no mutation.
+  When a user selects a workspace leader
+  Then the client sends the displayed revision
+  And a read-only picker offers no mutations
 
 Scenario: slash command parsing
   Test: workspace_agents_parse_leader_message_broadcast_and_reject_empty
-  Leader, direct message and broadcast parse; empty requests are refused locally.
+  When the user requests a leader, direct message or broadcast
+  Then the client parses the request
+  And it rejects an empty message locally
 
 Scenario: discovery refuses mismatched endpoints before authentication
   Test: discovery_rejects_remote_or_wrong_runtime_before_sending_credentials
-  A remote endpoint or another runtime cannot receive the local discovery credential.
+  When discovery returns an invalid endpoint or a different runtime
+  Then the client rejects the connection before sending its local credential
 
 Scenario: concurrent attachment verifies process identity
   Test: shared_discovery_checks_server_identity_and_concurrent_clients_reuse_owner
-  Two clients attach to one locked runtime, never spawn a competing child, and reject a mismatched server identity.
+  When two clients attach to a locked shared runtime
+  Then they reuse the owner and reject a mismatched server identity
 
 Scenario: simultaneous cold starts share a real backend
   Test: shared_discovery_two_cold_launches_start_one_real_server
-  Explicit integration run with OCTOS_WORKSPACE_TEST_BINARY verifies two concurrent launches share one authenticated server and one database-owner lock.
+  When two shared launches start concurrently with OCTOS_WORKSPACE_TEST_BINARY
+  Then they use one authenticated server and one database owner
 
 Scenario: simultaneous first-use activation stays in separate conversations
   Test: workspace_activation_menus_and_profile_switch_keep_clients_distinct
-  Activate and cross-profile menus use the same per-client launch identity; profile switching cannot collapse independent clients into the legacy coding topic.
+  When two clients activate profiles or switch profiles
+  Then each keeps its own launch identity across menus and conversations
 
-Scenario: older installed backends still launch
-  Test: implicit_launch_probes_shared_support_and_preserves_explicit_transport
-  Only implicit launches probe serve --help; matching backends use shared mode, older backends retain private stdio with a notice, and explicit/configured transports are unchanged.
+Scenario: bare launch uses the Octos 3 command directly
+  Test: should_default_bare_launch_to_octos_3_stdio
+  When a client starts without an endpoint or command
+  Then it uses `octos serve --stdio --solo`
+
+Scenario: configuration and explicit commands control local transport
+  Test: configured_transport_takes_precedence_over_the_octos_3_default
+  When configuration specifies a local command
+  Then it overrides the default
+  And an explicit CLI command takes precedence over both
 
 Scenario: inherited data root selects the server's profile registry
   Test: inherited_octos_home_matches_server_profile_and_runtime_roots
-  Implicit shared launches honor inherited OCTOS_HOME for profile discovery and runtime placement; an explicit data-dir still wins, and remote launches do not scan local profiles.
+  When an explicit shared launch inherits OCTOS_HOME
+  Then that root selects its profile registry and runtime directory
+  And an explicit data directory wins and remote launches skip local profiles

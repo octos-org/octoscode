@@ -77,7 +77,7 @@ pub struct DoctorArgs {
     pub endpoint: Option<String>,
     /// Bearer token for UI Protocol authentication. Falls back to OCTOS_AUTH_TOKEN.
     pub auth_token: Option<String>,
-    /// Data dir override (defaults to `~/.octos`).
+    /// Override the local server data directory to inspect.
     pub data_dir: Option<PathBuf>,
 }
 
@@ -295,8 +295,10 @@ pub fn run(args: DoctorArgs) -> Result<i32> {
     checks.extend(binary_checks(&args));
     checks.extend(installations_checks());
     checks.extend(terminal_checks());
-    checks.extend(config_checks(&args));
-    checks.extend(profiles_checks(&args));
+    if let Some(dir) = doctor_data_dir(&args) {
+        checks.push(writability_check("octos data dir", &dir));
+        checks.extend(profiles_checks_in(&dir));
+    }
     checks.extend(backend_checks(&args));
     checks.extend(network_checks());
 
@@ -843,26 +845,44 @@ fn color_check(term: Option<&str>, colorterm: Option<&str>) -> Check {
 
 const CAT_CONFIG: &str = "Config & data";
 
-fn config_checks(args: &DoctorArgs) -> Vec<Check> {
-    let data_dir = data_dir_from_env(
-        args.data_dir.clone(),
+fn doctor_data_dir(args: &DoctorArgs) -> Option<PathBuf> {
+    use crate::profiles::{DataDirResolution, data_dir_from_command, instance_data_dir_for_launch};
+
+    if let Some(path) = &args.data_dir {
+        return Some(path.clone());
+    }
+    if args.endpoint.is_some() {
+        return None;
+    }
+    let command = args
+        .stdio_command
+        .as_deref()
+        .unwrap_or(crate::cli::DEFAULT_STDIO_COMMAND);
+    match data_dir_from_command(command) {
+        DataDirResolution::Resolved(path) => return Some(path),
+        DataDirResolution::Unresolvable => return None,
+        DataDirResolution::None => {}
+    }
+    let dir = std::env::var_os("OCTOS_DATA_DIR").filter(|value| !value.is_empty());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    Some(data_dir_from_env(
+        dir.map(PathBuf::from),
+        instance_data_dir_for_launch(Some(command), &cwd),
         std::env::var_os("HOME"),
         std::env::var_os("USERPROFILE"),
-    );
-    vec![writability_check("octos data dir", &data_dir)]
+    ))
 }
 
-/// Pure resolver for the octos data dir: explicit `--data-dir` first, then
-/// `HOME`, then `USERPROFILE`. Native Windows shells set no `HOME`, so the old
-/// HOME-only probe silently fell back to a CWD-relative `.octos` there.
-/// Mirrors `crate::history`'s home resolution (empty values ignored); split
-/// out so it is testable without mutating process env.
+/// An inherited Octos 3 data directory wins over per-workspace isolation.
+/// When isolation is disabled, use the server's default home directory.
 fn data_dir_from_env(
-    override_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    instance_dir: Option<PathBuf>,
     home: Option<std::ffi::OsString>,
     userprofile: Option<std::ffi::OsString>,
 ) -> PathBuf {
-    override_dir
+    data_dir
+        .or(instance_dir)
         .or_else(|| {
             home.filter(|value| !value.is_empty())
                 .or_else(|| userprofile.filter(|value| !value.is_empty()))
@@ -914,14 +934,7 @@ fn writability_check(name: &'static str, dir: &Path) -> Check {
 }
 
 fn is_writable(dir: &Path) -> bool {
-    let probe = dir.join(".octoscode-doctor-write-probe");
-    match std::fs::File::create(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
+    tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -930,25 +943,23 @@ fn is_writable(dir: &Path) -> bool {
 
 const CAT_PROFILES: &str = "Profiles & sessions";
 
-/// Inventory of on-disk profiles — every `<data_dir>/profiles/<id>.json`, the
+/// Octos 3 owns the profile and session inventory in SQLite. For directories
+/// with file-based profiles, enumerate every `<data_dir>/profiles/<id>.json`, the
 /// default marked `*`, and the LLM each is configured for — plus an on-disk
 /// session count. The data dir is resolved the same way as the `octos data dir`
 /// check. Secrets (`config.env_vars`) are never surfaced; only family/model/
 /// route. Per-session *folders* are intentionally not read: the session→cwd map
 /// is an in-process registry (`session_workspaces()`), so folder attribution
 /// needs a live `session/list` rather than the on-disk stores (hashed by design).
-fn profiles_checks(args: &DoctorArgs) -> Vec<Check> {
-    let data_dir = data_dir_from_env(
-        args.data_dir.clone(),
-        std::env::var_os("HOME"),
-        std::env::var_os("USERPROFILE"),
-    );
-    profiles_checks_in(&data_dir)
-}
-
-/// Testable core of [`profiles_checks`]: build the inventory from a resolved
-/// data dir.
 fn profiles_checks_in(data_dir: &Path) -> Vec<Check> {
+    if data_dir.join("octos.db").is_file() {
+        return vec![Check::pass(
+            CAT_PROFILES,
+            "profile store",
+            "octos.db found. Octos manages profiles and sessions. Contents were not inspected.",
+        )];
+    }
+
     let mut checks = Vec::new();
     let profiles_dir = data_dir.join("profiles");
     let ids = crate::profiles::enumerate_profile_ids(&profiles_dir);
@@ -1146,7 +1157,10 @@ fn backend_checks(args: &DoctorArgs) -> Vec<Check> {
         checks.push(Check::pass(
             CAT_BACKEND,
             "transport",
-            "no backend configured (mock mode); skipping connectivity",
+            format!(
+                "Default local command is `{}`. No live endpoint supplied.",
+                crate::cli::DEFAULT_STDIO_COMMAND
+            ),
         ));
     }
 
@@ -1448,7 +1462,7 @@ fn protocol_skew_check() -> Check {
             CAT_BACKEND,
             "protocol skew",
             format!(
-                "TUI requires {} features; all known in {UI_PROTOCOL_V1} (schema v{UI_PROTOCOL_SCHEMA_VERSION})",
+                "{} features known to the compiled client types ({UI_PROTOCOL_V1} schema v{UI_PROTOCOL_SCHEMA_VERSION}). Server not probed here.",
                 TUI_REQUIRED_FEATURES.len()
             ),
         )
@@ -1809,31 +1823,54 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_resolver_prefers_override_then_home_then_userprofile() {
-        // Fix #10 (a): only HOME was consulted, so native Windows (no HOME)
-        // probed a CWD-relative `.octos` instead of the real user data dir.
+    fn doctor_uses_the_selected_server_data_dir() {
+        let mut args = DoctorArgs {
+            endpoint: Some("ws://example.test/api/ui-protocol/ws".into()),
+            ..Default::default()
+        };
+        assert_eq!(doctor_data_dir(&args), None);
+        args.data_dir = Some(PathBuf::from("custom"));
+        assert_eq!(doctor_data_dir(&args), args.data_dir);
+        args.endpoint = None;
+        args.data_dir = None;
+        args.stdio_command = Some("octos serve --stdio --data-dir local-data".into());
+        assert_eq!(doctor_data_dir(&args), Some(PathBuf::from("local-data")));
+        args.stdio_command = Some("OCTOS_DATA_DIR=route-data octos serve --stdio".into());
+        assert_eq!(doctor_data_dir(&args), Some(PathBuf::from("route-data")));
+        args.stdio_command = Some("octos serve --stdio --data-dir $UNKNOWN/path".into());
+        assert_eq!(doctor_data_dir(&args), None);
+
+        let instance = PathBuf::from("/workspace-data");
+        assert_eq!(
+            data_dir_from_env(Some("/data".into()), Some(instance.clone()), None, None),
+            PathBuf::from("/data")
+        );
+        assert_eq!(
+            data_dir_from_env(None, Some(instance.clone()), Some("/home/u".into()), None),
+            instance
+        );
         assert_eq!(
             data_dir_from_env(
-                Some(PathBuf::from("/custom")),
+                None,
+                None,
                 Some("/home/u".into()),
                 Some("C:\\Users\\u".into())
             ),
-            PathBuf::from("/custom")
-        );
-        assert_eq!(
-            data_dir_from_env(None, Some("/home/u".into()), Some("C:\\Users\\u".into())),
             PathBuf::from("/home/u").join(".octos")
         );
         assert_eq!(
-            data_dir_from_env(None, None, Some("C:\\Users\\u".into())),
+            data_dir_from_env(None, None, None, Some("C:\\Users\\u".into())),
             PathBuf::from("C:\\Users\\u").join(".octos")
         );
         // Empty values are ignored; with nothing set, fall back to CWD-relative.
         assert_eq!(
-            data_dir_from_env(None, Some("".into()), Some("".into())),
+            data_dir_from_env(None, None, Some("".into()), Some("".into())),
             PathBuf::from(".octos")
         );
-        assert_eq!(data_dir_from_env(None, None, None), PathBuf::from(".octos"));
+        assert_eq!(
+            data_dir_from_env(None, None, None, None),
+            PathBuf::from(".octos")
+        );
     }
 
     #[test]
@@ -2109,6 +2146,14 @@ mod tests {
     }
 
     #[test]
+    fn doctor_reports_the_default_local_transport_without_an_endpoint() {
+        let checks = backend_checks(&DoctorArgs::default());
+        let transport = find_check(&checks, "transport");
+        assert!(transport.detail.contains(crate::cli::DEFAULT_STDIO_COMMAND));
+        assert!(!transport.detail.contains("mock"));
+    }
+
+    #[test]
     fn structural_skew_check_passes_against_own_core_build() {
         // Every TUI-required feature must be a known feature in the octos-core
         // this crate compiles against — otherwise the TUI ships broken.
@@ -2203,9 +2248,12 @@ mod tests {
 
     #[test]
     fn writability_check_passes_for_writable_tempdir() {
-        let dir = std::env::temp_dir();
-        let check = writability_check("tmp", &dir);
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join(".octoscode-doctor-write-probe");
+        std::fs::write(&existing, "preserve").unwrap();
+        let check = writability_check("tmp", dir.path());
         assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "preserve");
     }
 
     #[test]
@@ -2467,6 +2515,21 @@ mod tests {
             !rendered.contains("SUPER-SECRET-TOKEN"),
             "doctor must never print API-key secrets:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn profiles_inventory_defers_to_the_server_when_octos_db_exists() {
+        let tmp = DoctorTempDir::new("sqlite");
+        std::fs::File::create(tmp.path().join("octos.db")).unwrap();
+        let checks = profiles_checks_in(tmp.path());
+        let store = find_check(&checks, "profile store");
+        assert_eq!(store.status, CheckStatus::Pass);
+        assert!(store.detail.contains("octos.db"));
+        assert_eq!(checks.len(), 1);
+
+        // A migration can leave the old profile files in the same directory.
+        seed_profile(tmp.path(), "old", "zai", "glm-5.2", "zai", "s");
+        assert_eq!(profiles_checks_in(tmp.path()), checks);
     }
 
     #[test]

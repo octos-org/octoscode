@@ -81,6 +81,29 @@ estimate: 1d
 
 ## 完成条件
 
+场景: doctor 说明默认的本地启动方式
+  测试: doctor_reports_the_default_local_transport_without_an_endpoint
+  当 未向 doctor 指定服务端
+  那么 显示实际的本地启动命令，并说明未连接在线服务端
+
+场景: doctor 与 Octos 3 使用相同的数据目录优先级
+  测试: doctor_uses_the_selected_server_data_dir
+  当 doctor 确定本地数据目录
+  那么 --data-dir 优先于启动命令内的目录、OCTOS_DATA_DIR、当前工作目录的实例目录和默认目录
+  并且 使用 --endpoint 且未指定 --data-dir 时跳过本地配置检查
+
+场景: 测试目录写权限只用临时文件
+  测试: writability_check_passes_for_writable_tempdir
+  当 用户的数据目录包含以往的检查文件
+  那么 保留已有文件及其内容
+
+场景: doctor 识别由服务端管理的 SQLite 存储
+  测试: profiles_inventory_defers_to_the_server_when_octos_db_exists
+  假设 数据目录中存在 octos.db
+  当 doctor 检查配置和会话
+  那么 报告发现数据库，明确说明未检查内容
+  并且 不读取遗留 JSON 来判断配置是否缺失或统计会话
+
 场景: doctor WS endpoint 跳过无关 frame 并成功拉取 live capabilities
   测试: ws_probe_ignores_unrelated_frames_and_fetches_live_capabilities
   假设 本地 mock WebSocket server 接受连接、先推送 unrelated notification、

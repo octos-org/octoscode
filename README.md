@@ -21,16 +21,21 @@ background tasks — all without leaving the shell.
 
 ## Start here
 
-Install **just the TUI** — it auto-provisions the Octos **server** (the brain)
-on first launch, so there's nothing else to set up:
+For the Octos 3.0 release candidate, install Octoscode `v0.4.0-rc.1` from
+the prerelease channel.
 
 ```bash
-npm install -g @octos-org/octoscode
-# or Homebrew (this repo is its own tap):
-#   brew tap octos-org/octoscode https://github.com/octos-org/octoscode
-#   brew install octos-org/octoscode/octoscode
-# (or the shell / PowerShell installer — see Install below)
+npm install -g @octos-org/octoscode@next
+# Or use Homebrew
+# brew tap octos-org/octoscode https://github.com/octos-org/octoscode
+# brew install octos-org/octoscode/octoscode-dev
 ```
+
+On a supported platform, a fresh local launch downloads the
+[Octos v3.0.0-rc.1 server bundle](https://github.com/octos-org/octos/releases/tag/v3.0.0-rc.1).
+An existing local 2.x installation needs a separate upgrade. Back up its data,
+follow the [migration guide](https://github.com/octos-org/octos#upgrading-from-2x),
+and keep `OCTOS_DATA_DIR` set to the new directory when you launch the TUI.
 
 Then just run it:
 
@@ -45,22 +50,14 @@ local profile (three fields — the email is local metadata only), pick an AI
 provider, paste its API key, and open your first coding chat. The
 [Quickstart](#quickstart-solo-onboarding) below walks every screen.
 
-> **Just looking?** `octoscode --mode mock` opens a mock demo with canned
-> replies — no server, connected to nothing. Plain `octoscode` is the real
-> thing.
-
-> **Want it in a browser too?** With a matching backend, the local launch uses
-> an authenticated WebSocket server that the terminal and
-> [octoscode-web](https://github.com/octos-org/octoscode-web) can both use.
-> Older backends fall back to private stdio; start an explicit WebSocket server
-> to connect multiple clients. See [Local and remote transports](#local-and-remote-transports).
+> **Want it in a browser too?** Start a WebSocket server and connect both
+> clients to it. See [Local and remote transports](#local-and-remote-transports).
 
 ### If something looks wrong
 
 | Symptom | Fix |
 |---|---|
-| First launch can't fetch the server | Auto-install needs network. Offline / behind a proxy? Install octos yourself (`npm i -g @octos-org/octos`, or the [server guide](https://github.com/octos-org/octos#start-here)) — the TUI then finds it. Set `OCTOSCODE_NO_AUTO_INSTALL=1` to disable auto-install. |
-| Replies are instant and feel canned | You launched with `--mode mock`. Run plain `octoscode` for the real backend. |
+| First launch can't fetch the server | Install the [matching server bundle](https://github.com/octos-org/octos/releases/tag/v3.0.0-rc.1) manually and put `octos` on your PATH. If no bundle is available, build that tag or connect with `--endpoint`. Set `OCTOSCODE_NO_AUTO_INSTALL=1` to disable auto-install. |
 | "Test provider" fails during onboarding | Re-check the API key and the provider choice; you can redo it anytime with `/onboard` or `/setup`. |
 
 More in the full [Troubleshooting](#troubleshooting) table below.
@@ -71,17 +68,16 @@ On a fresh first launch the main window shows the **OCTOS** block-letter
 wordmark with the tagline *"Welcome to Octos — Your Coding Buddy"* above a
 short onboarding menu — your starting point for the walkthrough below.
 
-`octoscode` is intentionally separate from `octos-cli`: the `octos` repo owns
-the server/runtime and the shared `octos-core` protocol types; this repo owns
-the terminal client. Architecture and ownership boundaries live in
+The Octos repository owns the server and protocol. This repository owns the
+terminal client and the adapter for OUP v2. For details, see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
 ## 📦 Install
 
-Every method installs a single self-contained `octoscode` binary. Then run
-`octoscode --help`.
+The following prebuilt commands track the stable channel. For the release
+candidate, use [Start here](#start-here).
 
 ### ⬇️ Prebuilt binary — no Rust toolchain needed (recommended)
 
@@ -169,11 +165,10 @@ cargo build --release
 # produces ./target/release/octoscode — substitute it for `octoscode` below
 ```
 
-> **Developing against a local `octos`?** To build against an uncommitted
-> sibling `../octos/crates/octos-core` instead of the pinned git revision, run
-> `cp .cargo/config.toml.example .cargo/config.toml` (gitignored) — see the
-> comment in that file. This restores the live-sibling edit loop of the old
-> path dependency.
+> Keep the two protocol dependencies on the same revision in `Cargo.toml`.
+> Octos 3.0 serves OUP v2. The [transport adapter](src/transport/oup_v2.rs)
+> converts the wire messages to the TUI's internal types. A sibling Octos
+> 3.0 checkout does not contain the old `octos-core` crate.
 
 ### 2. First run → the welcome screen
 
@@ -191,8 +186,9 @@ Notes:
 - On first launch the TUI downloads the matching `octos` server into
   `~/.octos/bin` and spawns it over stdio as a child — one command, no separate
   install, no background service.
-- A fresh setup (no prior profile in `~/.octos`) lands on the welcome screen; if
-  you already have a profile there, it opens straight into a session.
+- Local launches normally keep `octos.db` in a per-folder directory under
+  `~/.octos/instances`. Run `octoscode doctor --verbose` in the same folder to
+  see the location. Set `OCTOS_DATA_DIR` to select a migrated data directory.
 - **Advanced** — point at your own server instead: `--stdio-command "octos serve
   --stdio --solo --data-dir <dir>"` for a custom local backend, or `--endpoint
   ws://host:port/api/ui-protocol/ws` for a remote one. Do **not** pass
@@ -201,12 +197,9 @@ Notes:
 
 ### Multiple agents in one folder
 
-With a matching workspace-team backend build, bare `octoscode` launches share
-one local WebSocket server. Each launch creates its own conversation. Closing
-a client leaves the server and other sessions running. Use `/resume` to reopen
-an existing conversation instead of starting a new member.
-The TUI and server both honor inherited `OCTOS_HOME` for the profile registry;
-an explicit `--data-dir` in a launch command takes precedence.
+For multiple clients, start an explicit WebSocket server and connect each
+client to it. Use `/resume` to pick a conversation. The following controls
+are available on servers that advertise workspace peer teams.
 
 - `/agents` opens the workspace member list and coordinator picker.
 - `/agents leader workspace-2` selects a coordinator after listing the team.
@@ -217,12 +210,7 @@ The first member is the initial coordinator. A user can select another in the
 picker. Models use the existing peer tools; only the current coordinator gets
 `peer_assign`. File edits still require coordination between agents. Web and
 native clients can join the same server through OUP; this does not synchronize
-folders between machines. An older private stdio server must be stopped before
-the shared server can take ownership of its runtime directory. With an older
-backend (including the currently pinned auto-install release), an implicit
-launch reports that shared sessions are unavailable and keeps using private
-stdio. Upgrade the backend to enable workspace teams. Explicit transport
-commands are preserved.
+folders between machines.
 
 ### 3. Create your local profile
 
@@ -393,191 +381,49 @@ use WSL2.
 
 ### Local and remote transports
 
-The TUI never contains the agent — `octos serve` does. What changes is how the
-two talk, and that decides whether anything else can join.
-
-| | **Shared local (WebSocket)** | **Private (stdio)** | **Explicit server (WebSocket)** |
-| --- | --- | --- | --- |
-| Start it with | `octoscode` with a matching backend | `octoscode --stdio-command "octos serve --stdio --solo"` | Start `octos serve`, then `octoscode --endpoint …` |
-| Who runs the server | the TUI discovers or starts it; it outlives clients | the TUI starts a private child | you do; it outlives clients |
-| How many clients | multiple sessions share one runtime | exactly one | multiple clients can connect |
-| Browser client | yes, with the local endpoint and authentication | no | yes — [octoscode-web](https://github.com/octos-org/octoscode-web) |
-| Setup | automatic discovery | explicit command, or fallback with an older backend | endpoint and authentication |
-
-Bare launches use shared local mode when the backend supports it, and otherwise
-retain private stdio with an upgrade notice. `--stdio` communicates through the
-child's stdin and stdout without an HTTP listener, so browser clients cannot
-attach to that transport.
+A bare `octoscode` launch starts `octos serve --stdio --solo` as a private
+child. It exits with the client and has no HTTP listener. Use an explicit
+WebSocket endpoint for multiple clients or a browser.
 
 ### Connect to a running `octos serve` over WebSocket
 
-If a server is already running (locally or remote), connect over its UI Protocol
-WebSocket instead of spawning a child:
+For a private, single-user workstation, use direct loopback in two terminals.
+Solo mode allows local connections without a token. Keep it on loopback.
+Run the server in your project directory.
 
 ```bash
-# terminal 1 — the server, bound to a port
-# (~/.octos/bin is where octoscode installs it; it is not on your PATH)
-export OCTOS_AUTH_TOKEN=local-dev-token
-~/.octos/bin/octos serve --host 127.0.0.1 --port 50080 --auth-token "$OCTOS_AUTH_TOKEN"
+# Terminal 1
+~/.octos/bin/octos serve --host 127.0.0.1 --port 50080 --solo --workspace "$PWD"
 
-# terminal 2 — the TUI, attaching to it
-octoscode --endpoint ws://127.0.0.1:50080/api/ui-protocol/ws
+# Terminal 2, with OCTOS_AUTH_TOKEN unset
+octoscode doctor --endpoint ws://127.0.0.1:50080/api/ui-protocol/ws
+octoscode --endpoint ws://127.0.0.1:50080/api/ui-protocol/ws --profile-id local
 ```
 
-With `--endpoint` the TUI provisions **nothing**: it does not download a server
-binary and does not spawn a child, because there is no stdio command to run
-([`backend_ensure.rs`](src/backend_ensure.rs) returns early — "WebSocket launch
-— no local backend to provision"). The server you started is the only one.
-
-Or from a source checkout of the sibling repo:
-
-```bash
-cd ../octos
-export OCTOS_AUTH_TOKEN=local-dev-token
-cargo run -p octos-cli --features api --bin octos -- serve \
-  --host 127.0.0.1 --port 50080 \
-  --cwd "$PWD" \
-  --data-dir /tmp/octoscode-dev-data \
-  --auth-token "$OCTOS_AUTH_TOKEN"
-```
-
-Then connect in another terminal:
-
-```bash
-octoscode \
-  --mode protocol \
-  --endpoint ws://127.0.0.1:50080/api/ui-protocol/ws \
-  --auth-token local-dev-token \
-  --cwd "$PWD/my-project"
-```
-
-Use the **same** token for `--auth-token` on both sides (or set
-`OCTOS_AUTH_TOKEN`). Add `--profile-id <id>` to open an existing profile and
-skip onboarding; add `--readonly` for a view-only session that never sends
-turns.
+With `--endpoint`, the client connects to the existing server. It skips local
+server installation and startup. Use `wss://` for remote deployments and
+supply the user's token in `OCTOS_AUTH_TOKEN`.
 
 ### Use the terminal and the browser together, step by step
 
-Three terminals, one server. Pick a token — any string you like — and use the
-same one everywhere below.
-
-**Before you start.** Run `octoscode` once on its own (see
-[Start here](#start-here)). That downloads the server to `~/.octos/bin/octos`.
-It is **not** added to your `PATH`, so the commands below spell out the full
-path. You also need [Node.js 22+](https://nodejs.org) and pnpm for the browser
-client; `corepack enable` installs the right pnpm.
-
-**1. Start the server** — terminal 1:
+1. Follow the [Web Docker Compose setup](https://github.com/octos-org/octoscode-web#one-command-install-docker-compose).
+   To use this exact server build, set `OCTOS_REF=v3.0.0-rc.1` before building.
+2. Open <http://localhost:8044> and sign in. The server uses `OCTOS_ADMIN_TOKEN`
+   for its administrator account. Use an individual login for each team member.
+3. For an administrator on the same host, run the following in the shell
+   containing the token. This passes the token to each client via the
+   environment and keeps it out of the URL.
 
 ```bash
-export OCTOS_AUTH_TOKEN=my-local-token
-~/.octos/bin/octos serve --host 127.0.0.1 --port 50080 \
-  --auth-token "$OCTOS_AUTH_TOKEN" --solo
+OCTOS_AUTH_TOKEN="$OCTOS_ADMIN_TOKEN" octoscode doctor \
+  --endpoint ws://127.0.0.1:8044/api/ui-protocol/ws
+OCTOS_AUTH_TOKEN="$OCTOS_ADMIN_TOKEN" octoscode \
+  --endpoint ws://127.0.0.1:8044/api/ui-protocol/ws --cwd /workspace
 ```
 
-`--solo` is what lets the browser set up your profile on first run. Leave it
-out and a fresh server answers "This server cannot onboard from the Web".
-
-**2. Start the browser client** — terminal 2:
-
-```bash
-git clone https://github.com/octos-org/octoscode-web.git
-cd octoscode-web
-pnpm install --frozen-lockfile
-OCTOSCODE_DEV_PROXY_TARGET=http://127.0.0.1:50080 \
-OCTOSCODE_DEV_PROXY_ORIGIN=http://127.0.0.1:50080 \
-pnpm dev
-```
-
-Keep both `OCTOSCODE_DEV_PROXY_*` variables. They make the browser talk only to
-the web client's own address, which forwards to the server. Leave them out and
-the server refuses the browser, because by default it trusts only its own
-address — and the page says "Could not connect", blaming your server and token
-even though both are fine.
-
-**3. Open the browser** at the address step 2 prints — usually
-<http://127.0.0.1:4173>, or the next free port if that one is taken.
-
-- Leave **Server origin** as it is — it already points at this page.
-- Paste your token into **Auth token** and select **Connect**.
-- Under **Add workspace**, type the full path of a project folder and select
-  **Start session**.
-- The first time only, **Create your local coding profile** opens. Set
-  **Profile ID** to `main` (step 4 uses it), choose a **Provider** and
-  **Model**, and paste the provider's API key.
-
-**4. Attach the terminal** — terminal 3, using the **Profile ID** from step 3:
-
-```bash
-OCTOS_AUTH_TOKEN=my-local-token octoscode \
-  --endpoint ws://127.0.0.1:50080/api/ui-protocol/ws --profile-id main
-```
-
-The status line reads "Pass --session to open an interactive session." That is
-expected, not an error: type `/resume` to pick the conversation you started in
-the browser.
-
-**If a step fails**
-
-| You see | Fix |
-| --- | --- |
-| `command not found: octos` | Use the full path, `~/.octos/bin/octos` — see *Before you start* |
-| "This server cannot onboard from the Web" | Restart the server with `--solo` (step 1) |
-| "Could not connect" in the browser, though the server is running and the token is right | Restart step 2 with both `OCTOSCODE_DEV_PROXY_*` variables set |
-| The TUI will not start: "endpoint and stdio-command cannot both be configured" | Your `~/.config/octoscode/config.json` has a `stdio_command`; see [Config file](#config-file) |
-| Nothing happens after `/resume` | The browser session has not finished a turn yet — send one message there first |
-
-**Hosting the browser client somewhere else?** If you serve it without that
-proxy, the server has to be told to trust its address: set
-`OCTOS_APPUI_ALLOWED_ORIGINS=http://<client host>:<port>` on the server, or
-`appui.allowed_origins` in its config. It trusts only its own address otherwise.
-
-> Octos `v2.1.0-rc.1` can print a one-time pairing link with
-> `octos serve --web-url …`; the browser can open it without copying a token.
-
-Both clients can open the **same session**. Pass `--session <id>` here and pick
-that session in the browser, and you get one conversation with two front ends:
-`session/open` attaches rather than claims, the server replays what each client
-missed from its own cursor, and every later event for that session is pushed to
-every attached connection. A turn started in the terminal streams into the
-browser while it runs, and the reverse.
-
-Two consequences worth knowing before you rely on it:
-
-- **One turn at a time per session.** The server keeps a single active-turn slot
-  per session; while one client's turn runs, the other's `turn/start` is refused
-  rather than queued server-side.
-- **Neither client owns the session.** Either may start a turn whenever the slot
-  is free, and any attached client can interrupt the running turn — the abort
-  path keys on the session and turn, not on the connection that started it. Use
-  `--readonly` on the TUI when you want it to watch without sending.
-
-### Attaching: what differs, and what bites
-
-Attaching is not just a different address. Four things change, and all four have
-produced confusing sessions:
-
-- **No pairing link.** The TUI is token-only. `octos serve --web-url` prints a
-  link for the *browser*; the TUI has no `/pair/claim` support, so give it
-  `--auth-token` or `OCTOS_AUTH_TOKEN`. The token rides an
-  `Authorization: Bearer` header on the WebSocket upgrade, not a query
-  parameter.
-- **No local profile discovery.** Attached launches skip the profiles data dir,
-  because a remote server's profile registry is not visible from here. The
-  profile picker and `/profiles` are unavailable; pass `--profile-id <id>`.
-- **`--session` is optional, and omitting it opens nothing.** You connect and
-  the status line says so — "Pass --session to open an interactive session."
-  Pick one with `/resume`, or pass the id up front.
-- **A bare session id can hit `profile '_main' is not configured`.** Some status
-  reads carry only the session id, and on the WebSocket transport the server
-  resolves the profile from the authenticated identity — an admin token has
-  none — falling back to `_main` regardless of `--profile-id`. Sessions the TUI
-  creates carry their profile in the key and are fine; a hand-passed id that
-  does not is not. Use a profile-prefixed session id, or authenticate as that
-  profile's user rather than with an admin token.
-
-`octoscode doctor` probes a configured endpoint with `config/capabilities/list`
-and is the fastest way to tell a bad address from a bad token.
+Use `/resume` to select a conversation, or pass `--session <id>`.
+The workspace path refers to the server's filesystem. The Compose example
+uses `/workspace`. An endpoint launch skips local profile discovery.
 
 ### Mock mode (no server)
 
@@ -859,6 +705,7 @@ source/fallback locale, so any untranslated string falls back to English.
 
 | Variable | Purpose |
 |---|---|
+| `OCTOS_DATA_DIR` | Select the Octos 3.0 data directory for local sessions and `doctor`. |
 | `OCTOS_AUTH_TOKEN` | Fallback bearer token for the UI Protocol WebSocket. |
 | `OCTOS_LANG` / `LANG` | UI language fallback when `--lang` is unset. |
 | `RUST_LOG=off` | Keeps terminal output clean for live visual runs. |
@@ -882,16 +729,20 @@ source/fallback locale, so any untranslated string falls back to English.
 `octoscode` requests a session cwd through `session/open`. By default that is the
 terminal launch directory; `--cwd DIR` overrides it. `octos serve`
 canonicalizes the requested path and accepts it only if it is inside the
-server-approved roots — so start the server with a `--cwd` that contains the
+server-approved roots — so start the server with a `--workspace` that contains the
 project you want to work in. For a remote server, pass a `--cwd` that exists on
 the **server** host. An out-of-bounds cwd fails `session/open` with a typed
 protocol error instead of silently running tools elsewhere.
 
 ### Provider changes after the server is running
 
-The AppUi backend agent is created when `octos serve` starts. If you add or
-change the provider/model after the server is already up (via the dashboard or a
-hand-edited profile), restart `octos serve` before opening a new coding session.
+Use the provider settings in the client connected to your Octos 3.0 server.
+Check the selected provider and model before opening a new session.
+
+> The file-based profile examples in the following hooks, plugins and skills
+> sections describe earlier servers. Octos 3.0 stores profiles in `octos.db`.
+> Use its [extension guide](https://github.com/octos-org/octos/blob/main/docs/EXTENSIONS.md)
+> to check which features are available.
 
 ### Hooks
 
@@ -1215,12 +1066,12 @@ one — so a profile can re-enable a skill the global defaults disabled:
 
 | Symptom | Fix |
 |---|---|
-| `octos-core` dependency not found | Keep `octos` and `octoscode` as sibling directories. |
+| `octos-core` dependency not found | Use the git revisions in `Cargo.toml` and remove any local dependency override pointing at Octos 3.0. |
 | Welcome screen never appears | Use a fresh empty `--data-dir` and omit `--profile-id`. |
 | Endpoint rejected | Use a `ws://` or `wss://` URL; HTTP URLs are rejected. |
-| Auth failure | Use the same token on `octos serve --auth-token` and the TUI (`--auth-token` or `OCTOS_AUTH_TOKEN`). |
+| Auth failure | Give the TUI a valid `OCTOS_AUTH_TOKEN`. Octos 3.0 reads `OCTOS_ADMIN_TOKEN` for its administrator account. |
 | TUI opens but no live answer | Confirm the server has a provider/model/key and restart it after config changes. |
-| Wrong workspace | Start `octos serve` with the desired `--cwd`. |
+| Wrong workspace | Start `octos serve` with the desired `--workspace`. |
 | `can't find terminfo database` | Set `TERM=xterm-256color` or install terminfo on the host. |
 | Raw logs/timestamps in the UI | Start both server and TUI with `RUST_LOG=off`. |
 | `target` lock or permission error | Run with `CARGO_TARGET_DIR=/tmp/octoscode-target`. |
@@ -1245,8 +1096,8 @@ Heavier live and visual harnesses live alongside the code:
   `octos` repo (they start both the server and the TUI); point them at this repo
   with `OCTOSCODE_DIR="$PWD/../octoscode"`.
 
-For release packaging, pin `octos-core` to the matching Octos git tag or
-published crate version instead of the sibling path.
+Release packaging uses the protocol revisions in `Cargo.toml` and the server
+bundle tag in [backend_ensure.rs](src/backend_ensure.rs).
 
 ---
 

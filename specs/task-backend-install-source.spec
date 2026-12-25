@@ -1,28 +1,31 @@
 spec: task
-name: "Core 服务端的 Homebrew 与 npm 安装来源"
+name: "Octos 3 服务端安装来源"
 inherits: project
 tags: [backend, install]
 ---
 
 ## 意图
 
-有配套的预编译 Core 包时，沿用按版本下载的路径。平台没有配套包时，默认 Homebrew formula 来自 Core 仓库。安装失败时给出配套版本的发布页，用户可获取二进制或同一版本的源码。
+按固定标签下载配套的 Octos 3 预编译包。没有对应产物时给出源码和远程连接说明，避免从包管理器自动安装旧版本。
 
 ## 完成条件
 
-场景: Homebrew 安装 Core
-  测试: installer_plan_uses_the_core_tap_before_installing
-  假设 平台缺少配套包且 Homebrew 可用
-  当 用户使用默认 formula
-  那么 先用 Core 仓库 URL 添加 octos-org/octos tap，再安装 octos-org/octos/octos
-  并且 用户指定其他 formula 时直接安装该 formula
+场景: 首次安装使用配套的 Octos 3.0 发行包
+  测试: octos_release_pin_is_a_tag
+  假设 平台有预编译包且没有覆盖下载标签
+  当 客户端按标签下载并读取本机版本
+  那么 配套标签是 v 开头的语义版本，3.0.0-rc.1 的数字部分满足本机最低版本
+  并且 本机 2.x 版本低于最低要求，提示升级并保留已有安装
 
-场景: 保留 npm 回退
-  测试: installer_plan_preserves_npm_fallback_and_overrides
-  假设 平台缺少配套包且 Homebrew 不可用
-  当 npm 可用
-  那么 安装指定的 Core 包，默认包名为 @octos-org/octos
-  并且 两种包管理器都不可用时不执行安装命令
+场景: 四种发布平台使用各自的二进制包
+  测试: supported_targets_select_their_octos_3_bundles
+  当 客户端按平台和处理器选择 Octos 3 服务端
+  那么 Windows x64 使用 zip，macOS arm64 和 Linux x64、arm64 使用对应的 tar.gz
+
+场景: 无对应预编译包
+  测试: unsupported_target_points_to_the_matching_server_source
+  当 当前平台不在发行包列表中
+  那么 提示目标架构、配套版本的源码和 --endpoint 连接方式
 
 场景: 已装版本过旧时给出恢复途径
   测试: outdated_backend_points_to_the_matching_core_release

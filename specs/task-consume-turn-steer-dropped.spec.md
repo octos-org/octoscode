@@ -24,12 +24,9 @@ octos F4 已让服务端在 turn 退出时把受理但未消费的 steer 输入�
   （octos 分支 `fix/return-unconsumed-steer-inputs`），`Cargo.lock` 同步；该 rev 新增的
   `MonitorUpdated`/`MonitorFired`/`MonitorExpired`/`BackgroundActivity` 通知本任务不消费，
   reducer 里显式 `=> None`。
-- 版本配对：`backend_ensure::REQUIRED_OCTOS_CORE_REV` 同步更新为该 rev 以通过
-  `octos_release_pin_matches_cargo_core_rev`；`REQUIRED_OCTOS_RELEASE` 暂保持
-  `v2.0.3-rc.2`——尚无 octos release 包含 `1ff2e3d8`。本次协议变更是纯新增通知，
-  老服务端只是不会发送 `turn/steer_dropped`（客户端退化为 F5 终态兜底），因此
-  rev 领先 tag 是可接受的过渡态；octos 打出包含该 rev 的 release 后必须把
-  `REQUIRED_OCTOS_RELEASE` 提到该 tag。
+- 编译依赖：`octos-core` 与 `octos-ui-protocol` 使用同一 revision。
+  Octos 3.0 使用 OUP v2，由传输层映射到客户端内部类型。
+  安装时下载的服务端版本见 `task-backend-install-source.spec`。
 - 匹配即消费（原子竞态协议）：`UiNotification::TurnSteerDropped` 只在成功按
   `(session_id, turn_id, 文本)` 从 `retained_steers` reap 到对应条目时才执行
   re-stage（`withdraw_steered_user_prompt` + `restage_staged_prompt_front`，保持
@@ -187,10 +184,10 @@ octos F4 已让服务端在 turn 退出时把受理但未消费的 steer 输入�
   当 扫描 `Store::apply_notification` 处理的全部 `UiNotification` variant
   那么 `docs/ARCHITECTURE.md` 的 Protocol Notifications 清单包含 `TurnSteerDropped`、`MonitorUpdated`、`MonitorFired`、`MonitorExpired`、`BackgroundActivity`
 
-场景: rev 与 release 配对常量同步
-  测试: octos_release_pin_matches_cargo_core_rev
-  当 读取 `Cargo.toml` 的 octos-core rev
-  那么 与 `REQUIRED_OCTOS_CORE_REV` 一致
+场景: 客户端编译依赖使用同一协议版本
+  测试: client_protocol_dependencies_share_a_revision
+  当 读取 `Cargo.toml` 的 octos-core 与 octos-ui-protocol 依赖
+  那么 两项依赖都指定相同的非空 rev
 
 场景: 客户端在能力协商中请求该 feature
   测试: feature_header_requests_turn_steer_dropped
