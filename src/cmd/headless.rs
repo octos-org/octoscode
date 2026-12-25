@@ -16,13 +16,14 @@ use eyre::{Result, eyre};
 use octos_core::SessionKey;
 use octos_ui_protocol::app_ui::AppUiEvent;
 use octos_ui_protocol::ui_protocol::{
-    EnvelopeToolEndStatus, InputItem, PayloadV2, SessionForkParams, SessionListParams,
-    SessionOpenParams, SessionOpened, TurnId, TurnStartParams, TurnTerminalOutcome, UiNotification,
+    ApprovalId, EnvelopeToolEndStatus, InputItem, PayloadV2, QuestionId, SessionForkParams,
+    SessionListParams, SessionOpenParams, SessionOpened, TurnId, TurnInterruptParams,
+    TurnStartParams, TurnTerminalOutcome, UiNotification,
 };
 use serde::Deserialize;
 
 use crate::cli::{Cli, Mode};
-use crate::client_event::ClientEvent;
+use crate::client_event::{AutonomyClientEvent, AutonomyResult, ClientEvent};
 use crate::model::{AppUiCommand, ModelSelectParams, ResumeSessionRow};
 use crate::transport::AppUiBackend;
 
@@ -165,6 +166,25 @@ impl TurnStreamEvent {
     }
 }
 
+enum Interaction {
+    Approval(ApprovalId),
+    Question(QuestionId),
+}
+
+impl Interaction {
+    fn resolved_by(&self, event: &UiNotification) -> bool {
+        match (self, event) {
+            (Self::Approval(id), UiNotification::ApprovalDecided(ev)) => id == &ev.approval_id,
+            (Self::Approval(id), UiNotification::ApprovalAutoResolved(ev)) => id == &ev.approval_id,
+            (Self::Approval(id), UiNotification::ApprovalCancelled(ev)) => id == &ev.approval_id,
+            (Self::Question(id), UiNotification::UserQuestionCancelled(ev)) => {
+                id == &ev.question_id
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Strictly attributes streaming turn notifications to a single `(session_id, turn_id)`
 /// and prevents duplicate assistant output when a server emits both legacy and v2 lanes.
 #[derive(Debug, Clone)]
@@ -188,16 +208,46 @@ impl TurnStreamFilter {
     }
 
     fn matches_session(&self, candidate: &SessionKey, topic: Option<&str>) -> bool {
-        if candidate == &self.target_session {
-            return true;
+        let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) else {
+            return candidate == &self.target_session;
+        };
+        self.target_session.topic() == Some(topic)
+            && (candidate == &self.target_session || candidate.0 == self.target_session.base_key())
+    }
+
+    fn matches_turn(&self, id: &str) -> bool {
+        id == self.submitted_turn_id || self.server_turn_id.as_deref() == Some(id)
+    }
+
+    fn pending_interaction(
+        &self,
+        notif: &UiNotification,
+    ) -> Option<(TurnInterruptParams, Interaction)> {
+        let (session, topic, turn, reason) = match notif {
+            UiNotification::ApprovalRequested(ev) => (
+                &ev.session_id,
+                ev.topic.as_deref(),
+                &ev.turn_id,
+                Interaction::Approval(ev.approval_id.clone()),
+            ),
+            UiNotification::UserQuestionRequested(ev) => (
+                &ev.session_id,
+                ev.topic.as_deref(),
+                &ev.turn_id,
+                Interaction::Question(ev.question_id.clone()),
+            ),
+            _ => return None,
+        };
+        if !self.matches_session(session, topic) || !self.matches_turn(&turn.0.to_string()) {
+            return None;
         }
-        if let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty())
-            && candidate.topic().is_none()
-        {
-            let composed = SessionKey(format!("{}#{topic}", candidate.0));
-            return composed == self.target_session;
-        }
-        false
+        Some((
+            TurnInterruptParams {
+                session_id: self.target_session.clone(),
+                turn_id: turn.clone(),
+            },
+            reason,
+        ))
     }
 
     /// Returns `true` if the event belongs to our active `(session_id, turn_id)`
@@ -208,17 +258,14 @@ impl TurnStreamFilter {
             return false;
         }
         let tid = event.turn_id();
-        let turn_matches =
-            tid == self.submitted_turn_id || self.server_turn_id.as_deref() == Some(tid);
-        if !turn_matches {
-            if matches!(event, TurnStreamEvent::TurnStarted { .. })
-                && self.server_turn_id.is_none()
-                && !tid.is_empty()
-            {
-                self.server_turn_id = Some(tid.to_string());
-            } else {
-                return false;
-            }
+        if matches!(event, TurnStreamEvent::TurnStarted { .. })
+            && self.server_turn_id.is_none()
+            && !tid.is_empty()
+        {
+            self.server_turn_id = Some(tid.to_string());
+        }
+        if !self.matches_turn(tid) {
+            return false;
         }
 
         match event {
@@ -713,8 +760,11 @@ pub fn run_with_backend_options<W: Write>(
         HeadlessPhase::WaitSessionOpen { target: fresh }
     };
 
-    while started.elapsed() < opts.timeout && !completed {
+    let mut interrupt: Option<TurnInterruptParams> = None;
+    let mut timeout = opts.timeout;
+    while started.elapsed() < timeout && !completed {
         let mut saw_any = false;
+        let mut pending = Vec::new();
         while let Some(client_event) = backend.next_event()? {
             saw_any = true;
 
@@ -808,14 +858,31 @@ pub fn run_with_backend_options<W: Write>(
                         }
                     }
                 }
+                ClientEvent::Autonomy(AutonomyClientEvent {
+                    result: AutonomyResult::TurnInterruptAck(ack),
+                }) if interrupt.as_ref().is_some_and(|target| {
+                    target.session_id == ack.session_id && target.turn_id == ack.turn_id
+                }) =>
+                {
+                    completed = true;
+                }
                 ClientEvent::App(event) => match *event {
                     AppUiEvent::Error(err) => {
                         final_error = Some(err.message);
                         completed = true;
                     }
                     AppUiEvent::Protocol(notif) if phase == HeadlessPhase::RunningTurn => {
+                        let Some(active_filter) = filter.as_mut() else {
+                            continue;
+                        };
+                        if interrupt.is_none() {
+                            if let Some(request) = active_filter.pending_interaction(&notif) {
+                                pending.push(request);
+                            } else {
+                                pending.retain(|(_, request)| !request.resolved_by(&notif));
+                            }
+                        }
                         if let Some((lane, stream_ev)) = extract_turn_stream_event(&notif)
-                            && let Some(active_filter) = filter.as_mut()
                             && active_filter.accept(lane, &stream_ev)
                         {
                             match stream_ev {
@@ -865,7 +932,7 @@ pub fn run_with_backend_options<W: Write>(
                                     completed = true;
                                 }
                                 TurnStreamEvent::Failed { message, .. } => {
-                                    final_error = Some(message);
+                                    final_error.get_or_insert(message);
                                     completed = true;
                                 }
                                 TurnStreamEvent::TurnStarted { .. }
@@ -885,16 +952,34 @@ pub fn run_with_backend_options<W: Write>(
         if completed {
             break;
         }
+        // Drain any queued decisions and terminal events before interrupting a parked turn.
+        if let Some((target, interaction)) = pending.pop() {
+            let reason = match interaction {
+                Interaction::Approval(_) => "tool approval",
+                Interaction::Question(_) => "user input",
+            };
+            // Wait for an acknowledgement or terminal event before dropping the transport.
+            backend.send(AppUiCommand::InterruptTurn(target.clone()))?;
+            interrupt = Some(target);
+            timeout = timeout.min(started.elapsed() + Duration::from_secs(3));
+            final_error = Some(format!(
+                "This turn needs {reason}. Run octoscode interactively without --print."
+            ));
+        }
         if !saw_any {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
     if !completed {
-        final_error = Some(format!(
-            "headless turn timed out after {}s",
-            opts.timeout.as_secs()
-        ));
+        if let Some(reason) = &mut final_error {
+            reason.push_str(" The server did not confirm cancellation.");
+        } else {
+            final_error = Some(format!(
+                "headless turn timed out after {}s",
+                opts.timeout.as_secs()
+            ));
+        }
     }
 
     let summary = HeadlessSummary {
@@ -1262,6 +1347,78 @@ mod tests {
             .collect();
         assert!(lines.iter().any(|v| v["type"] == "session"));
         assert!(lines.iter().any(|v| v["type"] == "done"));
+    }
+
+    #[test]
+    fn headless_interrupts_only_its_own_pending_interaction() {
+        use octos_ui_protocol::ui_protocol::{ApprovalRequestedEvent, UserQuestionRequestedEvent};
+
+        let sid = SessionKey::new("local", "review");
+        let tid = TurnId::new();
+        let mut filter = TurnStreamFilter::new(sid.clone(), &tid);
+        let approval = |session, turn| {
+            UiNotification::ApprovalRequested(ApprovalRequestedEvent::generic(
+                session,
+                ApprovalId::new(),
+                turn,
+                "exec_command",
+                "Run",
+                "pwd",
+            ))
+        };
+        assert!(
+            filter
+                .pending_interaction(&approval(SessionKey::new("local", "other"), tid.clone()))
+                .is_none()
+        );
+        let stale = TurnId::new();
+        let start = |id: &TurnId| TurnStreamEvent::TurnStarted {
+            session_id: sid.clone(),
+            topic: None,
+            turn_id: id.0.to_string(),
+        };
+        assert!(filter.accept(StreamLane::Legacy, &start(&tid)));
+        assert!(!filter.accept(StreamLane::Legacy, &start(&stale)));
+        assert!(
+            filter
+                .pending_interaction(&approval(sid.clone(), stale))
+                .is_none()
+        );
+        let (target, reason) = filter
+            .pending_interaction(&approval(sid.clone(), tid.clone()))
+            .unwrap();
+        assert_eq!(target.session_id, sid);
+        assert_eq!(target.turn_id, tid);
+        let Interaction::Approval(id) = reason else {
+            panic!("expected a tool approval");
+        };
+        let resolved = UiNotification::ApprovalCancelled(
+            octos_ui_protocol::ui_protocol::ApprovalCancelledEvent::turn_interrupted(
+                sid.clone(),
+                id.clone(),
+                tid.clone(),
+            ),
+        );
+        assert!(Interaction::Approval(id).resolved_by(&resolved));
+        assert!(!Interaction::Approval(ApprovalId::new()).resolved_by(&resolved));
+
+        let mut question = UserQuestionRequestedEvent::new(
+            sid.clone(),
+            QuestionId::new(),
+            tid.clone(),
+            "Choose a chapter",
+            "",
+            vec![],
+        );
+        question.topic = Some("guide".into());
+        let request = UiNotification::UserQuestionRequested(question);
+        assert!(filter.pending_interaction(&request).is_none());
+        let topic = SessionKey(format!("{sid}#guide"));
+        let filter = TurnStreamFilter::new(topic.clone(), &tid);
+        let (target, reason) = filter.pending_interaction(&request).unwrap();
+        assert_eq!(target.session_id, topic);
+        assert_eq!(target.turn_id, tid);
+        assert!(matches!(reason, Interaction::Question(_)));
     }
 
     #[test]

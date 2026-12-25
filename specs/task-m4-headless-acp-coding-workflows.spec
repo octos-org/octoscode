@@ -21,6 +21,13 @@ ACP JSON-RPC 2.0 stdio 编辑器集成 (`octoscode acp`)、`Shift+Tab` / `/mode`
   当 驱动 backend 完成一轮对话
   那么 对应格式正确输出且退出码为 0
 
+场景: 非交互打印遇到授权或用户问题时中断当前轮次
+  测试: headless_interrupts_only_its_own_pending_interaction
+  假设 用 `--print` 启动对话，当前轮次等待工具批准或用户回答
+  当 收到与当前会话、主题和轮次匹配的请求
+  那么 仅中断这一轮，不批准工具也不代答，向调用者提示切换到交互模式并返回退出码 1
+  并且 忽略其他会话、主题和过期轮次的请求
+
 场景: ACP stdio 服务器响应 initialize / session/new / session/prompt 及错误码
   测试: acp_stdio_handles_initialize_session_prompt_and_errors
   假设 通过 stdin 发送 ACP JSON-RPC 2.0 请求流
@@ -46,6 +53,7 @@ ACP JSON-RPC 2.0 stdio 编辑器集成 (`octoscode acp`)、`Shift+Tab` / `/mode`
 
 
 ## Codex Remediation Coverage
+- `cmd::headless::tests::headless_interrupts_only_its_own_pending_interaction`
 - `cmd::headless::tests::headless_opens_session_handles_envelope_v2_and_filters_foreign_and_stale_turns`
 - `cmd::headless::tests::headless_supports_continue_fork_and_fails_on_rejected_model_select`
 - `cmd::acp::tests::build_acp_cli_endpoint_clears_implicit_stdio_transport`
